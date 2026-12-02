@@ -64,7 +64,7 @@ jobs:
           old = "body=notes, draft=True, prerelease=False))"
           assert code.count(old) == 1
           code = code.replace(old, "body=notes, draft=True, prerelease=False, make_latest='false'))")
-          old = "raise RuntimeError(f'GitHub {method} {path.split("?")[0]} failed: HTTP {error.code}') from None"
+          old = """raise RuntimeError(f'GitHub {method} {path.split("?")[0]} failed: HTTP {error.code}') from None"""
           assert code.count(old) == 1
           code = code.replace(old, "detail = json.loads(error.read(16384))\n            "
               "message = str(detail.get('message', '')) + ' ' + '; '.join(str(row.get('message', '')) for row in detail.get('errors', []) if isinstance(row, dict))\n            "
