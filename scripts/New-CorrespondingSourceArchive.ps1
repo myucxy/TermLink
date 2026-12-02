@@ -440,14 +440,14 @@ function Read-AndVerifyArtifactManifest {
         ([string]$_.platform -match '^windows(?:-|$)' -and [string]$_.type -eq 'setup') -or
         ([string]$_.platform -ceq 'android' -and [string]$_.type -in @('apk', 'aab'))
     })
-    $hasWindowsClient = @($records | Where-Object {
-        [string]$_.platform -match '^windows(?:-|$)' -and [string]$_.type -eq 'setup'
-    }).Count -gt 0
-    $hasAndroidClient = @($records | Where-Object {
-        [string]$_.platform -ceq 'android' -and [string]$_.type -in @('apk', 'aab')
-    }).Count -gt 0
-    Assert-Condition ($clientRecords.Count -eq $records.Count -and ($hasWindowsClient -or $hasAndroidClient)) `
-        'Corresponding source archive accepts a batch containing Windows Setup or Android APK/AAB client artifacts; server-only or mixed server manifests are unsupported.'
+    $macRecords = @($records | Where-Object {
+        [string]$_.platform -ceq 'macos' -and [string]$_.type -ceq 'macos-zip' -and
+        [string]$_.rid -cin @('osx-arm64', 'osx-x64') -and
+        [string]$_.path -ceq "artifacts/release/$Version-$BuildNumber/TermLink-macOS-$Version-$BuildNumber-$($_.rid).zip"
+    })
+    $isMacOnly = $records.Count -eq 2 -and $macRecords.Count -eq 2 -and $macRecords[0].rid -cne $macRecords[1].rid
+    Assert-Condition ($clientRecords.Count -eq $records.Count -or $isMacOnly) `
+        'Corresponding source archive requires Windows/Android clients or a pair of Apple Silicon and Intel ZIPs.'
     $paths = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     $verified = New-Object 'System.Collections.Generic.List[object]'
     foreach ($record in $records) {
@@ -704,12 +704,9 @@ This archive accompanies TermLink version $Version, build $BuildNumber.
 - terminal-core.lock.json records the five native libraries and their hashes
 $coreSourceDescription
 
-This corresponding-source tool handles a client release batch only. The
-manifest must contain at least one Windows Setup or Android APK/AAB artifact
-from the same version/build. Android-only and Windows-only batches are valid;
-every record must still be one of those supported client types. A server-only
-or mixed server Docker/OCI manifest is intentionally unsupported because it
-does not describe the client binaries that this archive accompanies.
+This corresponding-source archive describes client packages from one version
+and build. A macOS-only manifest contains both Apple Silicon and Intel ZIPs.
+Windows and Android manifests may cover either or both platforms.
 
 The release artifact manifest was verified before this archive was created.
 Its artifact records are:
@@ -724,7 +721,15 @@ Core Rust dependencies vendored: $coreDependenciesVendored. When enabled, the
 core .cargo/config.toml retains its original settings and adds relative vendor
 source replacement, allowing offline rebuilds without a populated Cargo cache.
 
-## Rebuild from this archive
+## macOS rebuilds
+
+Extract the two sibling source trees. The macOS native library revisions
+and hashes are recorded in termlink/terminal-core.macos.lock.json. Use
+termlink/pc-client/package/macos/DEV-PKG.md for a local Mac build and
+termlink/pc-client/package/macos/build-self-signed-app.sh for the signed ZIP
+recipe using your own signing identity on the matching architecture.
+
+## Windows and Android rebuilds
 
 1. Extract this ZIP. The termlink/ and terminal-core/ directories are
    independent source trees and intentionally contain no .git metadata.

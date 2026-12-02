@@ -41,6 +41,10 @@ function New-Fixture {
     Write-Utf8 (Join-Path $core 'Cargo.toml') '[workspace]\nmembers = []\n'
     Write-Utf8 (Join-Path $core '.cargo/config.toml') "[target.'cfg(all(target_os = `"windows`", target_env = `"msvc`"))']`nrustflags = [`"-C`", `"target-feature=+crt-static`"]`n"
     Write-Utf8 (Join-Path $core 'src/core.rs') 'pub fn fixture() {}\n'
+    if (-not $IsWindows) {
+        & chmod +x (Join-Path $core 'scripts/Build-ToTermLink.ps1')
+        Assert-Condition ($LASTEXITCODE -eq 0) 'Could not set executable mode on fixture build script.'
+    }
     Invoke-Git -Repository $core -Arguments @('add', '--all')
     Invoke-Git -Repository $core -Arguments @('update-index', '--chmod=+x', 'scripts/Build-ToTermLink.ps1')
     Invoke-Git -Repository $core -Arguments @('commit', '--quiet', '-m', 'fixture core')
@@ -319,6 +323,24 @@ $global:LASTEXITCODE=0
     $badManifest.artifacts[0].path = 'artifacts/release/../../outside.bin'
     Write-Utf8 $manifestPath (($badManifest | ConvertTo-Json -Depth 8) + "`n")
     Invoke-ArchiveExpectFailure -Arguments $archiveArguments -Name 'artifact traversal path'
+    Write-Utf8 $manifestPath $originalManifestText
+
+    $macManifest = $originalManifestText | ConvertFrom-Json
+    $macPair = @(foreach ($rid in 'osx-arm64', 'osx-x64') {
+        $relativePath = "artifacts/release/9.8.7-4321/TermLink-macOS-9.8.7-4321-$rid.zip"
+        $path = Join-Path $fixture.Application $relativePath
+        Write-Utf8 $path "fixture for $rid"
+        [ordered]@{
+            path = $relativePath; type = 'macos-zip'; platform = 'macos'; rid = $rid; version = '9.8.7'
+            size = (Get-Item -LiteralPath $path).Length; sha256 = Get-Sha256 $path
+        }
+    })
+    $macManifest.artifacts = $macPair
+    Write-Utf8 $manifestPath (($macManifest | ConvertTo-Json -Depth 8) + "`n")
+    Invoke-ArchiveExpectSuccess -Arguments $sourceModeArgs -Name 'macOS-only pair with pinned core source'
+    $macManifest.artifacts = @($macPair[0])
+    Write-Utf8 $manifestPath (($macManifest | ConvertTo-Json -Depth 8) + "`n")
+    Invoke-ArchiveExpectFailure -Arguments $sourceModeArgs -Name 'missing Intel macOS artifact'
     Write-Utf8 $manifestPath $originalManifestText
 
     $serverArtifactPath = Join-Path $fixture.Application 'artifacts/release/9.8.7-4321/TermLink-Fixture-9.8.7-4321-server.tar'

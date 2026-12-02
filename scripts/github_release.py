@@ -14,6 +14,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+MACOS_RIDS = ('osx-arm64', 'osx-x64')
 
 
 def require(condition, message):
@@ -41,10 +42,42 @@ def git(*arguments):
     return subprocess.check_output(['git', '-C', str(ROOT), *arguments], encoding='utf-8').strip()
 
 
-def artifact_types_from_manifest(manifest):
+def client_tag_identity(tag, revision):
+    part = r'(0|[1-9][0-9]{0,4})'
+    require(re.fullmatch(fr'v{part}\.{part}\.{part}', tag), 'Invalid client tag version')
+    version = tag[1:]
+    ref = 'refs/tags/'+tag
+    require(git('cat-file', '-t', ref) == 'tag' and git('rev-parse', ref+'^{commit}') == revision,
+            'Expected an annotated tag for the exact client commit')
+    tag_object, subject, body = git('for-each-ref',
+        '--format=%(objectname)%00%(contents:subject)%00%(contents:body)', ref).split('\0', 2)
+    build_match = re.fullmatch(r'build=([1-9][0-9]{0,4})', subject)
+    require(build_match, 'Client tag subject must be build=N')
+    build = int(build_match[1])
+    require(tuple(map(int, version.split('.'))) > (0, 3, 18) and 148 < build <= 65535,
+            'Official client version or build is out of range')
+    body = body.strip()
+    platform = 'macos' if body == 'platform=macos' else 'all'
+    if platform == 'all':
+        require(not re.search(r'^\s*platform\s*=', body, re.MULTILINE | re.IGNORECASE),
+                'Use platform=macos by itself in the tag body')
+    return dict(version=version, build=build, platform=platform, tag_object=tag_object)
+
+
+def macos_zip_name(version, build, rid):
+    return f'TermLink-macOS-{version}-{build}-{rid}.zip'
+
+
+def artifact_types_from_manifest(manifest, macos_only=False):
     artifacts = manifest.get('artifacts')
     require(isinstance(artifacts, list) and artifacts, 'Release manifest must contain at least one client artifact')
     types = [row.get('type') if isinstance(row, dict) else None for row in artifacts]
+    if macos_only:
+        require(types == ['macos-zip'] * len(MACOS_RIDS) and
+                {row.get('rid') for row in artifacts} == set(MACOS_RIDS) and
+                all(row.get('platform') == 'macos' for row in artifacts),
+                'MacOS-only release manifest must contain one ZIP for each macOS architecture')
+        return frozenset(types)
     require(all(kind in ('apk', 'setup') for kind in types), 'Release manifest contains an unknown client artifact type')
     require(len(types) == len(set(types)), 'Release manifest contains duplicate client artifact types')
     require('apk' in types and len(types) in (1, 2), 'Release manifest must contain exactly one APK and at most one Setup')
@@ -57,25 +90,24 @@ def expected_names(version, build, artifact_types=None):
     raw_types = ('apk', 'setup') if artifact_types is None else tuple(artifact_types)
     require(len(raw_types) == len(set(raw_types)), 'Duplicate client artifact types')
     types = frozenset(raw_types)
-    require(types in (frozenset(('apk',)), frozenset(('apk', 'setup'))), 'Invalid client artifact types')
-    names = {f'TermLink-Android-{version}-{build}.apk',
-            f'TermLink-{version}-{build}-source.zip',
+    require(types in ({'apk'}, {'apk', 'setup'}, {'macos-zip'}), 'Invalid client artifact types')
+    names = {f'TermLink-{version}-{build}-source.zip',
             f'TermLink-{version}-{build}-source.zip.sha256.json',
             'artifact-manifest.json', 'SHA256SUMS'}
+    if 'apk' in types:
+        names.add(f'TermLink-Android-{version}-{build}.apk')
     if 'setup' in types:
         names.add(f'TermLink-Setup-{version}.{build}-x64.exe')
+    if 'macos-zip' in types:
+        names |= macos_asset_names(version, build)
     return names
 
 
 def macos_asset_names(version, build):
     require(isinstance(version, str) and re.fullmatch(r'\d+\.\d+\.\d+', version), 'Invalid release version')
     require(type(build) is int and 1 <= build <= 65535, 'Invalid release build')
-    return {
-        f'TermLink-macOS-{version}-{build}-osx-arm64.zip',
-        f'TermLink-macOS-{version}-{build}-osx-x64.zip',
-        'macos-osx-arm64-verification.json',
-        'macos-osx-x64-verification.json',
-    }
+    return {macos_zip_name(version, build, rid) for rid in MACOS_RIDS} | {
+        f'macos-{rid}-verification.json' for rid in MACOS_RIDS}
 
 
 def read_macos_policy(revision):
@@ -98,7 +130,7 @@ def read_macos_policy(revision):
 
 
 def validate_macos_evidence(directory, version, build, revision, mac_lock_revision, signer, rid, policy=None):
-    filename = f'TermLink-macOS-{version}-{build}-{rid}.zip'
+    filename = macos_zip_name(version, build, rid)
     evidence_path = directory/f'macos-{rid}-verification.json'
     evidence = read_json(evidence_path)
     require(evidence.get('schema_version') == 1 and evidence.get('verified') is True,
@@ -125,7 +157,8 @@ def validate_macos_evidence(directory, version, build, revision, mac_lock_revisi
                 f'MacOS bundle identifier mismatch: {evidence_path.name}')
 
 
-def validate_bundle(directory, revision, digest=None, with_macos=False):
+def validate_bundle(directory, revision, digest=None, with_macos=False, macos_only=False):
+    with_macos = with_macos or macos_only
     require(re.fullmatch('[0-9a-f]{40}', revision), 'Expected a full source commit')
     metadata_path = directory/'github-release.json'
     if digest:
@@ -143,12 +176,15 @@ def validate_bundle(directory, revision, digest=None, with_macos=False):
         require(not with_macos, 'MacOS assets require macos=true release metadata')
     records = metadata['files']
     manifest = read_json(directory/'artifact-manifest.json')
-    artifact_types = artifact_types_from_manifest(manifest)
+    artifact_types = artifact_types_from_manifest(manifest, macos_only)
     expected = expected_names(version, build, artifact_types)
     if with_macos:
         expected |= macos_asset_names(version, build)
     require(len(records) == len(expected), 'Unexpected release file count')
     require({row['name'] for row in records} == expected, 'Unexpected release filenames')
+    if macos_only:
+        require({path.name for path in directory.iterdir()} == expected | {'github-release.json'},
+                'Unexpected files in macOS-only release directory')
     for row in records:
         path = directory/row['name']
         require(path.is_file() and not path.is_symlink(), f'Missing regular release file: {row["name"]}')
@@ -182,8 +218,11 @@ def validate_bundle(directory, revision, digest=None, with_macos=False):
     for row in manifest['artifacts']:
         name = PurePosixPath(row['path']).name
         require(row['path'] == f'artifacts/release/{version}-{build}/{name}', 'Unsafe client artifact path')
-        expected_name = (f'TermLink-Android-{version}-{build}.apk' if row['type'] == 'apk'
-                         else f'TermLink-Setup-{version}.{build}-x64.exe')
+        if macos_only:
+            expected_name = macos_zip_name(version, build, row['rid'])
+        else:
+            expected_name = (f'TermLink-Android-{version}-{build}.apk' if row['type'] == 'apk'
+                             else f'TermLink-Setup-{version}.{build}-x64.exe')
         require(name == expected_name, 'Client artifact filename does not match its type')
         record = next((item for item in records if item['name'] == name), None)
         require(record and row['sha256'] == record['sha256'] and row['size'] == record['size'] and row['version'] == version, 'Client hashes differ from release metadata')
@@ -227,7 +266,7 @@ def validate_bundle(directory, revision, digest=None, with_macos=False):
     if with_macos:
         require(source_manifest_core_revision == mac_lock_revision,
                 'Corresponding source core revision differs from terminal-core.macos.lock.json')
-        for rid in ('osx-arm64', 'osx-x64'):
+        for rid in MACOS_RIDS:
             validate_macos_evidence(directory, version, build, revision, mac_lock_revision, mac_signer, rid, mac_policy)
     return metadata
 
@@ -278,9 +317,11 @@ class GitHub:
         run = response['workflow_runs'][0]
         require(run['head_sha'] == revision and run['status'] == 'completed' and run['conclusion'] == 'success', 'Latest repository checks have not passed')
 
-    def require_tag(self, tag, revision):
+    def require_tag(self, tag, revision, tag_object=None):
         ref = self.request('/git/ref/tags/'+tag)
         obj = ref['object']
+        if tag_object:
+            require(obj['type'] == 'tag' and obj['sha'] == tag_object, 'Release tag annotation or identity changed')
         if obj['type'] == 'tag':
             obj = self.request('/git/tags/'+obj['sha'])['object']
         require(obj['type'] == 'commit' and obj['sha'] == revision, 'Release tag points at a different source commit')
@@ -305,17 +346,17 @@ def fetch_core_source(args, api):
     print(json.dumps(dict(core_revision=lock['revision'], sha256=source['archive_sha256'])))
 
 
-def prepare_bundle(directory, with_macos=False):
+def prepare_bundle(directory, with_macos=False, macos_only=False):
+    with_macos = with_macos or macos_only
     manifest = read_json(directory/'artifact-manifest.json')
     version, build, revision = manifest['version'], manifest['build_number'], manifest['source_revision']
     require(not git('status', '--porcelain'), 'Commit source and documentation before staging a release')
     require(revision == git('rev-parse', 'HEAD'), 'Stage the clients from their exact build source checkout')
-    artifact_types = artifact_types_from_manifest(manifest)
+    artifact_types = artifact_types_from_manifest(manifest, macos_only)
     names = expected_names(version, build, artifact_types)
     if with_macos:
         names |= macos_asset_names(version, build)
-    names -= {'SHA256SUMS'}
-    checksum_text = ''.join(f'{sha256(directory/name)}  {name}\n' for name in sorted(names))
+    checksum_text = ''.join(f'{sha256(directory/name)}  {name}\n' for name in sorted(names - {'SHA256SUMS'}))
     (directory/'SHA256SUMS').write_text(checksum_text, encoding='utf-8', newline='\n')
     metadata = dict(schema_version=1, version=version, build_number=build, source_revision=revision,
                     core_revision=manifest['core_revision'], artifact_types=sorted(artifact_types),
@@ -331,16 +372,16 @@ def prepare_bundle(directory, with_macos=False):
         if policy.get('bundle_id'):
             metadata['macos_bundle_id'] = policy['bundle_id']
     write_json(directory/'github-release.json', metadata)
-    validate_bundle(directory, revision, with_macos=with_macos)
+    validate_bundle(directory, revision, with_macos=with_macos, macos_only=macos_only)
     return metadata
 
 
-def stage_bundle(directory, api, metadata, notes, allow_published=False):
+def stage_bundle(directory, api, metadata, notes, allow_published=False, tag_object=None):
     version, build, revision = metadata['version'], metadata['build_number'], metadata['source_revision']
     artifact_types = metadata['artifact_types']
     api.require_checks(revision)
     tag = 'v'+version
-    api.require_tag(tag, revision)
+    api.require_tag(tag, revision, tag_object)
     releases = api.request('/releases?per_page=100')
     if allow_published:
         for row in releases:
@@ -459,9 +500,9 @@ def publish(args, api):
     publish_bundle(api, metadata, args.revision, args.release_id, args.metadata_sha256)
 
 
-def publish_bundle(api, metadata, revision, release_id, metadata_sha256):
+def publish_bundle(api, metadata, revision, release_id, metadata_sha256, tag_object=None):
     api.require_checks(revision)
-    api.require_tag('v'+metadata['version'], revision)
+    api.require_tag('v'+metadata['version'], revision, tag_object)
     release = api.request(f'/releases/{release_id}')
     require(release['tag_name'] == 'v'+metadata['version'] and release['target_commitish'] == revision, 'Release identity changed')
     remote = api.request(f'/releases/{release_id}/assets?per_page=100')
@@ -480,44 +521,60 @@ def publish_bundle(api, metadata, revision, release_id, metadata_sha256):
 
 def publish_from_tag(args, api):
     directory = args.directory.resolve()
-    metadata = validate_bundle(directory, args.revision, with_macos=getattr(args, 'with_macos', False))
-    require(f"v{metadata['version']}" == args.tag and metadata['source_revision'] == args.revision,
-            'Signed batch does not match the release tag')
-    require(artifact_types_from_manifest(read_json(directory/'artifact-manifest.json')) == {'apk', 'setup'},
-            'A client tag must deliver both Android and Windows')
-    evidence = read_json(directory/'ci-verification.json')
-    require(evidence['verified'] is True and evidence['source_revision'] == args.revision and
-            evidence['version'] == metadata['version'] and evidence['build_number'] == metadata['build_number'] and
-            evidence['manifest_sha256'] == sha256(directory/'artifact-manifest.json'),
-            'Signed batch verification evidence is missing or does not match')
-    if getattr(args, 'with_macos', False):
-        require(metadata.get('macos') is True, 'MacOS assets were requested but release metadata is not macOS-enabled')
-    notes = (f"Android APK and Windows x64 Setup for TermLink {metadata['version']} "
-             f"(build {metadata['build_number']}).\n\n"
+    identity = client_tag_identity(args.tag, args.revision)
+    require(identity['tag_object'] == args.tag_object, 'Release tag differs from the build tag')
+    macos_only = identity['platform'] == 'macos'
+    with_macos = args.with_macos or macos_only
+    metadata = validate_bundle(directory, args.revision, with_macos=with_macos, macos_only=macos_only)
+    require(metadata['version'] == identity['version'] and metadata['build_number'] == identity['build'] and
+            metadata['source_revision'] == args.revision, 'Signed batch does not match the release tag')
+    if macos_only:
+        clients = 'Apple Silicon and Intel macOS ZIPs'
+    else:
+        require(artifact_types_from_manifest(read_json(directory/'artifact-manifest.json')) == {'apk', 'setup'},
+                'A full client tag must deliver both Android and Windows')
+        evidence = read_json(directory/'ci-verification.json')
+        require(evidence['verified'] is True and evidence['source_revision'] == args.revision and
+                evidence['version'] == metadata['version'] and evidence['build_number'] == metadata['build_number'] and
+                evidence['manifest_sha256'] == sha256(directory/'artifact-manifest.json'),
+                'Signed batch verification evidence is missing or does not match')
+        clients = 'Android APK and Windows x64 Setup'
+    notes = (f"{clients} for TermLink {metadata['version']} (build {metadata['build_number']}).\n\n"
              "The release includes matching GPL-3.0-only corresponding source and SHA-256 checksums.\n")
-    if getattr(args, 'with_macos', False):
+    if with_macos:
         notes += 'Self-signed macOS arm64 and Intel ZIPs are included; notarization is not provided.\n'
-    release_id = stage_bundle(directory, api, metadata, notes, allow_published=True)
-    publish_bundle(api, metadata, args.revision, release_id, sha256(directory/'github-release.json'))
+    release_id = stage_bundle(directory, api, metadata, notes, allow_published=True, tag_object=args.tag_object)
+    publish_bundle(api, metadata, args.revision, release_id, sha256(directory/'github-release.json'),
+                   tag_object=args.tag_object)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['stage', 'receive', 'publish', 'publish-tag', 'verify-bundle', 'fetch-core-source'])
+    parser.add_argument('phase', choices=['stage', 'receive', 'publish', 'publish-tag', 'verify-bundle', 'fetch-core-source', 'tag-identity'])
     parser.add_argument('--repository', default=os.environ.get('GITHUB_REPOSITORY', 'myucxy/TermLink'))
-    parser.add_argument('--directory', type=Path, required=True)
+    parser.add_argument('--directory', type=Path)
     parser.add_argument('--notes', type=Path)
     parser.add_argument('--release-id', type=int)
     parser.add_argument('--revision')
     parser.add_argument('--tag')
+    parser.add_argument('--tag-object')
     parser.add_argument('--metadata-sha256')
     parser.add_argument('--verify-only', action='store_true')
     parser.add_argument('--verification-run', type=int)
-    parser.add_argument('--with-macos', action='store_true',
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--macos-only', action='store_true', help='Verify a macOS-only bundle')
+    scope.add_argument('--with-macos', action='store_true',
                         help='Require and publish the two self-signed macOS ZIPs and verification evidence')
     args = parser.parse_args()
+    if args.phase == 'tag-identity':
+        require(args.tag and args.revision and re.fullmatch('[0-9a-f]{40}', args.revision), 'Invalid client tag identity')
+        for key, value in client_tag_identity(args.tag, args.revision).items():
+            print(f'{key}={value}')
+        return
+    require(args.directory, 'A release directory is required')
+    require(not args.macos_only or args.phase == 'verify-bundle', '--macos-only is only for verify-bundle')
     if args.phase == 'verify-bundle':
-        metadata = prepare_bundle(args.directory.resolve(), with_macos=args.with_macos)
+        metadata = prepare_bundle(args.directory.resolve(), with_macos=args.with_macos, macos_only=args.macos_only)
         print(json.dumps(dict(verified=True, version=metadata['version'], build_number=metadata['build_number'])))
         return
     if args.phase == 'fetch-core-source':
@@ -526,7 +583,8 @@ def main():
     if args.phase == 'stage':
         require(args.notes and args.notes.is_file(), 'Release notes file is required')
     elif args.phase == 'publish-tag':
-        require(args.tag and args.revision and re.fullmatch('[0-9a-f]{40}', args.revision), 'Invalid client tag identity')
+        require(args.tag and args.revision and args.tag_object and re.fullmatch('[0-9a-f]{40}', args.revision) and
+                re.fullmatch('[0-9a-f]{40}', args.tag_object), 'Invalid client tag identity')
     else:
         require(args.release_id and args.release_id > 0 and args.revision and re.fullmatch('[0-9a-f]{40}', args.revision) and
                 args.metadata_sha256 and re.fullmatch('[0-9a-f]{64}', args.metadata_sha256), 'Invalid dispatch identity')

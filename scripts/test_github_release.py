@@ -15,6 +15,32 @@ import github_release as release
 
 
 class ReleaseChecks(unittest.TestCase):
+    def test_tag_release_scope_preserves_full_release_and_rejects_bad_selectors(self):
+        for body, platform in [('', 'all'), ('Previous release notes', 'all'), ('platform=macos', 'macos'),
+                               ('platform=windows', None), ('platform=macos\nplatform=macos', None)]:
+            with self.subTest(body=body), patch.object(release, 'git',
+                    side_effect=['tag', 'a'*40, 'b'*40+'\0build=149\0'+body]):
+                if platform:
+                    self.assertEqual(release.client_tag_identity('v0.3.19', 'a'*40),
+                        dict(version='0.3.19', build=149, platform=platform, tag_object='b'*40))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'tag body'):
+                        release.client_tag_identity('v0.3.19', 'a'*40)
+        with patch.object(release, 'git', return_value='commit'):
+            with self.assertRaisesRegex(ValueError, 'annotated tag'):
+                release.client_tag_identity('v0.3.19', 'a'*40)
+
+    def test_remote_tag_must_have_the_annotation_pinned_by_identity(self):
+        with patch.dict('os.environ', GH_TOKEN='fixture'):
+            api = release.GitHub('example/repo')
+        remote_tag = {'object': {'type': 'tag', 'sha': 'b'*40}}
+        with patch.object(api, 'request', side_effect=[remote_tag, {'object': {'type': 'commit', 'sha': 'a'*40}}]):
+            api.require_tag('v0.3.19', 'a'*40, 'b'*40)
+        with patch.object(api, 'request', return_value=remote_tag) as request:
+            with self.assertRaisesRegex(ValueError, 'annotation or identity changed'):
+                api.require_tag('v0.3.19', 'a'*40, 'c'*40)
+            request.assert_called_once()
+
     def test_stage_waits_for_new_run_instead_of_reusing_failed_history(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
@@ -173,10 +199,12 @@ class ReleaseChecks(unittest.TestCase):
             })
             release.write_json(directory/'github-release.json', {'fixture': True})
             args = argparse.Namespace(directory=directory, tag='v0.3.19', revision='a'*40,
-                                      with_macos=True)
+                                      with_macos=True, tag_object='b'*40)
             metadata = {'version': '0.3.19', 'build_number': 149, 'source_revision': 'a'*40,
                         'macos': True}
-            with patch.object(release, 'validate_bundle', return_value=metadata), \
+            with patch.object(release, 'client_tag_identity', return_value=dict(
+                    version='0.3.19', build=149, platform='all', tag_object='b'*40)), \
+                    patch.object(release, 'validate_bundle', return_value=metadata), \
                     patch.object(release, 'stage_bundle', return_value=12) as stage, \
                     patch.object(release, 'publish_bundle') as publish:
                 release.publish_from_tag(args, unittest.mock.Mock())
@@ -230,8 +258,11 @@ class ReleaseChecks(unittest.TestCase):
             metadata = dict(version='0.3.19', build_number=149, source_revision='a'*40)
             evidence = dict(verified=True, manifest_sha256='b'*64, **metadata)
             release.write_json(directory/'ci-verification.json', evidence)
-            args = argparse.Namespace(directory=directory, tag='v0.3.19', revision='a'*40)
-            with patch.object(release, 'validate_bundle', return_value=metadata), \
+            args = argparse.Namespace(directory=directory, tag='v0.3.19', revision='a'*40,
+                                      with_macos=False, tag_object='b'*40)
+            with patch.object(release, 'client_tag_identity', return_value=dict(
+                    version='0.3.19', build=149, platform='all', tag_object='b'*40)), \
+                    patch.object(release, 'validate_bundle', return_value=metadata), \
                     patch.object(release, 'stage_bundle') as stage, patch.object(release, 'publish_bundle') as publish:
                 with self.assertRaisesRegex(ValueError, 'verification evidence'):
                     release.publish_from_tag(args, unittest.mock.Mock())
@@ -269,60 +300,103 @@ class ReleaseChecks(unittest.TestCase):
             self.assertTrue(first.has_header('Authorization'))
             self.assertFalse(second.has_header('Authorization'))
 
-    def test_bundle_rejects_changed_binary_metadata_and_source(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            policy = root/'release/github-release-policy.json'
-            policy.parent.mkdir()
-            release.write_json(policy, dict(android_signer_sha256='c'*64, windows_signer_sha1='d'*40))
-            core = 'e'*40
-            library = b'fixture native binary'
-            lock = dict(revision=core, source_dirty=False, artifacts=[dict(path='native/library.dll', sha256=hashlib.sha256(library).hexdigest())])
-            release.write_json(root/'terminal-core.lock.json', lock)
-            directory = root/'artifacts/release/0.3.6-136'
-            directory.mkdir(parents=True)
-            artifacts = []
-            for kind, name in [('apk', 'TermLink-Android-0.3.6-136.apk'), ('setup', 'TermLink-Setup-0.3.6.136-x64.exe')]:
-                (directory/name).write_bytes(b'fixture '+kind.encode())
-                artifacts.append(dict(path='artifacts/release/0.3.6-136/'+name, type=kind, version='0.3.6',
-                                      size=(directory/name).stat().st_size, sha256=release.sha256(directory/name)))
-            manifest = dict(version='0.3.6', build_number=136, source_revision='a'*40, core_revision=core,
-                            release_mode='production', artifacts=artifacts)
-            release.write_json(directory/'artifact-manifest.json', manifest)
-            source = directory/'TermLink-0.3.6-136-source.zip'
-            with zipfile.ZipFile(source, 'w') as archive:
-                row = dict(path='termlink/native/library.dll', size=len(library), sha256=hashlib.sha256(library).hexdigest())
-                info = zipfile.ZipInfo(row['path'])
-                info.external_attr = 0o100644 << 16
-                archive.writestr(info, library)
-                archive.writestr('README-SOURCE.md', 'fixture source')
-                archive.writestr('SOURCE-MANIFEST.json', json.dumps(dict(application_revision='a'*40,
-                    core_revision=core, version='0.3.6', build_number=136, core_dependencies_vendored=True,
-                    release_artifact_manifest=dict(sha256=release.sha256(directory/'artifact-manifest.json')), files=[row])))
-            release.write_json(source.with_name(source.name+'.sha256.json'), dict(archive=source.name, sha256=release.sha256(source)))
-            (directory/'SHA256SUMS').write_text('fixture checksums')
-            metadata = dict(schema_version=1, version='0.3.6', build_number=136, source_revision='a'*40,
-                            core_revision=core, signers=release.read_json(policy), files=[dict(name=name,
-                            size=(directory/name).stat().st_size, sha256=release.sha256(directory/name))
-                            for name in sorted(release.expected_names('0.3.6', 136))])
-            release.write_json(directory/'github-release.json', metadata)
-            def fixture_git(*arguments):
-                if arguments[0] == 'show':
-                    return (root/arguments[1].split(':', 1)[1]).read_text()
-                if arguments[0] == 'ls-tree':
-                    blob = hashlib.sha1(b'blob '+str(len(library)).encode()+b'\0'+library).hexdigest()
-                    return '100644 blob '+blob+'\tnative/library.dll\0'
-                if arguments == ('rev-parse', 'HEAD'):
-                    return 'f'*40
-                return 'a'*40
-            with patch.object(release, 'ROOT', root), patch.object(release, 'git', side_effect=fixture_git):
-                self.assertEqual(release.validate_bundle(directory, 'a'*40)['version'], '0.3.6')
-                digest = release.sha256(directory/'github-release.json')
-                with self.assertRaises(ValueError):
-                    release.validate_bundle(directory, 'a'*40, '0'*64)
-                (directory/artifacts[0]['path'].split('/')[-1]).write_bytes(b'tampered')
-                with self.assertRaises(ValueError):
-                    release.validate_bundle(directory, 'a'*40, digest)
+    def test_bundles_bind_signed_packages_to_corresponding_source(self):
+        for macos_only in (False, True):
+            with self.subTest(macos_only=macos_only), tempfile.TemporaryDirectory() as root:
+                root = Path(root)
+                version, build, revision, core = '0.3.19', 149, 'a'*40, 'e'*40
+                policy = root/'release/github-release-policy.json'
+                policy.parent.mkdir()
+                release.write_json(policy, dict(android_signer_sha256='c'*64, windows_signer_sha1='d'*40))
+                mac_policy = dict(schema_version=1, signer_sha1='c'*40, signer_sha256='d'*64, bundle_id='dev.termlink.desktop')
+                release.write_json(root/'release/github-macos-signing-policy.json', mac_policy)
+                release.write_json(root/'terminal-core.macos.lock.json', dict(revision=core, source_dirty=False))
+                library = b'fixture native binary'
+                lock = dict(revision=core, source_dirty=False, artifacts=[dict(path='native/library.dll', sha256=hashlib.sha256(library).hexdigest())])
+                release.write_json(root/'terminal-core.lock.json', lock)
+                directory = root/'artifacts/release/0.3.19-149'
+                directory.mkdir(parents=True)
+                artifacts = []
+                for rid in release.MACOS_RIDS:
+                    name = release.macos_zip_name(version, build, rid)
+                    (directory/name).write_bytes(b'fixture '+rid.encode())
+                    evidence = dict(**mac_policy, verified=True, notarized=False, rid=rid, filename=name,
+                        version=version, build_number=build, source_revision=revision, core_revision=core,
+                        size=(directory/name).stat().st_size, sha256=release.sha256(directory/name))
+                    release.write_json(directory/f'macos-{rid}-verification.json', evidence)
+                    if macos_only:
+                        artifacts.append(dict(path='artifacts/release/0.3.19-149/'+name, type='macos-zip',
+                            platform='macos', rid=rid, version=version, size=evidence['size'], sha256=evidence['sha256']))
+                if macos_only:
+                    with self.assertRaisesRegex(ValueError, 'architecture'):
+                        release.artifact_types_from_manifest({'artifacts': artifacts[:1]}, macos_only=True)
+                    with self.assertRaisesRegex(ValueError, 'architecture'):
+                        release.artifact_types_from_manifest({'artifacts': [artifacts[0], artifacts[0]]}, macos_only=True)
+                else:
+                    for kind, name in [('apk', 'TermLink-Android-0.3.19-149.apk'), ('setup', 'TermLink-Setup-0.3.19.149-x64.exe')]:
+                        (directory/name).write_bytes(b'fixture '+kind.encode())
+                        artifacts.append(dict(path='artifacts/release/0.3.19-149/'+name, type=kind, version=version,
+                            size=(directory/name).stat().st_size, sha256=release.sha256(directory/name)))
+                manifest = dict(version=version, build_number=build, source_revision=revision, core_revision=core,
+                                release_mode='production', artifacts=artifacts)
+                release.write_json(directory/'artifact-manifest.json', manifest)
+                source = directory/'TermLink-0.3.19-149-source.zip'
+                with zipfile.ZipFile(source, 'w') as archive:
+                    row = dict(path='termlink/native/library.dll', size=len(library), sha256=hashlib.sha256(library).hexdigest())
+                    info = zipfile.ZipInfo(row['path'])
+                    info.external_attr = 0o100644 << 16
+                    archive.writestr(info, library)
+                    archive.writestr('README-SOURCE.md', 'fixture source')
+                    archive.writestr('SOURCE-MANIFEST.json', json.dumps(dict(application_revision=revision,
+                        core_revision=core, version=version, build_number=build, core_dependencies_vendored=True,
+                        release_artifact_manifest=dict(sha256=release.sha256(directory/'artifact-manifest.json')), files=[row])))
+                release.write_json(source.with_name(source.name+'.sha256.json'), dict(archive=source.name, sha256=release.sha256(source)))
+
+                def fixture_git(*arguments):
+                    if arguments[0] == 'show':
+                        return (root/arguments[1].split(':', 1)[1]).read_text()
+                    if arguments[0] == 'ls-tree':
+                        blob = hashlib.sha1(b'blob '+str(len(library)).encode()+b'\0'+library).hexdigest()
+                        return '100644 blob '+blob+'\tnative/library.dll\0'
+                    return '' if arguments[0] == 'status' else revision
+
+                with patch.object(release, 'ROOT', root), patch.object(release, 'git', side_effect=fixture_git):
+                    metadata = release.prepare_bundle(directory, with_macos=not macos_only, macos_only=macos_only)
+                    self.assertEqual(len(metadata['files']), 8 if macos_only else 10)
+                    self.assertIn('SHA256SUMS', {row['name'] for row in metadata['files']})
+                    digest = release.sha256(directory/'github-release.json')
+                    self.assertEqual(release.validate_bundle(directory, revision, digest, with_macos=not macos_only, macos_only=macos_only), metadata)
+                    with self.assertRaisesRegex(ValueError, 'metadata digest'):
+                        release.validate_bundle(directory, revision, '0'*64, with_macos=not macos_only, macos_only=macos_only)
+                    if macos_only:
+                        identity = dict(version=version, build=build, platform='macos', tag_object='b'*40)
+                        args = argparse.Namespace(directory=directory, tag='v'+version, revision=revision,
+                                                with_macos=True, tag_object=identity['tag_object'])
+                        api = unittest.mock.Mock()
+                        with patch.object(release, 'client_tag_identity', return_value=identity), \
+                                patch.object(release, 'stage_bundle', return_value=12) as stage, \
+                                patch.object(release, 'publish_bundle') as publish:
+                            release.publish_from_tag(args, api)
+                            self.assertIn('Apple Silicon and Intel', stage.call_args.args[3])
+                            self.assertNotIn('Android APK', stage.call_args.args[3])
+                            self.assertEqual(publish.call_args.kwargs['tag_object'], args.tag_object)
+                            identity['build'] += 1
+                            with self.assertRaisesRegex(ValueError, 'batch does not match'):
+                                release.publish_from_tag(args, api)
+                            stage.assert_called_once()
+                        extra = directory/'TermLink-Android-0.3.19-149.apk'
+                        extra.touch()
+                        with self.assertRaisesRegex(ValueError, 'Unexpected files'):
+                            release.validate_bundle(directory, revision, macos_only=True)
+                        extra.unlink()
+                        changed = release.read_json(directory/'artifact-manifest.json')
+                        changed['artifacts'].reverse()
+                        release.write_json(directory/'artifact-manifest.json', changed)
+                        with self.assertRaisesRegex(ValueError, 'different client manifest'):
+                            release.prepare_bundle(directory, macos_only=True)
+                    (directory/Path(artifacts[0]['path']).name).write_bytes(b'tampered')
+                    with self.assertRaisesRegex(ValueError, 'Release file changed'):
+                        release.validate_bundle(directory, revision, with_macos=not macos_only, macos_only=macos_only)
 
 
 if __name__ == '__main__':

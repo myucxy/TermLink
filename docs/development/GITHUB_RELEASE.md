@@ -1,14 +1,16 @@
 # GitHub 客户端发布管道
 
-客户端正式发布由附注标签 `vX.Y.Z` 触发。GitHub Actions 在同一源码提交上构建和签名 Android APK、Windows x64 Setup、Apple Silicon 和 Intel 的 macOS ZIP，
-校验固定签名指纹、Windows RFC3161 时间戳及载荷、Android 签名、双端原生依赖和可下载的完整对应源码。
+客户端正式发布由附注标签 `vX.Y.Z` 触发。全平台标签会构建 Android APK、Windows x64 Setup 和两种 macOS ZIP。
+macOS 专发标签构建 Apple Silicon 和 Intel 两种 ZIP。所有批次都核验各平台的签名和包内容，并附上匹配的完整对应源码。
 `Build clients from tag` 通过后，独立发布任务将核验过的同一批字节上传到 GitHub Release。
 Server 继续使用 [`server-vX.Y.Z` 标签流程](../RELEASE_RUNBOOK.md#server-标签发布与-docker-hub-交接)。
 
 1. 查询实际的 GitHub Releases 及迁移前 AppShip 的最终版本，分配严格递增的 version/build。等待目标 `main` 提交的 `Repository checks` 全部通过。
-2. 先在 `main` 上手动运行 `Build clients from tag` 验证签名。`all` 验证整个批次的构建，`macos` 只验证两种 Mac 架构。演练沿用已核验的 version/build，保留日志。
-3. 经正式发布确认后，对目标提交创建 `git tag -a vX.Y.Z -m "build=N" <commit>`，随后单独推送该标签。一次失败重试使用同一标签和构建编号。
-4. 核验 Release 中的 APK、Setup、两个 macOS 应用 ZIP、对应源码 ZIP、sidecar、`artifact-manifest.json`、`github-release.json` 和 `SHA256SUMS`。
+2. 先在 `main` 上手动运行 `Build clients from tag` 验证签名。`all` 验证整个批次的构建，`macos` 验证两种 Mac 架构及对应源码的组装。演练沿用已核验的 version/build，保留日志。
+3. 经正式发布确认后，为目标提交创建附注标签，再单独推送该标签。失败重试沿用同一标签和构建编号。
+   - 全平台使用 `git tag -a vX.Y.Z -m "build=N" <commit>`。
+   - 仅发布 macOS 使用 `git tag -a vX.Y.Z -m "build=N" -m "platform=macos" <commit>`。第二段只写 `platform=macos`。
+4. 核验 Release 中的两个 macOS 应用 ZIP、各架构验签记录、对应源码 ZIP 和 sidecar、`artifact-manifest.json`、`github-release.json` 与 `SHA256SUMS`。全平台版本还包含 Android APK 和 Windows Setup。
 
 签名材料保存在 `github-client-signing` 环境 Secrets，允许 `main` 演练及受规则集限制的 `v*` 标签。
 签名步骤专用的密钥随托管 runner 作业清理，发布 job 只读取核验后的产物，并使用当次 GitHub 令牌。
