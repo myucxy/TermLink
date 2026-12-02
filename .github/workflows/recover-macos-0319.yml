@@ -57,6 +57,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          script = Path('scripts/github_release.py')
+          code = script.read_text()
+          old = "body=notes, draft=True, prerelease=False))"
+          assert code.count(old) == 1
+          code = code.replace(old, "body=notes, draft=True, prerelease=False, make_latest='false'))")
+          old = "raise RuntimeError(f'GitHub {method} {path.split("?")[0]} failed: HTTP {error.code}') from None"
+          assert code.count(old) == 1
+          code = code.replace(old, "detail = json.loads(error.read(16384))\n            "
+              "message = str(detail.get('message', '')) + ' ' + '; '.join(str(row.get('message', '')) for row in detail.get('errors', []) if isinstance(row, dict))\n            "
+              "raise RuntimeError(f'GitHub {method} {path.split(chr(63))[0]} failed: HTTP {error.code}: {message.strip()}') from None")
+          script.write_text(code)
+          PYTHON
           if ! python3 scripts/github_release.py publish-tag --directory artifacts/github-client-assets \
             --tag "$RELEASE_TAG" --revision "$CLIENT_REVISION" --tag-object "$CLIENT_TAG_OBJECT" --with-macos \
             > "$RUNNER_TEMP/publication.log" 2>&1; then
