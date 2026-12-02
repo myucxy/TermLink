@@ -93,7 +93,7 @@ func newTestUserPortalActionRepository(now time.Time) *testUserPortalActionRepos
 		}},
 		pcs: []store.UserPortalPC{{
 			ID: pcID, Name: "Workstation", Platform: "windows", Architecture: "x64",
-			AgentVersion: "2.0.0", RemoteRoutingEnabled: true, Online: true,
+			AgentVersion: "2.0.0", RemoteRoutingEnabled: true, Online: true, AgentAuthorized: true,
 		}},
 		sessions: []store.UserPortalSession{{
 			ID: sessionID, PCID: pcID, PCName: "Workstation", State: "EXITED",
@@ -198,7 +198,7 @@ func TestUserPortalPagesRenderScopedSensitiveActionsAndPrivacyStates(t *testing.
 		target   string
 		contains []string
 	}{
-		{"/account?section=devices", []string{"撤销设备", `type="hidden" name="reason" value="系统自动记录"`}},
+		{"/account?section=devices", []string{"撤销设备", `type="hidden" name="reason" value="系统自动记录"`, `data-confirm-action="device-delete" data-device="Pixel"`}},
 		{"/account?section=pcs", []string{"单人控制（默认）", "申请接管", "协同控制", "本地输入优先", "策略 v4"}},
 		{"/account?section=sessions", []string{"终端历史由在线的 Windows 主机保存和提供"}},
 		{"/account?section=privacy&deletion_id=" + repository.deletion.ID.String(), []string{"账号注销", "7 天冷静期", "再次输入“删除我的账号”"}},
@@ -212,7 +212,7 @@ func TestUserPortalPagesRenderScopedSensitiveActionsAndPrivacyStates(t *testing.
 				t.Errorf("GET %s omitted %q", fixture.target, expected)
 			}
 		}
-		for _, forbidden := range []string{"artifact_object_key", "object_key", "terminal_content", "private-key"} {
+		for _, forbidden := range []string{"artifact_object_key", "object_key", "terminal_content", "private-key", "onsubmit="} {
 			if strings.Contains(response.Body.String(), forbidden) {
 				t.Errorf("GET %s exposed %q", fixture.target, forbidden)
 			}

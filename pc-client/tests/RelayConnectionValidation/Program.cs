@@ -26,7 +26,7 @@ if (args.Contains("--verify-installed-ai-catalog", StringComparer.Ordinal))
     await Check("actual portable native catalog across encrypted route", ValidateNativeCatalogRouteAsync);
 await Check("origin, token and callback validation", ValidateSecurityAsync);
 await Check("browser PKCE and loopback callback", ValidateBrowserAsync);
-await Check("enrollment, signed Relay, presence and retry", ValidateConnectionAsync);
+await Check("Mac automatic Relay after sign-in, reconnect, pause and restart", ValidateConnectionAsync);
 await Check("account-isolated retained identity and token deletion", ValidateAccountsAsync);
 await Check("registration conflict requires matching signed identity", ValidateConflictAsync);
 await Check("sign-out cancels browser authorization", ValidateCancellationAsync);
@@ -151,13 +151,12 @@ static async Task ValidateConnectionAsync()
     var authorization = new FixtureAuthorization(server);
     await using var service = await Create(server, secrets, authorization);
     Require(service.Snapshot.State == AgentConnectionState.NotConfigured && !service.Snapshot.AccountLinked, "Initial state.");
-    await service.AuthorizeAsync("Mac validation", CancellationToken.None);
-    Require(service.Snapshot.AccountLinked && !service.Snapshot.RemoteAccessEnabled, "Login must not enable remote access.");
-    Require(server.Upserts > 0 && server.InvalidProofs == 0, "Signed enrollment.");
     server.DropNext = true;
-    await service.SetRemoteAccessAsync(true, CancellationToken.None);
+    await service.AuthorizeAsync("Mac validation", CancellationToken.None);
+    Require(service.Snapshot.AccountLinked && service.Snapshot.RemoteAccessEnabled, "Mac sign-in must start automatic Relay.");
+    Require(server.Upserts > 0 && server.InvalidProofs == 0, "Signed enrollment.");
     await Until(() => service.Snapshot.State == AgentConnectionState.Connected && server.Connections >= 2 &&
-        service.Snapshot.Devices.Count > 0);
+        service.Snapshot.Devices.Count > 0 && server.Pings > 0);
     Require(server.InvalidProofs == 0 && server.Pings > 0, "Signed WebSocket/liveness.");
     Require(server.EmptyProductCapabilities, "Premature terminal/file/AI capability advertisement.");
     await service.RetryAsync(CancellationToken.None);
@@ -165,11 +164,17 @@ static async Task ValidateConnectionAsync()
     await service.SetRemoteAccessAsync(false, CancellationToken.None);
     Require(service.Snapshot.State == AgentConnectionState.Offline && !service.Snapshot.RemoteAccessEnabled, "Disable remote access.");
     var count = server.Connections;
-    await Task.Delay(200);
-    Require(server.Connections == count, "Disabled connection restarted.");
-    await service.SetRemoteAccessAsync(true, CancellationToken.None);
-    await Until(() => service.Snapshot.State == AgentConnectionState.Connected);
+    await service.AuthorizeAsync("Mac validation", CancellationToken.None);
+    Require(service.Snapshot.AccountLinked && !service.Snapshot.RemoteAccessEnabled, "Reauthorization lost the saved pause.");
     await service.DisposeAsync();
+    await using var paused = await Create(server, secrets, authorization);
+    Require(paused.Snapshot.AccountLinked && paused.Snapshot.State == AgentConnectionState.Offline && !paused.Snapshot.RemoteAccessEnabled,
+        "A paused Relay connection resumed after restart.");
+    await Task.Delay(200);
+    Require(server.Connections == count, "A paused account opened a Relay socket.");
+    await paused.SetRemoteAccessAsync(true, CancellationToken.None);
+    await Until(() => paused.Snapshot.State == AgentConnectionState.Connected);
+    await paused.DisposeAsync();
     await using var restored = await Create(server, secrets, authorization);
     await Until(() => restored.Snapshot.State == AgentConnectionState.Connected);
     Require(restored.Snapshot.AccountLinked, "Persisted account did not reconnect.");
@@ -262,12 +267,56 @@ static async Task ValidateHostAsync()
         .AsTask().GetAwaiter().GetResult().Payload!;
     Require((await Command(LocalAgentCommand.ConfigureServer, new ConfigureServerPayload(server.Origin))).Success, "Host server configuration.");
     Require((await Command(LocalAgentCommand.BeginAccountAuthorization, new AccountAuthorizationPayload("Mac Host"))).Success, "Host authorization.");
-    Require((await Command(LocalAgentCommand.SetRemoteAccess, new SetRemoteAccessPayload(true))).Success, "Host remote enable.");
     await Until(() => Status().ConnectionState == AgentConnectionState.Connected);
     var status = Status();
     PcContractValidator.Validate(status);
     Require(status.AccountLinked && status.Identity.Platform == PcPlatform.MacOS && status.Capabilities.Count == 0, "Host snapshot capability truth.");
     Require((await Command(LocalAgentCommand.Login, new LoginPayload("user", "password", "Mac"))).Code == "ACCOUNT_BROWSER_AUTHORIZATION_REQUIRED", "Password login enabled.");
+    Require((await Command(LocalAgentCommand.SetRemoteAccess, new SetRemoteAccessPayload(false))).Success, "Host remote disable before route checks.");
+    using (var saved = JsonDocument.Parse(((MemorySecrets)platform.SecretStore).Values["relay-active-account-v1"]))
+    {
+        var account = saved.RootElement;
+        var retained = account.GetProperty("Identity");
+        var privateMaterial = Convert.FromBase64String(retained.GetProperty("PrivateMaterial").GetString()!);
+        var signing = privateMaterial[..32]; var exchange = privateMaterial[32..];
+        try
+        {
+            using var identity = new DeviceIdentity(signing, exchange);
+            using var http = new HttpClient();
+            var pcId = retained.GetProperty("PcId").GetGuid();
+            var deviceId = retained.GetProperty("DeviceId").GetGuid();
+            var prefix = $"/v1/pcs/{pcId:D}";
+            var upserts = server.Upserts;
+            var claims = server.EmptyClaimRequests;
+            foreach (var (method, path, expected) in new[] {
+                (HttpMethod.Post, prefix + "/file-operations/claim", HttpStatusCode.NoContent),
+                (HttpMethod.Get, prefix + "/file-operations/claim", HttpStatusCode.NotFound),
+                (HttpMethod.Post, prefix + "/file-operations/claim/extra", HttpStatusCode.NotFound),
+                (HttpMethod.Post, prefix + "/extra/file-operations/claim", HttpStatusCode.NotFound),
+                (HttpMethod.Post, "/v1/pcs/not-a-guid/file-operations/claim", HttpStatusCode.NotFound),
+                (HttpMethod.Post, prefix, HttpStatusCode.NotFound),
+                (HttpMethod.Put, prefix + "/extra", HttpStatusCode.NotFound),
+                (HttpMethod.Put, "/v1/pcs/not-a-guid", HttpStatusCode.NotFound) })
+            {
+                using var request = new HttpRequestMessage(method, server.Origin + path);
+                foreach (var header in RelaySecurity.Proof(method, path, [], deviceId, identity, account.GetProperty("AccessToken").GetString()!))
+                    request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                if (method != HttpMethod.Get) request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString("D"));
+                using var response = await http.SendAsync(request);
+                Require(response.StatusCode == expected && (await response.Content.ReadAsByteArrayAsync()).Length == 0,
+                    "An empty claim or incorrect PC route violated its response contract.");
+            }
+            Require(server.Upserts == upserts && server.EmptyClaimRequests == claims + 1,
+                "An incorrect method/path reached the metadata or claim route.");
+            Require(server.EmptyClaims.Last() == ("POST", prefix + "/file-operations/claim", 0),
+                "The signed empty claim did not reach its exact method/path contract.");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(privateMaterial);
+            CryptographicOperations.ZeroMemory(signing); CryptographicOperations.ZeroMemory(exchange);
+        }
+    }
     Require((await Command(LocalAgentCommand.SignOut)).Success && !Status().AccountLinked, "Host sign-out.");
 }
 
@@ -365,7 +414,7 @@ static async Task ValidateDeniedAsync()
     await service.AuthorizeAsync("Mac", CancellationToken.None);
     var device = server.LastDeviceId;
     server.DenySelf = true;
-    await service.SetRemoteAccessAsync(true, CancellationToken.None);
+    await service.RetryAsync(CancellationToken.None);
     await Until(() => service.Snapshot.State == AgentConnectionState.ReauthenticationRequired);
     var attempts = server.Conflicts;
     await Task.Delay(200);
@@ -601,6 +650,9 @@ internal sealed class RelayFixture : IAsyncDisposable
     public bool WrongDiscoveryEndpoint { get; set; }
     public bool InvalidWelcome { get; set; }
     public bool EmptyProductCapabilities { get; private set; }
+    private int emptyClaimRequests;
+    public int EmptyClaimRequests => Volatile.Read(ref emptyClaimRequests);
+    public ConcurrentQueue<(string Method, string Path, int BodyLength)> EmptyClaims { get; } = new();
     public Guid LastDeviceId { get; private set; }
     public string RefreshSubject { get; set; } = "A";
     private sealed record Device(string Signing, string Exchange, string Name, string Subject);
@@ -672,9 +724,21 @@ internal sealed class RelayFixture : IAsyncDisposable
                     exchange_public_key = Convert.ToBase64String(mobile.Exchange.PublicKey), signing_public_key = Convert.ToBase64String(mobile.SigningPublicKey) } };
                 await Json(context, new { key_epoch = 1, items }); return;
             }
-            if (path.StartsWith("/v1/pcs/", StringComparison.Ordinal))
+            var segments = path.Split('/');
+            var pcRoute = segments.Length >= 4 && segments[0] == "" && segments[1] == "v1" && segments[2] == "pcs" &&
+                Guid.TryParse(segments[3], out var routePcId) && routePcId != Guid.Empty;
+            if (pcRoute && segments.Length == 6 && segments[4] == "file-operations" && segments[5] == "claim" &&
+                context.Request.HttpMethod == "POST")
             {
-                metadataPCId = Guid.Parse(path.Split('/')[3]);
+                EmptyClaims.Enqueue((context.Request.HttpMethod, path, bytes.Length));
+                Interlocked.Increment(ref emptyClaimRequests);
+                context.Response.StatusCode = 204;
+                context.Response.Close();
+                return;
+            }
+            if (pcRoute && segments.Length == 4 && context.Request.HttpMethod == "PUT")
+            {
+                metadataPCId = Guid.Parse(segments[3]);
                 using var metadata = JsonDocument.Parse(bytes);
                 var value = metadata.RootElement;
                 AiMetadata = value.GetProperty("capabilities").EnumerateArray().Any(v => v.GetString() == "ai_agent_v1");

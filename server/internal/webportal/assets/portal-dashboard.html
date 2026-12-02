@@ -10,14 +10,15 @@
   <script src="/assets/theme-init.js?v=01b-v11"></script>
   <link rel="stylesheet" href="/assets/site.css?v=step-up-v2">
   <link rel="stylesheet" href="/assets/admin.css?v=01b-v17">
-  <link rel="stylesheet" href="/assets/portal-dashboard.css?v=account-shell-v5">
-  <script src="/assets/theme.js?v=theme-sync-v1" defer></script>
+  <link rel="stylesheet" href="/assets/portal-dashboard.css?v=account-shell-v6">
+  <script src="/assets/theme.js?v=sensitive-submit-v2" defer></script>
 </head>
 <body class="admin-body portal-body">
   <div class="admin-shell portal-account-shell">
     <aside class="admin-sidebar portal-user-sidebar">
       <a class="brand admin-brand" href="/" aria-label="TermLink 首页"><img class="brand-mark" src="/assets/termlink-app-icon.svg" alt=""><span><strong>TermLink</strong><small>Account Center</small></span></a>
       <nav class="admin-nav portal-user-nav" aria-label="用户中心">
+        <a href="/app/">工作台</a>
         <a href="/account?section=overview"{{if eq .Section "overview"}} aria-current="page"{{end}}>仪表盘</a>
         <a href="/account?section=devices"{{if eq .Section "devices"}} aria-current="page"{{end}}>设备</a>
         <a href="/account?section=pcs"{{if eq .Section "pcs"}} aria-current="page"{{end}}>PC Agent</a>
@@ -55,7 +56,7 @@
       {{end}}
 
       {{if eq .Section "devices"}}
-      <section class="portal-card"><div class="portal-card-heading"><div><p class="eyebrow">OWNED DEVICES</p><h2>账号设备</h2><p>禁用会阻止设备登录；删除会清理设备记录，之后该设备重新登录即可重新注册。历史“撤销设备”操作仍由禁用流程覆盖。</p></div><span class="count-pill">最近 {{len .Devices}} 个</span></div><div class="portal-table-wrap"><table class="portal-table account-action-table"><thead><tr><th>设备</th><th>类型</th><th>信任</th><th>在线</th><th>最后活动</th><th>登记时间</th><th>安全操作</th></tr></thead><tbody>{{range .Devices}}<tr><td><strong>{{.Name}}</strong><small>{{shortID .ID}}</small></td><td>{{.Type}}</td><td>{{if eq .TrustState "DISABLED"}}<span class="portal-state state-DISABLED">已禁用 / Disabled</span>{{else}}<span class="portal-state state-{{.TrustState}}">{{.TrustState}}</span>{{end}}</td><td>{{if .Online}}在线{{else}}离线{{end}}</td><td>{{if .LastSeenAt}}{{formatTime .LastSeenAt}}{{else}}尚未上报{{end}}</td><td>{{formatTime .CreatedAt}}</td><td>{{if $.SensitiveActionsAvailable}}<div class="table-actions">{{if ne .TrustState "DISABLED"}}<form action="/account/devices/{{.ID}}/disable" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="idempotency_key" value="{{actionKey $.IdempotencyKey (printf "device-disable:%s" .ID)}}"><input type="hidden" name="reason" value="系统自动记录"><button type="submit">禁用</button></form>{{end}}<form action="/account/devices/{{.ID}}/delete" method="post" onsubmit="return confirm('确认删除此设备？删除后可重新注册。 / Delete this device? It can register again later.');"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="idempotency_key" value="{{actionKey $.IdempotencyKey (printf "device-delete:%s" .ID)}}"><input type="hidden" name="reason" value="系统自动记录"><button class="danger-outline" type="submit">删除</button></form></div>{{else}}—{{end}}</td></tr>{{else}}<tr><td colspan="7" class="empty-cell">当前账号没有已登记设备。</td></tr>{{end}}</tbody></table></div></section>
+      <section class="portal-card"><div class="portal-card-heading"><div><p class="eyebrow">OWNED DEVICES</p><h2>账号设备</h2><p>禁用会阻止设备登录；删除会清理设备记录，之后该设备重新登录即可重新注册。历史“撤销设备”操作仍由禁用流程覆盖。</p></div><span class="count-pill">最近 {{len .Devices}} 个</span></div><div class="portal-table-wrap"><table class="portal-table account-action-table"><thead><tr><th>设备</th><th>类型</th><th>信任</th><th>在线</th><th>最后活动</th><th>登记时间</th><th>安全操作</th></tr></thead><tbody>{{range .Devices}}<tr><td><strong>{{.Name}}</strong><small>{{shortID .ID}}</small></td><td>{{.Type}}</td><td>{{if eq .TrustState "DISABLED"}}<span class="portal-state state-DISABLED">已禁用 / Disabled</span>{{else}}<span class="portal-state state-{{.TrustState}}">{{.TrustState}}</span>{{end}}</td><td>{{if .Online}}在线{{else}}离线{{end}}</td><td>{{if .LastSeenAt}}{{formatTime .LastSeenAt}}{{else}}尚未上报{{end}}</td><td>{{formatTime .CreatedAt}}</td><td>{{if $.SensitiveActionsAvailable}}<div class="table-actions">{{if ne .TrustState "DISABLED"}}<form action="/account/devices/{{.ID}}/disable" method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="idempotency_key" value="{{actionKey $.IdempotencyKey (printf "device-disable:%s" .ID)}}"><input type="hidden" name="reason" value="系统自动记录"><button type="submit">禁用</button></form>{{end}}<form action="/account/devices/{{.ID}}/delete" method="post" data-confirm-action="device-delete" data-device="{{.Name}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="idempotency_key" value="{{actionKey $.IdempotencyKey (printf "device-delete:%s" .ID)}}"><input type="hidden" name="reason" value="系统自动记录"><button class="danger-outline" type="submit">删除</button></form></div>{{else}}—{{end}}</td></tr>{{else}}<tr><td colspan="7" class="empty-cell">当前账号没有已登记设备。</td></tr>{{end}}</tbody></table></div></section>
       {{end}}
 
       {{if eq .Section "pcs"}}

@@ -160,7 +160,7 @@
         <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
           <StackPanel VerticalAlignment="Center">
             <TextBlock x:Name="CurrentPageTitleText" Text="{Binding CurrentPage.Title}" FontSize="18" FontWeight="SemiBold" />
-            <TextBlock x:Name="CurrentPageSubtitleText" Text="{Binding CurrentPageSubtitle}" Classes="muted" FontSize="12" />
+            <TextBlock x:Name="CurrentPageSubtitleText" Text="{Binding CurrentPageSubtitle}" ToolTip.Tip="{Binding CurrentPageSubtitle}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
           </StackPanel>
           <Border x:Name="ServerStatusPill"
                   Grid.Column="1"
@@ -193,7 +193,7 @@
             Margin="28,0,28,26"
             HorizontalAlignment="Right"
             VerticalAlignment="Bottom"
-            IsVisible="{Binding HasNotice}">
+            IsVisible="{Binding !Settings.CommandEditorOpen}">
         <Border Classes="notice" IsVisible="{Binding IsInfoNotice}">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
             <StackPanel>
@@ -231,122 +231,164 @@
         <ScrollViewer x:Name="DevicesPageRoot" IsVisible="{Binding IsDevicesPageSelected}" HorizontalScrollBarVisibility="Disabled" AllowAutoHide="False">
           <StackPanel x:Name="DevicesContentRoot" MaxWidth="{DynamicResource TermLinkContentMaxWidth}" HorizontalAlignment="Stretch" Spacing="18" Margin="0,0,16,0">
             <Border x:Name="ConnectionPageRoot" Classes="card">
-              <StackPanel Spacing="16">
-                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="20">
-                  <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
-                    <Border Classes="status-dot" Classes.online="{Binding IsConnected}" VerticalAlignment="Center" />
-                    <StackPanel Grid.Column="1">
-                      <TextBlock Text="{Binding RemoteAccessTitle}" FontSize="18" FontWeight="SemiBold" />
-                      <TextBlock Text="{Binding RemoteAccessDetail}" Classes="muted" TextWrapping="Wrap" Margin="0,2,0,0" />
+              <StackPanel Spacing="12">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                  <TextBlock Text="{Binding RemoteAccessTitle}" Classes="section-title" VerticalAlignment="Center" />
+                  <Border Grid.Column="1" Classes="status-pill" Classes.positive="{Binding IsConnected}"
+                          Classes.warning="{Binding IsConnectionBusy}" VerticalAlignment="Center"
+                          ToolTip.Tip="{Binding ServerConnectionToolTip}">
+                    <StackPanel Orientation="Horizontal" Spacing="7">
+                      <Border Classes="status-dot" Classes.online="{Binding IsConnected}" Classes.warning="{Binding IsConnectionBusy}"
+                              VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding StatusText}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
                     </StackPanel>
-                  </Grid>
-                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <Button Classes="primary" Content="{x:Static text:PresentationText.Enable}"
-                            IsVisible="{Binding CanEnableRemoteAccess}"
-                            Command="{Binding SetRemoteAccessCommand}" CommandParameter="true" />
-                    <Button Classes="danger" Content="{x:Static text:PresentationText.Stop}"
-                            IsVisible="{Binding CanDisableRemoteAccess}"
-                            Command="{Binding SetRemoteAccessCommand}" CommandParameter="false" />
-                    <Button Classes="primary" Content="{x:Static text:PresentationText.SignInAgain}"
-                            IsVisible="{Binding RequiresReauthentication}"
-                            Command="{Binding OpenAccountSettingsCommand}" />
-                    <Button Classes="subtle" Content="{x:Static text:PresentationText.RetryNow}"
-                            IsVisible="{Binding CanRetryConnection}"
-                            Command="{Binding RetryConnectionCommand}" />
-                  </StackPanel>
+                  </Border>
                 </Grid>
+                <TextBlock Text="{Binding RemoteAccessDetail}" Classes="muted" TextWrapping="Wrap" />
+                <WrapPanel>
+                  <Button x:Name="ResumeConnectionButton" Classes="primary" Content="{Binding EnableRemoteAccessText}"
+                          IsVisible="{Binding CanEnableRemoteAccess}"
+                          Command="{Binding SetRemoteAccessCommand}" CommandParameter="true" />
+                  <Button x:Name="PauseConnectionButton" Classes="subtle" Content="{Binding DisableRemoteAccessText}"
+                          IsVisible="{Binding CanDisableRemoteAccess}"
+                          Command="{Binding SetRemoteAccessCommand}" CommandParameter="false" />
+                  <Button x:Name="ConnectionSignInButton" Classes="primary" Content="{Binding ConnectionSignInText}"
+                          IsVisible="{Binding CanOpenConnectionSignIn}"
+                          Command="{Binding OpenAccountSettingsCommand}" />
+                  <Button x:Name="RetryConnectionButton" Classes="subtle" Content="{x:Static text:PresentationText.RetryNow}"
+                          IsVisible="{Binding CanRetryConnection}"
+                          Command="{Binding RetryConnectionCommand}" />
+                </WrapPanel>
               </StackPanel>
             </Border>
           </StackPanel>
         </ScrollViewer>
 
-        <Grid x:Name="SessionsPageRoot" IsVisible="{Binding IsSessionsPageSelected}" MaxWidth="{DynamicResource TermLinkContentMaxWidth}" HorizontalAlignment="Stretch">
-          <Grid RowDefinitions="Auto,Auto,Auto,*">
-            <StackPanel Spacing="8">
-              <Border Classes="card" IsVisible="{Binding SupportsTerminalCreation}">
-                <StackPanel Spacing="8">
-                  <TextBlock Text="创建远程 CLI" FontWeight="SemiBold" />
-                  <TextBlock Text="选择本机 Shell 和工作目录，创建后从手机 CLI 页面连接。" Classes="muted" TextWrapping="Wrap" />
-                  <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
-                    <ComboBox Width="140" ItemsSource="{Binding AvailableTerminalCommands}" SelectedValue="{Binding TerminalShell, Mode=TwoWay}" SelectedValueBinding="{Binding Id}">
-                      <ComboBox.ItemTemplate><DataTemplate x:DataType="contracts:TerminalCommandCapability"><TextBlock Text="{Binding DisplayName}" /></DataTemplate></ComboBox.ItemTemplate>
-                    </ComboBox>
-                    <TextBox Grid.Column="1" Text="{Binding TerminalDirectory, Mode=TwoWay}" PlaceholderText="工作目录的绝对路径" />
-                    <Button Grid.Column="2" Content="新建终端" Command="{Binding StartTerminalCommand}" />
-                  </Grid>
-                </StackPanel>
-              </Border>
-            <TextBox Text="{Binding Sessions.Search, Mode=TwoWay}" PlaceholderText="{x:Static text:PresentationText.SessionSearch}" Margin="0,0,0,8" />
-            </StackPanel>
-            <TextBlock Grid.Row="1" Text="{Binding Sessions.AiStatus}" Classes="muted" Margin="0,0,0,6" />
-            <ScrollViewer Grid.Row="2" MaxHeight="240" IsVisible="{Binding Sessions.HasAiSessions}" Margin="0,0,0,8">
-              <ItemsControl ItemsSource="{Binding Sessions.VisibleAiSessions}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="contracts:AiSessionSummary">
-                    <Border Classes="card compact" Margin="0,0,0,6">
-                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                        <StackPanel Spacing="2">
-                          <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                          <StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{Binding Agent}" /><TextBlock Text="{Binding State}" Classes="muted" /></StackPanel>
-                          <TextBlock Text="{Binding Directory}" Classes="muted" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Directory}" />
-                        </StackPanel>
-                        <Button Grid.Column="1" Content="{x:Static text:PresentationText.OpenDirectory}" VerticalAlignment="Center" Command="{Binding $parent[Window].DataContext.OpenSessionDirectoryCommand}" CommandParameter="{Binding Directory}" />
-                      </Grid>
-                    </Border>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </ScrollViewer>
-            <Grid Grid.Row="3">
-            <Border Classes="card" IsVisible="{Binding HasNoSessions}" VerticalAlignment="Top">
-              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" Margin="4">
-                <PathIcon Data="{DynamicResource TermLinkTerminalIcon}" Width="32" Height="32" Foreground="{DynamicResource TermLinkMutedBrush}" VerticalAlignment="Center" />
-                <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                  <TextBlock Text="{x:Static text:PresentationText.NoSessions}" FontSize="18" FontWeight="SemiBold" />
-                  <TextBlock Text="{Binding EmptySessionsDetail}" Classes="muted" TextWrapping="Wrap" Margin="0,2,0,0" />
-                </StackPanel>
-              </Grid>
+        <Grid x:Name="SessionsPageRoot" IsVisible="{Binding IsSessionsPageSelected}"
+              MaxWidth="{DynamicResource TermLinkContentMaxWidth}" HorizontalAlignment="Stretch"
+              RowDefinitions="Auto,Auto,Auto,*">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" MinWidth="{DynamicResource ScrollBarSize}" />
+          </Grid.ColumnDefinitions>
+
+          <StackPanel Spacing="12" Margin="0,0,4,12">
+            <Border Classes="card compact" IsVisible="{Binding SupportsTerminalCreation}">
+              <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="36,*" ColumnSpacing="10">
+                  <Border Classes="subtle-card" Padding="0" Width="36" Height="36" VerticalAlignment="Center">
+                    <PathIcon Data="{DynamicResource TermLinkTerminalIcon}" Width="18" Height="18"
+                              Foreground="{DynamicResource TermLinkPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                  </Border>
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="{x:Static text:PresentationText.RemoteCliTitle}" Classes="section-title" />
+                    <TextBlock Text="{x:Static text:PresentationText.RemoteCliDetail}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                  </StackPanel>
+                </Grid>
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                  <ComboBox Width="140" MinHeight="40" VerticalContentAlignment="Center" AutomationProperties.Name="Shell"
+                            ItemsSource="{Binding AvailableTerminalCommands}" SelectedValue="{Binding TerminalShell, Mode=TwoWay}" SelectedValueBinding="{Binding Id}">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="contracts:TerminalCommandCapability">
+                        <TextBlock Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding DisplayName}" />
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+                  <TextBox Grid.Column="1" Text="{Binding TerminalDirectory, Mode=TwoWay}"
+                           PlaceholderText="{x:Static text:PresentationText.TerminalWorkingDirectory}" AutomationProperties.Name="{x:Static text:PresentationText.TerminalWorkingDirectory}" />
+                  <Button Grid.Column="2" Classes="primary" MinHeight="40" Content="{x:Static text:PresentationText.NewTerminal}" Command="{Binding StartTerminalCommand}" />
+                </Grid>
+              </StackPanel>
             </Border>
-            <ListBox x:Name="SessionList" Classes="clean" ItemsSource="{Binding Sessions.VisibleItems}" IsVisible="{Binding HasSessions}" ScrollViewer.AllowAutoHide="False">
-              <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate></ListBox.ItemsPanel>
-              <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:SessionListItemViewModel">
-                  <Border Classes="card compact" Margin="0,0,16,8">
-                    <Grid ColumnDefinitions="Auto,*,170,Auto" ColumnSpacing="12">
-                      <Grid Width="24" Height="24" VerticalAlignment="Center">
-                        <Border Classes="status-dot" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        <Border Classes="status-dot online" IsVisible="{Binding IsHealthy}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        <Border Classes="status-dot warning" IsVisible="{Binding IsWarning}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        <Border Classes="status-dot error" IsVisible="{Binding IsError}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                      </Grid>
-                      <StackPanel Grid.Column="1">
-                        <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding DetailText}"
-                                    ToolTip.Tip="{Binding DetailText}"
-                                    Classes="muted"
-                                    FontSize="12"
-                                    TextWrapping="NoWrap"
-                                    TextTrimming="CharacterEllipsis" />
+            <TextBox Text="{Binding Sessions.Search, Mode=TwoWay}" PlaceholderText="{x:Static text:PresentationText.SessionSearch}"
+                     AutomationProperties.Name="{x:Static text:PresentationText.SessionSearch}" />
+          </StackPanel>
+
+          <TextBlock Grid.Row="1" Text="{Binding Sessions.AiStatus}" IsVisible="{Binding !!Sessions.AiStatus}"
+                     Classes="muted" FontSize="12" TextWrapping="Wrap" Margin="0,0,4,6" />
+          <ScrollViewer Grid.Row="2" Grid.ColumnSpan="2" MaxHeight="156" IsVisible="{Binding Sessions.HasAiSessions}"
+                        HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Visible" AllowAutoHide="False" Margin="0,0,0,8">
+            <ItemsControl ItemsSource="{Binding Sessions.VisibleAiSessions}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="contracts:AiSessionSummary">
+                  <Border Classes="card compact" Margin="0,0,4,8">
+                    <Grid ColumnDefinitions="3*,2*,168" ColumnSpacing="12">
+                      <StackPanel Spacing="3" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Title}" ToolTip.Tip="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Directory}" ToolTip.Tip="{Binding Directory}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
                       </StackPanel>
-                      <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding StateText}" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding ViewerText}" Classes="muted" FontSize="12" />
+                      <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Agent}" ToolTip.Tip="{Binding Agent}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding State}" ToolTip.Tip="{Binding State}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
                       </StackPanel>
-                      <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6">
-                      <Button Classes="subtle" Content="{x:Static text:PresentationText.TerminalProtocolDiagnostic}"
-                              IsVisible="{Binding HasTerminalDiagnostic}" Command="{Binding $parent[Window].DataContext.ShowTerminalDiagnosticCommand}" CommandParameter="{Binding}" />
-                      <Button Classes="danger" Content="{x:Static text:PresentationText.StopSession}"
-                              IsVisible="{Binding CanStop}"
-                              Command="{Binding $parent[Window].DataContext.StopSessionCommand}"
-                              CommandParameter="{Binding SessionId}" />
-                      </StackPanel>
+                      <Button Grid.Column="2" Classes="subtle" Content="{x:Static text:PresentationText.OpenDirectory}" HorizontalAlignment="Right" VerticalAlignment="Center"
+                              Command="{Binding $parent[Window].DataContext.OpenSessionDirectoryCommand}" CommandParameter="{Binding Directory}" />
                     </Grid>
                   </Border>
                 </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </ScrollViewer>
+
+          <Grid Grid.Row="3" IsVisible="{Binding !AgentUnavailable}" VerticalAlignment="Top" Margin="0,0,4,0">
+            <Grid IsVisible="{Binding !Sessions.IsSearching}">
+              <Border Classes="card compact" IsVisible="{Binding HasNoSessions}">
+                <Grid ColumnDefinitions="36,*" ColumnSpacing="10">
+                  <Border Classes="subtle-card" Padding="0" Width="36" Height="36" VerticalAlignment="Center">
+                    <PathIcon Data="{DynamicResource TermLinkTerminalIcon}" Width="18" Height="18"
+                              Foreground="{DynamicResource TermLinkMutedBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                  </Border>
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="{x:Static text:PresentationText.NoSessions}" Classes="section-title" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding EmptySessionsDetail}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                  </StackPanel>
+                </Grid>
+              </Border>
             </Grid>
+            <Border x:Name="SessionSearchEmpty" Classes="card compact" IsVisible="{Binding Sessions.HasNoSearchResults}">
+              <StackPanel Spacing="4">
+                <TextBlock Text="{x:Static text:PresentationText.NoMatchingSessions}" Classes="section-title" />
+                <TextBlock Text="{x:Static text:PresentationText.NoMatchingSessionsDetail}" Classes="muted" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
           </Grid>
+          <ListBox x:Name="SessionList" Grid.Row="3" Grid.ColumnSpan="2" Classes="clean"
+                   ItemsSource="{Binding Sessions.VisibleItems}" IsVisible="{Binding Sessions.HasTerminalSessions}"
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Visible" ScrollViewer.AllowAutoHide="False">
+            <ListBox.ItemsPanel><ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate></ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:SessionListItemViewModel">
+                <Border Classes="card compact" Margin="0,0,4,8">
+                  <Grid ColumnDefinitions="3*,2*,168" ColumnSpacing="12">
+                    <StackPanel Spacing="3" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Title}" ToolTip.Tip="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding DetailText}" ToolTip.Tip="{Binding DetailText}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <Grid Grid.Column="1" ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto"
+                          ColumnSpacing="6" RowSpacing="3" VerticalAlignment="Center">
+                      <Grid Width="9" Height="9" VerticalAlignment="Center">
+                        <Border Classes="status-dot" />
+                        <Border Classes="status-dot online" IsVisible="{Binding IsHealthy}" />
+                        <Border Classes="status-dot warning" IsVisible="{Binding IsWarning}" />
+                        <Border Classes="status-dot error" IsVisible="{Binding IsError}" />
+                      </Grid>
+                      <TextBlock Grid.Column="1" Text="{Binding StateText}" ToolTip.Tip="{Binding StateText}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding ViewerText}" ToolTip.Tip="{Binding ViewerText}"
+                                 Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
+                    </Grid>
+                    <StackPanel Grid.Column="2" Spacing="6" HorizontalAlignment="Right" VerticalAlignment="Center">
+                      <Button Classes="subtle" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                              Content="{x:Static text:PresentationText.TerminalProtocolDiagnostic}"
+                              IsVisible="{Binding HasTerminalDiagnostic}" Command="{Binding $parent[Window].DataContext.ShowTerminalDiagnosticCommand}" CommandParameter="{Binding}" />
+                      <Button Classes="danger" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                              Content="{Binding $parent[Window].DataContext.StopSessionText}"
+                              IsVisible="{Binding CanStop}" Command="{Binding $parent[Window].DataContext.StopSessionCommand}" CommandParameter="{Binding SessionId}" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
         </Grid>
 
         <Grid x:Name="SettingsPageRoot" IsVisible="{Binding IsSettingsPageSelected}" RowDefinitions="Auto,*" MaxWidth="{DynamicResource TermLinkContentMaxWidth}" HorizontalAlignment="Stretch">
@@ -368,7 +410,7 @@
               <StackPanel x:Name="GeneralSettingsRoot" IsVisible="{Binding IsGeneralSettingsSelected}" Spacing="14">
                 <Border Classes="card">
                   <StackPanel Spacing="14">
-                    <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.ThisDevice}" /><TextBlock Classes="muted" Text="{x:Static text:PresentationText.ThisDeviceDetail}" /></StackPanel>
+                    <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.ThisDevice}" /><TextBlock Classes="muted" Text="{x:Static text:PresentationText.ThisDeviceDetail}" TextWrapping="Wrap" /></StackPanel>
                     <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="12">
                       <TextBlock Text="{x:Static text:PresentationText.PcName}" VerticalAlignment="Center" />
                       <TextBox Grid.Column="1" Text="{Binding Account.PcName}" IsReadOnly="True" AutomationProperties.Name="PC 名称（已注册）" />
@@ -381,7 +423,7 @@
                 </Border>
                 <Border Classes="card">
                   <StackPanel Spacing="12">
-                    <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.Appearance}" /><TextBlock Classes="muted" Text="{x:Static text:PresentationText.AppearanceDetail}" /></StackPanel>
+                    <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.Appearance}" /><TextBlock Classes="muted" Text="{x:Static text:PresentationText.AppearanceDetail}" TextWrapping="Wrap" /></StackPanel>
                     <WrapPanel>
                       <Button Classes="section-nav" Classes.selected="{Binding IsSystemAppearance}" Content="{x:Static text:PresentationText.FollowSystem}" Command="{Binding SetAppearanceCommand}" CommandParameter="System" />
                       <Button Classes="section-nav" Classes.selected="{Binding IsLightAppearance}" Content="{x:Static text:PresentationText.LightTheme}" Command="{Binding SetAppearanceCommand}" CommandParameter="Light" />
@@ -402,12 +444,24 @@
                     <Button Classes="primary" Content="{x:Static text:PresentationText.Configure}" Command="{Binding ConfigureServerCommand}" HorizontalAlignment="Left" />
                   </StackPanel>
                 </Border>
+                <Border Classes="card" IsVisible="{Binding IsAccountStateLoading}">
+                  <StackPanel Spacing="6">
+                    <TextBlock Classes="section-title" Text="{x:Static text:PresentationText.AccountLoading}" />
+                    <TextBlock Classes="muted" Text="{Binding AccountLoadingDetail}" IsVisible="{Binding HasMacAuthorizationGuidance}" TextWrapping="Wrap" />
+                  </StackPanel>
+                </Border>
+                <Border Classes="card" IsVisible="{Binding AgentUnavailable}">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                    <TextBlock Text="{x:Static text:PresentationText.AgentStateUnknown}" Classes="muted" TextWrapping="Wrap" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" Content="{x:Static text:PresentationText.RetryNow}" Command="{Binding RefreshCommand}" VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
                 <Border x:Name="LinkedAccountCard" Classes="card" IsVisible="{Binding IsAccountLinked}">
                   <Grid ColumnDefinitions="*,Auto" ColumnSpacing="18">
                     <StackPanel Spacing="5">
                       <TextBlock Classes="eyebrow" Text="{x:Static text:PresentationText.SignedIn}" />
-                      <TextBlock Text="{Binding Account.AccountDisplayName}" FontSize="22" FontWeight="SemiBold" />
-                      <TextBlock Text="{Binding Account.AccountUsernameDisplay}" Classes="muted" />
+                      <TextBlock Text="{Binding Account.AccountDisplayName}" ToolTip.Tip="{Binding Account.AccountDisplayName}" FontSize="22" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding Account.AccountUsernameDisplay}" ToolTip.Tip="{Binding Account.AccountUsernameDisplay}" Classes="muted" TextTrimming="CharacterEllipsis" />
                       <TextBlock Text="{x:Static text:PresentationText.AccountPrivacy}" Classes="muted" TextWrapping="Wrap" />
                     </StackPanel>
                     <Button Grid.Column="1" Classes="danger" Content="{x:Static text:PresentationText.SignOut}" Command="{Binding SignOutCommand}" VerticalAlignment="Center" />
@@ -451,7 +505,7 @@
                     <TextBlock Text="{x:Static text:PresentationText.CapabilityDetectionDetail}" TextWrapping="Wrap" />
                     <TextBlock Text="{Binding Settings.CapabilityDetectionStatus}" Classes="muted" TextWrapping="Wrap" />
                   </StackPanel>
-                  <Button Grid.Column="1" Content="重新检测" Command="{Binding DetectCapabilitiesCommand}" VerticalAlignment="Top" />
+                  <Button Grid.Column="1" Content="{x:Static text:PresentationText.DetectAgain}" Command="{Binding DetectCapabilitiesCommand}" VerticalAlignment="Top" />
                 </Grid>
                 <ItemsControl ItemsSource="{Binding Settings.CapabilityChecks}">
                   <ItemsControl.ItemTemplate>
@@ -466,13 +520,16 @@
                             <TextBlock Grid.Column="1" Text="{Binding StatusText}" FontWeight="SemiBold" VerticalAlignment="Center" />
                           </Grid>
                           <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" />
-                          <Button Content="打开相关设置" IsVisible="{Binding HasAction}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenCapabilityActionCommand}" CommandParameter="{Binding Action}" />
+                          <Button Content="{x:Static text:PresentationText.OpenRelatedSettings}" AutomationProperties.Name="{Binding Title}" IsVisible="{Binding HasAction}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenCapabilityActionCommand}" CommandParameter="{Binding Action}" />
                         </StackPanel>
                       </Border>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
-                <TextBlock Text="AI Agent · 安装、协议、授权与远程接入" Classes="section-title" />
+                <StackPanel Spacing="4">
+                  <TextBlock Text="AI Agent · 安装、协议、授权与远程接入" Classes="section-title" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding Settings.AgentDetectionStatus}" IsVisible="{Binding !Settings.AiAgents.Count}" Classes="muted" TextWrapping="Wrap" />
+                </StackPanel>
                 <ItemsControl ItemsSource="{Binding Settings.AiAgents}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="contracts:AiAgentCapability">
@@ -485,20 +542,20 @@
                           <TextBlock Text="{Binding AuthenticationSummary}" TextWrapping="Wrap" />
                           <TextBlock Text="{Binding RemoteSummary}" TextWrapping="Wrap" />
                           <TextBlock Text="{Binding Path}" Classes="muted" TextWrapping="Wrap" FontSize="12" />
-                          <Button Content="{x:Static text:PresentationText.AgentSetupHelp}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenAgentHelpCommand}" CommandParameter="{Binding Id}" />
+                          <Button Content="{x:Static text:PresentationText.AgentSetupHelp}" AutomationProperties.Name="{Binding Name}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenAgentHelpCommand}" CommandParameter="{Binding Id}" />
                         </StackPanel>
                       </Border>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
               </StackPanel>
-              <Grid IsVisible="{Binding IsAgentsSettingsSelected}" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8">
+              <Grid x:Name="AgentsSettingsRoot" IsVisible="{Binding IsAgentsSettingsSelected}" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8">
                 <Grid ColumnDefinitions="*,Auto">
                   <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
                     <TextBlock Text="AI Agent" FontWeight="SemiBold" />
-                    <TextBlock Text="检测中…" IsVisible="{Binding DetectAiAgentsCommand.IsRunning}" />
+                    <TextBlock Text="{x:Static text:PresentationText.DetectingAgents}" IsVisible="{Binding DetectAiAgentsCommand.IsRunning}" />
                   </StackPanel>
-                  <Button Grid.Column="1" Content="重新检测" Command="{Binding DetectAiAgentsCommand}" />
+                  <Button Grid.Column="1" Content="{x:Static text:PresentationText.DetectAgain}" Command="{Binding DetectAiAgentsCommand}" />
                 </Grid>
                 <StackPanel Grid.Row="1" Spacing="4">
                   <TextBlock Text="{Binding AiDetectionDetail}" TextWrapping="Wrap" />
@@ -507,22 +564,24 @@
                 <ItemsControl Grid.Row="2" ItemsSource="{Binding Settings.AiAgents}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="contracts:AiAgentCapability">
-                      <StackPanel Margin="0,4" Spacing="2">
-                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding Detail}" />
-                        <TextBlock Text="{Binding ProtocolSummary}" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding DetectionSummary}" IsVisible="{Binding HasDetectionIssue}" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding AuthenticationSummary}" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding RemoteSummary}" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding Path}" TextWrapping="Wrap" FontSize="12" />
-                        <Button Content="{x:Static text:PresentationText.AgentSetupHelp}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenAgentHelpCommand}" CommandParameter="{Binding Id}" />
-                      </StackPanel>
+                      <Border Classes="card compact" Margin="0,0,0,8">
+                        <StackPanel Spacing="4">
+                          <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                          <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" />
+                          <TextBlock Text="{Binding ProtocolSummary}" TextWrapping="Wrap" />
+                          <TextBlock Text="{Binding DetectionSummary}" IsVisible="{Binding HasDetectionIssue}" TextWrapping="Wrap" />
+                          <TextBlock Text="{Binding AuthenticationSummary}" TextWrapping="Wrap" />
+                          <TextBlock Text="{Binding RemoteSummary}" TextWrapping="Wrap" />
+                          <TextBlock Text="{Binding Path}" Classes="muted" TextWrapping="Wrap" FontSize="12" />
+                          <Button Content="{x:Static text:PresentationText.AgentSetupHelp}" AutomationProperties.Name="{Binding Name}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenAgentHelpCommand}" CommandParameter="{Binding Id}" />
+                        </StackPanel>
+                      </Border>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
               </Grid>
               <Grid x:Name="CommandsSettingsRoot" IsVisible="{Binding IsCommandsSettingsSelected}" RowDefinitions="Auto,Auto,*">
-                <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,14">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="0,0,0,14">
                   <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.AvailableCommands}" /><TextBlock Classes="muted" Text="{Binding CommandsDetail}" TextWrapping="Wrap" /></StackPanel>
                   <Button Grid.Column="1" Classes="primary" Content="{x:Static text:PresentationText.AddCustomCommand}" IsVisible="{Binding SupportsTerminalCommandEditing}" Command="{Binding OpenTerminalCommandEditorCommand}" VerticalAlignment="Center" />
                 </Grid>
@@ -536,8 +595,9 @@
                       <Border Classes="card compact" Margin="0,0,0,8">
                         <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
                           <StackPanel>
-                            <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" />
-                            <TextBlock Text="{Binding Executable}" Classes="muted mono" FontSize="12" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding DisplayName}" ToolTip.Tip="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding Executable}" ToolTip.Tip="{Binding Executable}" Classes="muted mono" FontSize="12" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{x:Static text:PresentationText.CommandDisabled}" IsVisible="{Binding !Enabled}" Classes="muted" FontSize="12" />
                           </StackPanel>
                           <Border Grid.Column="1" Classes="status-pill" VerticalAlignment="Center">
                             <Grid>
@@ -574,7 +634,7 @@
                 </Border>
                 <Border Classes="card" IsVisible="{Binding SupportsMacIntegration}">
                   <Grid ColumnDefinitions="*,Auto" ColumnSpacing="18">
-                    <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.MacLoginItems}" /><TextBlock Text="{x:Static text:PresentationText.MacLoginItemsDetail}" Classes="muted" TextWrapping="Wrap" /></StackPanel>
+                    <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.MacLoginItems}" TextWrapping="Wrap" /><TextBlock Text="{x:Static text:PresentationText.MacLoginItemsDetail}" Classes="muted" TextWrapping="Wrap" /></StackPanel>
                     <Button Grid.Column="1" Content="{x:Static text:PresentationText.OpenSystemSettings}" Command="{Binding PerformPlatformActionCommand}" CommandParameter="OpenLoginItems" VerticalAlignment="Center" />
                   </Grid>
                 </Border>
@@ -589,14 +649,14 @@
               <StackPanel x:Name="DiagnosticsPageRoot" IsVisible="{Binding IsDiagnosticsSettingsSelected}" Spacing="14">
                 <Border Classes="card">
                   <StackPanel Spacing="14">
-                    <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.AdvancedDiagnostics}" /><TextBlock Classes="muted" Text="{x:Static text:PresentationText.DiagnosticsDetail}" /></StackPanel>
+                    <StackPanel><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.AdvancedDiagnostics}" /><TextBlock Classes="muted" Text="{x:Static text:PresentationText.DiagnosticsDetail}" TextWrapping="Wrap" /></StackPanel>
                     <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="10" ColumnSpacing="12">
-                      <TextBlock Text="PC ID" FontWeight="SemiBold" /><TextBlock Grid.Column="1" Text="{Binding Diagnostics.PcId}" Classes="mono" TextWrapping="Wrap" />
+                      <TextBlock Text="PC ID" FontWeight="SemiBold" /><SelectableTextBlock Grid.Column="1" Text="{Binding Diagnostics.PcId}" Classes="mono" TextWrapping="Wrap" />
                       <TextBlock Grid.Row="1" Text="{x:Static text:PresentationText.Revision}" FontWeight="SemiBold" /><TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Diagnostics.Revision}" />
                       <TextBlock Grid.Row="2" Text="{x:Static text:PresentationText.ObservedAt}" FontWeight="SemiBold" /><TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding Diagnostics.ObservedAt}" />
-                      <TextBlock Grid.Row="3" Text="Relay" FontWeight="SemiBold" /><TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding Diagnostics.ServerOrigin}" Classes="mono" TextWrapping="Wrap" />
+                      <TextBlock Grid.Row="3" Text="Relay" FontWeight="SemiBold" /><SelectableTextBlock Grid.Row="3" Grid.Column="1" Text="{Binding Diagnostics.ServerOrigin}" Classes="mono" TextWrapping="Wrap" />
                       <TextBlock Grid.Row="4" Text="{x:Static text:PresentationText.Capabilities}" FontWeight="SemiBold" /><TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding Diagnostics.Capabilities}" Classes="mono" TextWrapping="Wrap" />
-                      <TextBlock Grid.Row="5" Text="{x:Static text:PresentationText.LastError}" FontWeight="SemiBold" /><TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding Diagnostics.LastError}" TextWrapping="Wrap" />
+                      <TextBlock Grid.Row="5" Text="{x:Static text:PresentationText.LastError}" FontWeight="SemiBold" /><SelectableTextBlock Grid.Row="5" Grid.Column="1" Text="{Binding Diagnostics.LastError}" TextWrapping="Wrap" />
                     </Grid>
                   </StackPanel>
                 </Border>
@@ -629,7 +689,7 @@
                 </Border>
                 <Border Classes="card">
                   <Grid ColumnDefinitions="*,Auto" ColumnSpacing="18">
-                    <StackPanel Spacing="5"><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.DesktopAndUpdates}" /><TextBlock Text="{Binding UpdateSafetyDetail}" Classes="muted" TextWrapping="Wrap" /><TextBlock Text="{Binding Settings.UpdateStatusText}" Classes="muted" TextWrapping="Wrap" /></StackPanel>
+                    <StackPanel Spacing="5"><TextBlock Classes="section-title" Text="{x:Static text:PresentationText.DesktopAndUpdates}" /><TextBlock Text="{Binding UpdateSafetyDetail}" Classes="muted" TextWrapping="Wrap" /><TextBlock Text="{Binding Settings.UpdateStatusText}" IsVisible="{Binding SupportsAutomaticUpdates}" Classes="muted" TextWrapping="Wrap" /></StackPanel>
                     <Button x:Name="AboutUpdateActionButton" Grid.Column="1" Classes="primary" Content="{Binding UpdateActionText}" IsVisible="{Binding SupportsAutomaticUpdates}" AutomationProperties.Name="执行 TermLink 更新操作" Command="{Binding UpdateActionCommand}" VerticalAlignment="Center" />
                   </Grid>
                 </Border>
@@ -710,20 +770,26 @@
       </Border>
     </Border>
 
-    <Border Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding Settings.CommandEditorOpen}" ZIndex="90">
-      <Border Classes="card" Width="580" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24">
-        <StackPanel Spacing="14">
-          <TextBlock Text="{x:Static text:PresentationText.AddCustomCommand}" FontSize="20" FontWeight="SemiBold" />
-          <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandDisplayName}" /><TextBox x:Name="NewCommandName" Text="{Binding Settings.NewCommandName}" AutomationProperties.Name="命令显示名称" /></StackPanel>
-          <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandExecutable}" /><TextBox Text="{Binding Settings.NewExecutable}" AutomationProperties.Name="命令可执行文件" /></StackPanel>
-          <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandArguments}" /><TextBox Text="{Binding Settings.NewArguments}" AutomationProperties.Name="命令参数" /></StackPanel>
-          <TextBlock Text="{Binding CommandArgumentsHelp}" IsVisible="{Binding UsesPosixCommandArguments}" TextWrapping="Wrap" Classes="muted" />
-          <CheckBox x:Name="NewCommandEnabledToggle" Content="{x:Static text:PresentationText.CommandEnabled}" IsChecked="{Binding Settings.NewCommandEnabled}" IsVisible="{Binding UsesPosixCommandArguments}" />
-          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-            <Button Classes="subtle" Content="{x:Static text:PresentationText.Cancel}" Command="{Binding CancelTerminalCommandEditorCommand}" />
-            <Button Classes="primary" Content="{x:Static text:PresentationText.Add}" Command="{Binding AddTerminalCommandCommand}" />
+    <Border KeyboardNavigation.TabNavigation="Cycle" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding Settings.CommandEditorOpen}" ZIndex="90">
+      <Border Classes="card" Width="580" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Margin="24">
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Spacing="14">
+            <TextBlock x:Name="CommandEditorTitle" Text="{Binding Settings.CommandEditorTitle}" FontSize="20" FontWeight="SemiBold" />
+            <StackPanel x:Name="CommandEditorNotice" IsVisible="{Binding HasNotice}" Spacing="4">
+              <TextBlock Text="{Binding NoticeTitle}" Foreground="{DynamicResource TermLinkDangerBrush}" FontWeight="SemiBold" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding NoticeDetail}" Classes="muted" TextWrapping="Wrap" />
+            </StackPanel>
+            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandDisplayName}" /><TextBox x:Name="NewCommandName" Text="{Binding Settings.NewCommandName}" AutomationProperties.Name="命令显示名称" /></StackPanel>
+            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandExecutable}" /><TextBox Text="{Binding Settings.NewExecutable}" AutomationProperties.Name="命令可执行文件" /></StackPanel>
+            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandArguments}" /><TextBox Text="{Binding Settings.NewArguments}" AutomationProperties.Name="命令参数" /></StackPanel>
+            <TextBlock Text="{Binding CommandArgumentsHelp}" IsVisible="{Binding UsesPosixCommandArguments}" TextWrapping="Wrap" Classes="muted" />
+            <CheckBox x:Name="NewCommandEnabledToggle" Content="{x:Static text:PresentationText.CommandEnabled}" IsChecked="{Binding Settings.NewCommandEnabled}" IsVisible="{Binding UsesPosixCommandArguments}" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+              <Button Classes="subtle" Content="{x:Static text:PresentationText.Cancel}" Command="{Binding CancelTerminalCommandEditorCommand}" />
+              <Button Classes="primary" Content="{Binding Settings.CommandEditorActionText}" Command="{Binding AddTerminalCommandCommand}" />
+            </StackPanel>
           </StackPanel>
-        </StackPanel>
+        </ScrollViewer>
       </Border>
     </Border>
   </Grid>

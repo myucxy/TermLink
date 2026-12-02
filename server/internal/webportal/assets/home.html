@@ -38,7 +38,8 @@
         <p class="hero-lead">在 Windows Terminal 的真实 PowerShell 中运行 Codex 或其他 AI CLI。手机断线不影响本地进程，重新连接后从确认位置继续观看和控制。</p>
         <div class="hero-actions">
           {{if .SignedIn}}
-          <a class="button button-primary" href="/account">进入个人中心</a>
+          <a class="button button-primary" href="/app/">打开工作台</a>
+          <a class="button button-quiet" href="/account">进入个人中心</a>
           {{else}}
           <a class="button button-primary" href="{{.LoginURL}}" data-theme-transfer>使用 TermLink 账号登录</a>
           <a class="button button-quiet" href="/register">创建账号</a>

@@ -61,6 +61,7 @@ type UserPortalPC struct {
 	Architecture         string     `json:"architecture"`
 	PlatformVersion      string     `json:"platform_version"`
 	RemoteRoutingEnabled bool       `json:"remote_routing_enabled"`
+	AgentAuthorized      bool       `json:"-"`
 	Online               bool       `json:"online"`
 	LastSeenAt           *time.Time `json:"last_seen_at,omitempty"`
 	CreatedAt            time.Time  `json:"created_at"`
@@ -109,12 +110,14 @@ const userPortalPCsSQL = `
 	SELECT coalesce(pc.id,device.id),device.id,coalesce(pc.name,device.name),
 	       coalesce(pc.agent_version,'未上报'),coalesce(pc.platform,'unknown'),
 	       coalesce(pc.architecture,'unknown'),coalesce(pc.platform_version,'未上报'),
-	       coalesce(pc.remote_routing_enabled,true),
-	       coalesce(coalesce(pc.last_seen_at,device.last_seen_at)>now()-($4 * interval '1 second'),false),
+	       coalesce(pc.remote_routing_enabled,false),authority.allowed,
+	       authority.allowed AND coalesce(coalesce(pc.last_seen_at,device.last_seen_at)>now()-($4 * interval '1 second'),false),
 	       coalesce(pc.last_seen_at,device.last_seen_at),coalesce(pc.created_at,device.created_at)
 	FROM devices device
 	JOIN users account ON account.id=device.user_id AND account.id=$1 AND account.status='ACTIVE'
 	LEFT JOIN pcs pc ON pc.device_id=device.id AND pc.owner_user_id=$1
+	CROSS JOIN LATERAL (SELECT pc.id IS NOT NULL AND device.trust_state='TRUSTED'
+	                   AND device.disabled_at IS NULL AND device.revoked_at IS NULL AS allowed) authority
 	WHERE device.user_id=$1 AND device.device_type IN ('WINDOWS_PC','PC_AGENT')
 	  AND ($2::timestamptz IS NULL OR (coalesce(pc.created_at,device.created_at),coalesce(pc.id,device.id))<($2::timestamptz,$3::uuid))
 	ORDER BY coalesce(pc.created_at,device.created_at) DESC,coalesce(pc.id,device.id) DESC
@@ -122,13 +125,15 @@ const userPortalPCsSQL = `
 
 const userPortalSessionsSQL = `
 	SELECT session.id,session.pc_id,pc.name,session.state,
-	       coalesce(session.state='RUNNING' AND CASE
+	       coalesce(session.state='RUNNING' AND device.trust_state='TRUSTED'
+	           AND device.disabled_at IS NULL AND device.revoked_at IS NULL AND CASE
 	           WHEN pc.session_heartbeat_capable
 	             THEN session.last_seen_at>now()-($4 * interval '1 second')
 	           ELSE pc.last_seen_at>now()-($4 * interval '1 second')
 	       END,false),session.created_at,session.ended_at
 	FROM sessions session
 	JOIN pcs pc ON pc.id=session.pc_id AND pc.owner_user_id=$1
+	JOIN devices device ON device.id=pc.device_id AND device.user_id=$1
 	JOIN users account ON account.id=pc.owner_user_id AND account.id=$1 AND account.status='ACTIVE'
 	WHERE pc.owner_user_id=$1 AND session.state<>'DELETED' AND session.deleted_at IS NULL
 	  AND ($2::timestamptz IS NULL OR (session.created_at,session.id)<($2::timestamptz,$3::uuid))
@@ -235,7 +240,7 @@ func (s *Postgres) ListUserPortalPCs(ctx context.Context, accountID uuid.UUID, r
 		var item UserPortalPC
 		if err := rows.Scan(&item.ID, &item.DeviceID, &item.Name, &item.AgentVersion,
 			&item.Platform, &item.Architecture, &item.PlatformVersion,
-			&item.RemoteRoutingEnabled, &item.Online, &item.LastSeenAt, &item.CreatedAt); err != nil {
+			&item.RemoteRoutingEnabled, &item.AgentAuthorized, &item.Online, &item.LastSeenAt, &item.CreatedAt); err != nil {
 			return nil, err
 		}
 		result = append(result, item)

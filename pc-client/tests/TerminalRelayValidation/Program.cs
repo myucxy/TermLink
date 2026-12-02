@@ -22,6 +22,7 @@ PortableTerminalHost.LoadNative(args[0]);
 await TerminalCleanupValidation.RunAsync();
 await ValidateCleanupTransportAsync();
 await ValidateLocalAuthorityAsync();
+await ValidateLongLivedInputAsync();
 await ValidateChunkBoundariesAsync();
 await using var pty = new PosixTerminalSessionHost();
 var commands = await new PosixTerminalCommandDiscovery().DiscoverAsync(CancellationToken.None);
@@ -43,8 +44,17 @@ var priorHost = host;
 await service.RetryAsync(CancellationToken.None);
 await Until(() => server.Snapshots == 2 && !server.CommitDelayActiveForValidation);
 if (!ReferenceEquals(host, priorHost) || !host!.Sessions.Any(s => s.Id == server.TerminalId && s.State == "RUNNING")) throw new Exception("reconnect lost PTY");
-await service.StopTerminalAsync(server.TerminalId, CancellationToken.None);
-if (host.Sessions.Single().State != "EXITED") throw new Exception("PTY stop");
+server.MobilePermission = "CONTROL";
+var deniedStop = await server.TerminateAsync();
+if (deniedStop.Accepted || deniedStop.ErrorCode != "MANAGE_NOT_GRANTED" || host.Sessions.Single().State != "RUNNING")
+    throw new Exception("CONTROL ended a live terminal");
+server.MobilePermission = "MANAGE";
+var stopped = await server.TerminateAsync();
+if (!stopped.Accepted || stopped.ErrorCode.Length != 0 || host.Sessions.Single().State != "EXITED")
+    throw new Exception("Encrypted termination did not confirm the Mac PTY stopped");
+var repeatedStop = await server.TerminateAsync();
+if (!repeatedStop.Accepted || repeatedStop.ErrorCode.Length != 0 || host.Sessions.Single().State != "EXITED")
+    throw new Exception("An already-ended subscribed PTY was not idempotent");
 await service.SignOutAsync(CancellationToken.None);
 Console.WriteLine("PASS actual macOS PTY + native core + signed HTTP + encrypted WebSocket subscribe/snapshot/input/resize/ACK + lease denial + duplicate input + reconnect + process cleanup");
 async Task Until(Func<bool> condition) {
@@ -157,6 +167,54 @@ static async Task ValidateLocalAuthorityAsync()
     finally { CryptographicOperations.ZeroMemory(key); if (Directory.Exists(directory)) Directory.Delete(directory, true); }
     Console.WriteLine("PASS PTY input receipts, collision/stale/lease rejection, encrypted checkpoint restart and tamper rejection");
 }
+static async Task ValidateLongLivedInputAsync()
+{
+    var pty = new ChunkPty();
+    var commands = await new PosixTerminalCommandDiscovery().DiscoverAsync(CancellationToken.None);
+    await using var host = new PortableTerminalHost(pty, commands);
+    var session = await host.StartAsync("sh", Path.GetTempPath(), Guid.Empty, CancellationToken.None);
+    var sender = Guid.NewGuid();
+    var first = new InputEventPayload { InputId = ByteString.CopyFrom(Guid.NewGuid().ToByteArray()),
+        LeaseId = ByteString.CopyFrom(Guid.NewGuid().ToByteArray()), LeaseVersion = 1, InputSeq = 1, Input = ByteString.CopyFromUtf8("x") };
+    Task<string?> Send(InputEventPayload input) => host.InputAsync(session, sender, input, () => Task.FromResult(true), CancellationToken.None);
+    // A PTY may accept bytes and still report failure. Both cached and expired retries must avoid another write.
+    var uncertain = first.Clone();
+    var otherSender = Guid.NewGuid();
+    Task<string?> SendUncertain() => host.InputAsync(session, otherSender, uncertain, () => Task.FromResult(true), CancellationToken.None);
+    pty.FailNextWrite = true;
+    if (await SendUncertain() != "INPUT_WRITE_UNCERTAIN" || await SendUncertain() != "INPUT_WRITE_UNCERTAIN" || pty.Writes != 1)
+        throw new Exception("Uncertain PTY input was written twice or lost its cached result");
+    var next = first.Clone();
+    for (ulong seq = 1; seq <= 65_537; seq++)
+    {
+        next.InputSeq = seq;
+        if (seq > 1) next.InputId = ByteString.CopyFrom(Guid.NewGuid().ToByteArray());
+        if (await Send(next) != null) throw new Exception($"Long-lived input rejected at {seq}");
+    }
+    if (await Send(first) != "INPUT_SEQUENCE_STALE" || await SendUncertain() != "INPUT_SEQUENCE_STALE" ||
+        await Send(next) != null || pty.Writes != 65_538)
+        throw new Exception("Expired or recent retry repeated a PTY write");
+    next.InputSeq = 1;
+    for (int version = 2; version <= 1026; version++)
+    {
+        next.InputId = ByteString.CopyFrom(Guid.NewGuid().ToByteArray());
+        next.LeaseId = ByteString.CopyFrom(Guid.NewGuid().ToByteArray());
+        next.LeaseVersion = version;
+        if (await Send(next) != null) throw new Exception("Lease rollover rejected valid input");
+    }
+    if (await Send(first) != "INPUT_SEQUENCE_STALE") throw new Exception("Retired lease reused");
+    var before = pty.Writes;
+    var paste = Encoding.UTF8.GetBytes("\x1b[200~" + new string('a', 65536) + "\x1b[201~");
+    next.InputSeq++;
+    next.InputId = ByteString.CopyFrom(Guid.NewGuid().ToByteArray());
+    next.Input = ByteString.CopyFrom(paste);
+    next.TypedInput = new TerminalInputV1 { FormatVersion = 1, Kind = (TerminalInputKindV1)4, RawBytes = next.Input };
+    if (await Send(next) != null || pty.Writes != before + 1 || !pty.LastWrite.Span.SequenceEqual(paste))
+        throw new Exception("Maximum bracketed paste did not reach the PTY intact");
+    next.Input = ByteString.CopyFrom(new byte[paste.Length + 1]);
+    if (await Send(next) != "INPUT_INVALID" || pty.Writes != before + 1) throw new Exception("Oversize input admitted");
+    Console.WriteLine("PASS bounded receipts across 65,537 inputs and 1,026 leases, exact replay and maximum bracketed paste");
+}
 static async Task ValidateChunkBoundariesAsync()
 {
     var commands = await new PosixTerminalCommandDiscovery().DiscoverAsync(CancellationToken.None);
@@ -195,7 +253,19 @@ file sealed class ChunkPty : ITerminalSessionHost
     public readonly System.Threading.Channels.Channel<byte[]> Output = System.Threading.Channels.Channel.CreateUnbounded<byte[]>();
     public ValueTask<TerminalLaunchResult> LaunchAsync(TerminalLaunchRequest r, CancellationToken t) => ValueTask.FromResult(new TerminalLaunchResult(Guid.NewGuid(), 1, r.CommandId));
     public ValueTask ResizeAsync(Guid id, int c, int r, CancellationToken t) => ValueTask.CompletedTask;
-    public ValueTask SendInputAsync(Guid id, ReadOnlyMemory<byte> bytes, CancellationToken t) => ValueTask.CompletedTask;
+    public int Writes;
+    public bool FailNextWrite;
+    public ReadOnlyMemory<byte> LastWrite;
+    public ValueTask SendInputAsync(Guid id, ReadOnlyMemory<byte> bytes, CancellationToken t)
+    {
+        Writes++; LastWrite = bytes;
+        if (FailNextWrite)
+        {
+            FailNextWrite = false;
+            throw new IOException("Simulated uncertain write");
+        }
+        return ValueTask.CompletedTask;
+    }
     public async ValueTask<int> ReadOutputAsync(Guid id, Memory<byte> buffer, CancellationToken t) { var bytes = await Output.Reader.ReadAsync(t); bytes.CopyTo(buffer); return bytes.Length; }
     public ValueTask SignalAsync(Guid id, TerminalSignal signal, CancellationToken t) => ValueTask.CompletedTask;
     public ValueTask<int> WaitForExitAsync(Guid id, CancellationToken t) => ValueTask.FromResult(0);
@@ -250,6 +320,7 @@ file sealed class RelayFixture : IAsyncDisposable
     private long requestSeq;
     private readonly SemaphoreSlim socketSend = new(1, 1);
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<SessionCleanupResponsePayload>> cleanupRequests = new();
+    private readonly ConcurrentDictionary<ByteString, TaskCompletionSource<SessionTerminateResponsePayload>> terminateRequests = new();
     private WebSocket? currentSocket;
     private Guid currentDevice;
     private Device? currentPeer;
@@ -475,6 +546,19 @@ file sealed class RelayFixture : IAsyncDisposable
         await SendFrameAsync(socket, envelope.ToByteArray(), WebSocketMessageType.Binary, true, shutdown.Token);
         CryptographicOperations.ZeroMemory(pair); CryptographicOperations.ZeroMemory(key);
     }
+    public async Task<SessionTerminateResponsePayload> TerminateAsync()
+    {
+        var request = new SessionTerminateRequestPayload { RequestId = Id(Guid.NewGuid()), ReasonCode = "USER_FORCE_CLOSE" };
+        var response = new TaskCompletionSource<SessionTerminateResponsePayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!terminateRequests.TryAdd(request.RequestId, response)) throw new InvalidOperationException("Duplicate termination request.");
+        try
+        {
+            await SendTerminalAsync(currentSocket!, currentDevice, currentPeer!, MessageType.SessionTerminateRequest, request);
+            return await response.Task.WaitAsync(TimeSpan.FromSeconds(12));
+        }
+        finally { terminateRequests.TryRemove(request.RequestId, out _); }
+    }
+
     public Task<SessionCleanupResponsePayload> CleanupAsync(params Guid[] ids) => RawCleanupAsync(ids.Select(Id).ToArray());
     public async Task<SessionCleanupResponsePayload> RawCleanupAsync(ByteString[] ids)
     {
@@ -532,8 +616,15 @@ file sealed class RelayFixture : IAsyncDisposable
             var key = SessionCrypto.DeriveSessionKey(pair, TerminalId, CryptoDirection.PcToAndroid, envelope.KeyId.ToByteArray());
             var plain = SessionCrypto.Decrypt(key, envelope.Nonce.ToByteArray(), SessionCrypto.AssociatedData(envelope), envelope.Ciphertext.ToByteArray());
             switch (envelope.MessageType) {
+                case MessageType.SessionTerminateResponse:
+                    var termination = SessionTerminateResponsePayload.Parser.ParseFrom(plain);
+                    if (!terminateRequests.TryGetValue(termination.RequestId, out var pendingStop))
+                        throw new InvalidOperationException("Unmatched termination response.");
+                    pendingStop.TrySetResult(termination);
+                    break;
                 case MessageType.TerminalAttachResult:
-                    if (TerminalAttachResultPayload.Parser.ParseFrom(plain).ErrorCode != "") throw new Exception("attach rejected");
+                    var attach = TerminalAttachResultPayload.Parser.ParseFrom(plain);
+                    if (attach.ErrorCode != "" || !attach.HostCapabilities.Contains("terminal_input_64k_v1")) throw new Exception("attach or extended input missing");
                     var request = new HostHistoryRequestPayload { RequestId = Id(Guid.NewGuid()), Kind = (HostHistoryRequestKindV1)1 };
                     request.SubscriberCapabilities.Add("terminal_state_2_21_v2"); historyBytes.SetLength(0);
                     await SendTerminalAsync(socket, pc, peer, MessageType.HostHistoryRequest, request); break;
@@ -564,10 +655,16 @@ file sealed class RelayFixture : IAsyncDisposable
                         AllowLease = false;
                         originalInput = new InputEventPayload { InputId = Id(Guid.NewGuid()), LeaseId = Id(LeaseId), LeaseVersion = 1, InputSeq = 1,
                             Input = ByteString.CopyFromUtf8("printf 'CLI_%s\\n' '中文_" + "OK'\n") };
-                        await SendTerminalAsync(socket, pc, peer, MessageType.InputEvent, originalInput);
+                        // Exercise the real encrypted frame budget without feeding filler bytes to a shell.
+                        var largeDenied = originalInput.Clone();
+                        largeDenied.InputId = Id(Guid.NewGuid());
+                        largeDenied.Input = ByteString.CopyFrom(new byte[RelayTerminalInputLimits.MaximumEncodedBytes]);
+                        largeDenied.TypedInput = new TerminalInputV1 { FormatVersion = 1, Kind = (TerminalInputKindV1)4, RawBytes = largeDenied.Input };
+                        await SendTerminalAsync(socket, pc, peer, MessageType.InputEvent, largeDenied);
                     }
                     break;
                 case MessageType.InputRejected:
+                    if (InputResultPayload.Parser.ParseFrom(plain).ReasonCode != "LEASE_INVALID") throw new Exception("Maximum-size frame did not reach lease validation");
                     replica!.ApplyAdvance(envelope.Seq, 0);
                     await SendTerminalAsync(socket, pc, peer, MessageType.OutputAck, new OutputAckPayload { HighestContiguousSeq = envelope.Seq });
                     InputsRejected++; AllowLease = true;

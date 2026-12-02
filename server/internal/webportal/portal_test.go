@@ -903,9 +903,9 @@ func TestPortalAccountResponsiveAndSVGControlContract(t *testing.T) {
 		strings.Contains(adminCSS, `var(--text-1)`) ||
 		!strings.Contains(portalCSS, `.account-menu-panel`) ||
 		!strings.Contains(portalCSS, `background: var(--surface);`) ||
-		!strings.Contains(portalDashboardHTML, `/assets/portal-dashboard.css?v=account-shell-v5`) ||
+		!strings.Contains(portalDashboardHTML, `/assets/portal-dashboard.css?v=account-shell-v6`) ||
 		!strings.Contains(registrationAdminHTML, `/assets/admin.css?v=01b-v17`) ||
-		!strings.Contains(registrationAdminHTML, `/assets/portal-dashboard.css?v=account-shell-v5`) {
+		!strings.Contains(registrationAdminHTML, `/assets/portal-dashboard.css?v=account-shell-v6`) {
 		t.Error("account menus must use defined theme surfaces and versioned opaque panel styles")
 	}
 	for _, contract := range []string{

@@ -202,11 +202,15 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
         }
         catch (RelayOperationException error) { return LocalAgentCommandResult.Reject(error.Code); }
         catch (Exception error) when (error is HttpRequestException or IOException or System.Net.Sockets.SocketException or
-            JsonException or CryptographicException or InvalidOperationException or KeyNotFoundException)
+            JsonException or CryptographicException or InvalidOperationException or KeyNotFoundException or UnauthorizedAccessException)
         {
             // Never return credential-bearing HTTP bodies or callback URLs.
-            return LocalAgentCommandResult.Reject(command == LocalAgentCommand.Shutdown
-                ? "PC_AGENT_CLEANUP_INCOMPLETE" : "ACCOUNT_CONNECTION_FAILED");
+            return LocalAgentCommandResult.Reject(command switch
+            {
+                LocalAgentCommand.Shutdown => "PC_AGENT_CLEANUP_INCOMPLETE",
+                LocalAgentCommand.StopSession => "TERMINAL_SESSION_STOP_FAILED",
+                _ => "ACCOUNT_CONNECTION_FAILED",
+            });
         }
     }
 

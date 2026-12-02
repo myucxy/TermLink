@@ -398,6 +398,11 @@ public static class Program
         viewModel.StopSessionCommand.Execute(firstSessionId);
         await WaitForAsync(() => viewModel.ConfirmationVisible, "A destructive session action did not request confirmation.");
         Require(!client.StopSessionCalled, "The session was stopped before confirmation.");
+        Require(viewModel.StopSessionText == PresentationText.StopSession &&
+                viewModel.ConfirmationTitle == PresentationText.ConfirmStopSessionTitle &&
+                viewModel.ConfirmationAction == PresentationText.ConfirmStopSessionTitle &&
+                viewModel.ConfirmationDetail == PresentationText.ConfirmStopSessionDetail(viewModel.Sessions.Items[0].Title),
+            "Windows session confirmation changed from stopping remote access.");
         Dispatcher.UIThread.RunJobs();
         Require(RequireControl<Button>(window, "CancelConfirmationButton").IsFocused,
             "Confirmation did not focus Cancel.");
@@ -493,9 +498,17 @@ public static class Program
         client.CurrentSnapshot = snapshot with { Revision = 101 };
         await stateStore.RefreshAsync(); Dispatcher.UIThread.RunJobs();
         Require(!viewModel.AgentUnavailable && viewModel.Account.PcName == identity.Name, "Recovery did not restore the real registered identity.");
+        viewModel.Navigate("sessions");
         viewModel.Sessions.Search = "session-099";
         Require(viewModel.Sessions.VisibleItems.Count == 1, "Session search did not filter real titles.");
+        viewModel.Sessions.Search = "no-matching-session";
+        Dispatcher.UIThread.RunJobs();
+        Require(!sessionList.IsVisible && RequireControl<Border>(window, "SessionSearchEmpty").IsVisible,
+            "Session search left a blank list instead of the no-results message.");
         viewModel.Sessions.Search = "";
+        Dispatcher.UIThread.RunJobs();
+        Require(sessionList.IsVisible && !RequireControl<Border>(window, "SessionSearchEmpty").IsVisible,
+            "Clearing session search did not restore the session list.");
 
         var reauthenticationSnapshot = snapshot with
         {

@@ -40,6 +40,9 @@ internal static class TerminalCleanupValidation
                 Require(result.RequestId == batch.RequestId && result.ErrorCode.Length == 0 && result.Results.Select(x => x.Status).SequenceEqual(["DELETED", "NOT_FOUND"]), "Mixed cleanup result incorrect.");
                 Require(host.Sessions.Count == 0 && host.DeletedSessions.SequenceEqual([id]) && !File.Exists(Path.Combine(directory, id.ToString("N") + ".state")), "Cleanup did not remove the record/checkpoint.");
                 Require((await host.CleanupAsync(Request(id), Allowed, CancellationToken.None)).Results.Single().Status == "DELETED", "Cleanup retry was not idempotent.");
+                var stops = pty.Stops;
+                await host.StopAsync(id, CancellationToken.None);
+                Require(pty.Stops == stops && host.Sessions.Count == 0, "A stop racing with cleanup failed or tried to stop the shell twice.");
                 Require(await host.StartAsync("sh", Path.GetTempPath(), operation, CancellationToken.None) == id && pty.Launches == 1, "Deleted operation receipt relaunched a shell.");
                 var fresh = await host.StartAsync("sh", Path.GetTempPath(), Guid.NewGuid(), CancellationToken.None);
                 Require(fresh != id && pty.Launches == 2, "Cleanup prevented a new independent session.");

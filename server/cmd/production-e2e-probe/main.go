@@ -267,6 +267,12 @@ func run() error {
 	}, uuid.NewString(), http.StatusOK); err != nil {
 		return fmt.Errorf("upsert session: %w", err)
 	}
+	// The live session directory requires the Agent's authenticated Relay presence.
+	pcSocket, err := p.connectRealtime(pc, "pc")
+	if err != nil {
+		return fmt.Errorf("connect PC realtime: %w", err)
+	}
+	defer pcSocket.Close()
 	sessionsDirect, err := p.signedJSON(android, http.MethodGet, "/v1/pcs/"+pcID.String()+"/sessions", nil, "", http.StatusOK)
 	if err != nil {
 		return fmt.Errorf("list same-account Android sessions: %w", err)
@@ -281,11 +287,6 @@ func run() error {
 	if directSubscription["permission"] != "MANAGE" || strings.TrimSpace(fmt.Sprint(directSubscription["token"])) == "" {
 		return errors.New("same-account Android subscription did not receive direct MANAGE authority")
 	}
-	pcSocket, err := p.connectRealtime(pc, "pc")
-	if err != nil {
-		return fmt.Errorf("connect PC realtime: %w", err)
-	}
-	defer pcSocket.Close()
 	androidSocket, err := p.connectRealtime(android, "android")
 	if err != nil {
 		return fmt.Errorf("connect Android realtime: %w", err)

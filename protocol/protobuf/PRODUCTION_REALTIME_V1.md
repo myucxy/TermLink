@@ -341,6 +341,15 @@ deterministically encodes it and requires byte equality with the legacy field
 before writing to ConPTY. This permits old/new peers in either direction and
 prevents a plugin-visible semantic command from differing from executed bytes.
 
+The macOS host advertises `terminal_input_64k_v1` in the accepted terminal
+attach result. This allows one input event to carry up to 65,548 encoded PTY
+bytes (64 KiB paste content plus both bracketed-paste delimiters). The raw
+and compatibility fields carry identical bytes. On a macOS host without this
+capability, keep each input within the legacy 16 KiB limit. Reconnecting
+senders must continue with a higher input sequence even when a shared lease
+is still active. An exact retry outside the host's receipt window can return
+`INPUT_SEQUENCE_STALE`; it never writes to the PTY a second time.
+
 Revocation fences input that was already in flight; it does not permanently
 disable a foreground same-account Android client. After observing the newer
 `local_input_epoch`, that client may acquire a fresh lease and continue typing.

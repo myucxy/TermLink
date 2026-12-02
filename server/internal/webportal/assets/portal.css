@@ -126,8 +126,50 @@
   gap: 16px;
 }
 
+.workspace-main {
+  padding-bottom: 28px;
+}
+
+.workspace-main .admin-topbar .button {
+  flex-shrink: 0;
+}
+
+.workspace-header .site-header-actions {
+  width: auto;
+  margin-inline-start: auto;
+}
+
+.workspace-header .site-header-actions > a {
+  flex: none;
+}
+
+@media (max-width: 640px) {
+  .workspace-main .portal-table {
+    table-layout: fixed;
+  }
+
+  .workspace-main .portal-table th:first-child {
+    width: 33%;
+  }
+
+  .workspace-main .portal-table th:nth-child(2),
+  .workspace-main .portal-table th:nth-child(3) {
+    width: 21%;
+  }
+
+  .workspace-main .portal-state {
+    max-width: 100%;
+    padding-inline: 5px;
+    white-space: normal;
+  }
+}
+
 .portal-user-content .admin-topbar {
   margin-bottom: 26px;
+}
+
+.workspace-main .admin-topbar {
+  margin-bottom: 0;
 }
 
 .portal-user-content .admin-account-trigger {
@@ -501,6 +543,10 @@
   background: var(--surface-raised);
 }
 
+.portal-table td {
+  overflow-wrap: anywhere;
+}
+
 .portal-table tbody tr {
   transition: background-color .15s ease;
 }
@@ -517,6 +563,7 @@
 }
 
 .pc-policy-row label {
+  position: relative;
   min-width: 120px;
 }
 
@@ -849,10 +896,6 @@
 
   .portal-user-sidebar {
     position: static;
-  }
-
-  .portal-user-nav {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
   .portal-user-nav a {

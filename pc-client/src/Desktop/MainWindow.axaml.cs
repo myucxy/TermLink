@@ -28,6 +28,7 @@ public sealed partial class MainWindow : Window
             if (observed.TerminalDiagnosticVisible) { observed.CloseTerminalDiagnosticCommand.Execute(null); e.Handled = true; return; }
             if (observed.ConfirmationVisible) { observed.CancelPendingActionCommand.Execute(null); e.Handled = true; }
             else if (observed.UpdateProgressVisible) { observed.CancelUpdateDownloadCommand.Execute(null); e.Handled = true; }
+            else if (observed.Settings.CommandEditorOpen) { observed.CancelTerminalCommandEditorCommand.Execute(null); e.Handled = true; }
         }, RoutingStrategies.Tunnel);
     }
 
@@ -46,8 +47,11 @@ public sealed partial class MainWindow : Window
         {
             returnFocus ??= FocusManager?.GetFocusedElement();
             Dispatcher.UIThread.Post(() => {
-                if (observed?.BlockingOverlayVisible == true)
-                    this.FindControl<Button>(observed.TerminalDiagnosticVisible ? "CloseTerminalDiagnosticButton" : observed.UpdateProgressVisible ? "CancelUpdateDownloadButton" : "CancelConfirmationButton")?.Focus();
+                if (observed?.BlockingOverlayVisible != true) return;
+                var target = observed.TerminalDiagnosticVisible ? "CloseTerminalDiagnosticButton" :
+                    observed.UpdateProgressVisible ? "CancelUpdateDownloadButton" :
+                    observed.ConfirmationVisible ? "CancelConfirmationButton" : "NewCommandName";
+                this.FindControl<Control>(target)?.Focus();
             });
         }
         else Dispatcher.UIThread.Post(() => {

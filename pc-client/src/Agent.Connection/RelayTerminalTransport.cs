@@ -60,7 +60,9 @@ public sealed partial class RelayConnectionService
         }
         finally { operations.Release(); }
     }
-    public Task StopTerminalAsync(Guid id, CancellationToken token) => terminalHost?.StopAsync(id, token) ?? Task.CompletedTask;
+    public Task StopTerminalAsync(Guid id, CancellationToken token) => terminalHost is { } host
+        ? host.StopAsync(id, token)
+        : Task.FromException(new RelayOperationException("TERMINAL_HOST_UNAVAILABLE"));
     private async Task RetireTerminalHostAsync()
     {
         var retired = terminalHost;
@@ -109,9 +111,11 @@ public sealed partial class RelayConnectionService
 
         public async Task HandleAsync(Envelope envelope)
         {
+            var ciphertextLimit = envelope.MessageType == MessageType.InputEvent
+                ? RelayTerminalInputLimits.MaximumCiphertextBytes : 64 * 1024;
             if (envelope.ProtocolVersion != 1 || envelope.Direction != Direction.AndroidToPc || envelope.Seq == 0 ||
                 envelope.SessionId.Length != 16 || envelope.SenderDeviceId.Length != 16 || envelope.RecipientDeviceId.Length != 16 ||
-                envelope.Nonce.Length != 12 || envelope.Ciphertext.Length is < 16 or > 64 * 1024 || GuidOf(envelope.RecipientDeviceId) != account.Identity.DeviceId) return;
+                envelope.Nonce.Length != 12 || envelope.Ciphertext.Length < 16 || envelope.Ciphertext.Length > ciphertextLimit || GuidOf(envelope.RecipientDeviceId) != account.Identity.DeviceId) return;
             var sender = GuidOf(envelope.SenderDeviceId); var session = GuidOf(envelope.SessionId);
             var recipients = await owner.ReadAiRecipientsAsync(account, device, token).ConfigureAwait(false);
             if (!recipients.TryGetValue(sender, out var recipient)) return;
@@ -147,14 +151,19 @@ public sealed partial class RelayConnectionService
                     }
                     return;
                 }
-                if (!host.Sessions.Any(s => s.Id == session)) return;
                 var identity = (sender, session);
                 if (envelope.MessageType == MessageType.Subscribe)
                 {
                     var request = SubscribePayload.Parser.ParseFrom(plain);
                     if (!ValidId(request.RequestId)) return;
-                    var tail = host.Sessions.First(s => s.Id == session).Sequence;
-                    var accepted = request.ResumeFromSeq <= tail && request.SubscriberCapabilities.Contains("terminal_state_2_21_v2") &&
+                    var current = host.Sessions.FirstOrDefault(s => s.Id == session);
+                    if (current is null)
+                    {
+                        await Reply(MessageType.TerminalAttachResult, new TerminalAttachResultPayload {
+                            RequestId = request.RequestId, ErrorCode = "SESSION_NOT_FOUND" }, envelope.Seq).ConfigureAwait(false);
+                        return;
+                    }
+                    var accepted = request.ResumeFromSeq <= current.Sequence && request.SubscriberCapabilities.Contains("terminal_state_2_21_v2") &&
                         request.SubscriberExchangePublicKey.Span.SequenceEqual(recipient.ExchangeKey);
                     if (accepted)
                     {
@@ -167,6 +176,7 @@ public sealed partial class RelayConnectionService
                     var result = new TerminalAttachResultPayload { RequestId = request.RequestId, RequiredState = "terminal_state_2_21_v2", ErrorCode = accepted ? "" : "TERMINAL_STATE_UNSUPPORTED" };
                     result.HostCapabilities.AddRange(TerminalTransportCapabilities);
                     result.HostCapabilities.Add("terminal_state_2_21_v2");
+                    if (accepted) result.HostCapabilities.Add(RelayTerminalInputLimits.ExtendedInputCapability);
                     await Reply(MessageType.TerminalAttachResult, result, envelope.Seq).ConfigureAwait(false);
                     return;
                 }
@@ -284,10 +294,15 @@ public sealed partial class RelayConnectionService
                     {
                         var request = SessionTerminateRequestPayload.Parser.ParseFrom(plain);
                         if (!ValidId(request.RequestId)) break;
-                        var accepted = recipient.Permission == "MANAGE";
-                        if (accepted) await host.StopAsync(session, token).ConfigureAwait(false);
+                        var errorCode = recipient.Permission == "MANAGE" ? "" : "MANAGE_NOT_GRANTED";
+                        if (errorCode.Length == 0)
+                        {
+                            try { await host.StopAsync(session, token).ConfigureAwait(false); }
+                            catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
+                            { errorCode = "SESSION_TERMINATION_FAILED"; }
+                        }
                         await Reply(MessageType.SessionTerminateResponse, new SessionTerminateResponsePayload {
-                            RequestId = request.RequestId, Accepted = accepted, ErrorCode = accepted ? "" : "MANAGE_NOT_GRANTED" }, envelope.Seq).ConfigureAwait(false);
+                            RequestId = request.RequestId, Accepted = errorCode.Length == 0, ErrorCode = errorCode }, envelope.Seq).ConfigureAwait(false);
                         break;
                     }
                 }

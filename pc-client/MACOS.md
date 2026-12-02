@@ -12,7 +12,7 @@
 - 使用现有 `/v1/client-config` 的 `windows_oidc_client_id` 与 `windows_redirect_uri`，作为当前桌面公共客户端。回调模板为 `http://127.0.0.1/oauth2/callback`，沿用 Windows 已有的动态端口配置。通过 `PC_AGENT` 注册电脑，按 `macos`、`arm64`／`x64` 上报平台信息；不伪装成 Windows。
 - 设备注册证明、每次 REST／WebSocket 请求独立的设备签名、严格 self 身份核对。注册冲突必须再次证明原设备密钥；撤销或身份不符时停止连接，不自动换钥绕过拒绝。
 - `termlink.realtime.v1` Hello／Welcome、连接状态、应用层 ping/pong、电脑元数据心跳、设备列表、带上限和抖动的重连。
-- Token 刷新及轮换、刷新后的 WebSocket 重新认证、账号变更拒绝、重启后恢复、手动重试和远程访问开关。登录成功默认不启用远程访问。
+- Token 刷新及轮换、刷新后的 WebSocket 重新认证、账号变更拒绝、重启后恢复、远程访问开关。Mac 新登录后自动连接，断网时自动重试。暂停状态随登录信息保留，同账号重新授权时也会保留。旧版保存为关闭的账号可在设备页恢复自动连接。
 - Keychain 保存活动凭据及按服务器／issuer／subject 隔离的设备身份。退出登录删除活动 Token，保留无 Token 的原设备密钥和 PC ID。同账号再登录沿用原身份；没有明文文件回退。
 - 配置服务器或退出登录会取消尚未完成的授权，旧回调不能写回已退出的账号。切换服务器前须退出当前账号。
 - 本机 CLI 检测通过认证 IPC 接入。ZCode 额外检测现有 App 的内置 `app-server` 并使用 Electron 自带运行时；其他 Agent 目前仍只检查本机启动。安装和协议可用不等于模型授权已通过。

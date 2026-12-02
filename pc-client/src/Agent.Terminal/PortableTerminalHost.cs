@@ -174,11 +174,11 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
     public async Task<string?> InputAsync(Guid id, Guid sender, InputEventPayload input, Func<Task<bool>> authority, CancellationToken token)
     {
         var s = Get(id);
-        if (input.InputId.Length != 16 || input.InputId.Span.IndexOfAnyExcept((byte)0) < 0 || input.Input.Length is < 1 or > 16384 ||
+        if (input.InputId.Length != 16 || input.InputId.Span.IndexOfAnyExcept((byte)0) < 0 || input.Input.Length is < 1 or > RelayTerminalInputLimits.MaximumEncodedBytes ||
             input.LeaseId.Length != 16 || input.LeaseVersion < 1 || input.InputSeq == 0 || input.ObservedLocalInputEpoch != 0)
             return "INPUT_INVALID";
         if (input.TypedInput is { } typed && (typed.FormatVersion != 1 || (int)typed.Kind != 4 || !typed.RawBytes.Equals(input.Input))) return "INPUT_UNSUPPORTED";
-        var key = sender.ToString("N") + ":" + Convert.ToHexString(input.InputId.Span);
+        var key = (sender, new Guid(input.InputId.Span));
         var hash = SHA256.HashData(input.ToByteArray());
         await s.Gate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -186,11 +186,32 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
             if (!await authority().ConfigureAwait(false)) return "LEASE_INVALID";
             if (s.Receipts.TryGetValue(key, out var receipt)) return CryptographicOperations.FixedTimeEquals(hash, receipt.Hash) ? receipt.Error : "INPUT_ID_CONFLICT";
             if (s.ReaderFailure is not null || s.View.State != "RUNNING") return "SESSION_ENDED";
-            var fence = sender.ToString("N") + ":" + Convert.ToHexString(input.LeaseId.Span) + ":" + input.LeaseVersion;
-            if (s.InputSequences.TryGetValue(fence, out var sequence) && input.InputSeq <= sequence) return "INPUT_SEQUENCE_STALE";
-            // Do not evict receipts and silently turn old retries into new writes.
-            if (s.Receipts.Count >= 65536 || s.InputSequences.Count >= 1024) return "INPUT_RECEIPT_LIMIT";
-            s.InputSequences[fence] = input.InputSeq;
+            // The server allocates increasing versions when it replaces the shared lease.
+            // Only devices participating in the current lease need sequence watermarks.
+            if (input.LeaseVersion < s.InputLeaseVersion) return "INPUT_SEQUENCE_STALE";
+            if (input.LeaseVersion > s.InputLeaseVersion)
+            {
+                s.InputLeaseVersion = input.LeaseVersion;
+                s.InputLeaseId = input.LeaseId;
+                s.InputSequences.Clear();
+            }
+            if (!s.InputLeaseId.Equals(input.LeaseId)) return "LEASE_INVALID";
+            if (s.InputSequences.TryGetValue(sender, out var sequence))
+            {
+                if (input.InputSeq <= sequence) return "INPUT_SEQUENCE_STALE";
+            }
+            else if (s.InputSequences.Count >= 1024) return "INPUT_RECEIPT_LIMIT";
+
+            // Old exact retries remain below the watermark even after their cached result expires.
+            // Set the fence before the write, including writes whose outcome becomes uncertain.
+            s.InputSequences[sender] = input.InputSeq;
+            if (s.ReceiptOrder.Count >= 4096)
+            {
+                var oldest = s.ReceiptOrder.Dequeue();
+                CryptographicOperations.ZeroMemory(s.Receipts[oldest].Hash);
+                s.Receipts.Remove(oldest);
+            }
+            s.ReceiptOrder.Enqueue(key);
             s.Receipts.Add(key, new(hash, "INPUT_WRITE_UNCERTAIN"));
             try
             {
@@ -261,7 +282,8 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
     }
     public async Task StopAsync(Guid id, CancellationToken token)
     {
-        var s = Get(id);
+        // Cleanup may remove an exited session after the UI last read its state.
+        if (!sessions.TryGetValue(id, out var s)) return;
         await s.StopGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -525,8 +547,11 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
         public readonly SemaphoreSlim Gate = new(1, 1), StopGate = new(1, 1);
         public readonly CancellationTokenSource Cancellation = new();
         public readonly Queue<RelayTerminalEvent> Events = new();
-        public readonly Dictionary<string, Receipt> Receipts = new();
-        public readonly Dictionary<string, ulong> InputSequences = new();
+        public readonly Dictionary<(Guid Sender, Guid Input), Receipt> Receipts = new();
+        public readonly Queue<(Guid Sender, Guid Input)> ReceiptOrder = new();
+        public long InputLeaseVersion;
+        public ByteString InputLeaseId = ByteString.Empty;
+        public readonly Dictionary<Guid, ulong> InputSequences = new();
         public int EventBytes;
         public Task Reader = Task.CompletedTask;
     }

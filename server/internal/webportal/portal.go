@@ -656,6 +656,7 @@ func (p *Portal) Handler() http.Handler {
 	mux.HandleFunc("GET /auth/step-up/status", p.sensitiveStepUpStatus)
 	mux.HandleFunc("GET /auth/step-up/result", p.sensitiveStepUpResult)
 	mux.HandleFunc("GET /account", p.account)
+	mux.HandleFunc("GET "+workspacePath+"{$}", p.workspace)
 	mux.HandleFunc("POST /account/devices/{id}/revoke", p.strongAccountAction("user.device.revoke", p.userPortalRevokeDevice))
 	mux.HandleFunc("POST /account/devices/{id}/disable", p.strongAccountAction("user.device.disable", p.userPortalDisableDevice))
 	mux.HandleFunc("POST /account/devices/{id}/delete", p.strongAccountAction("user.device.delete", p.userPortalDeleteDevice))
@@ -991,6 +992,8 @@ func (p *Portal) callback(w http.ResponseWriter, r *http.Request) {
 	switch normalizePortalReturnTo(pending.ReturnTo) {
 	case "/account":
 		returnTo = "/account"
+	case workspacePath:
+		returnTo = workspacePath
 	case "/admin":
 		if account.Role.CanOpenConsole() {
 			returnTo, err = p.adminBasePath(r.Context())
@@ -1994,6 +1997,8 @@ func normalizePortalReturnTo(value string) string {
 		return "/"
 	case "/account":
 		return "/account"
+	case workspacePath:
+		return workspacePath
 	case "/admin":
 		return "/admin"
 	case "/account/identity", "/account/identity/password", "/account/identity/mfa", "/account/identity/sessions":

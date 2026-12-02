@@ -169,6 +169,11 @@
         message = isChineseUI
           ? `确认启用 ${account}？这会恢复其门户访问权限。`
           : `Enable ${account}? This restores portal access.`;
+      } else if (action === "device-delete") {
+        const device = form.dataset.device || (isChineseUI ? "该设备" : "this device");
+        message = isChineseUI
+          ? `确认删除 ${device}？删除后可重新注册。`
+          : `Delete ${device}? It can register again later.`;
       }
       if (message && !window.confirm(message)) event.preventDefault();
     });
@@ -324,7 +329,17 @@
     const status = dialog.querySelector(".sensitive-step-up-status");
     const closeButton = dialog.querySelector(".sensitive-step-up-close");
     let pendingForm = null;
-    const checkingForms = new WeakSet();
+    let checkingStatus = false;
+    let submitting = false;
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) submitting = false;
+    });
+
+    const submitSensitiveForm = (form) => {
+      if (submitting || !form?.isConnected) return;
+      submitting = true;
+      HTMLFormElement.prototype.submit.call(form);
+    };
 
     const closeStepUp = () => {
       dialog.close();
@@ -359,9 +374,10 @@
 
     sensitiveForms.forEach((form) => {
       form.addEventListener("submit", async (event) => {
+        if (event.defaultPrevented) return;
         event.preventDefault();
-        if (pendingForm || checkingForms.has(form)) return;
-        checkingForms.add(form);
+        if (checkingStatus || pendingForm || submitting) return;
+        checkingStatus = true;
         const controller = typeof AbortController === "undefined" ? null : new AbortController();
         const timeout = window.setTimeout(() => controller?.abort(), 4000);
         try {
@@ -374,14 +390,14 @@
           });
           const result = await response.json().catch(() => ({}));
           if (response.ok && result?.verified === true) {
-            HTMLFormElement.prototype.submit.call(form);
+            submitSensitiveForm(form);
             return;
           }
         } catch (_) {
           // Compatibility and transient failures fall back to the secure prompt.
         } finally {
           window.clearTimeout(timeout);
-          checkingForms.delete(form);
+          checkingStatus = false;
         }
         openStepUp(form);
       });
@@ -396,7 +412,7 @@
       }
       const form = pendingForm;
       closeStepUp();
-      if (form?.isConnected) HTMLFormElement.prototype.submit.call(form);
+      submitSensitiveForm(form);
     });
   }
 

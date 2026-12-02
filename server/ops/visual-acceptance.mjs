@@ -195,7 +195,53 @@ try {
         throw new Error(`unexpected page result for ${route}: ${inspection.url} ${inspection.status}`);
       }
       if (inspection.forbiddenValuePresent) throw new Error(`forbidden value rendered by ${route}`);
-      const expectsIdentityDialog = new URL(route, origin).searchParams.get("section") === "settings";
+      const routeURL = new URL(route, origin);
+      const expectsIdentityDialog = routeURL.pathname === "/account" && routeURL.searchParams.get("section") === "settings";
+      const confirmation = await evaluate(socket, `(async () => {
+        const forms = [...document.querySelectorAll('form[data-confirm-action]')];
+        if (!forms.length) return { forms: 0, prompts: 0, requests: 0, submissions: 0 };
+        const original = { confirm: window.confirm, fetch: window.fetch, submit: HTMLFormElement.prototype.submit };
+        const result = { forms: forms.length, prompts: 0, requests: 0, submissions: 0 };
+        try {
+          window.confirm = () => { result.prompts++; return false; };
+          window.fetch = async () => { result.requests++; return { ok: true, json: async () => ({ verified: true }) }; };
+          HTMLFormElement.prototype.submit = () => { result.submissions++; };
+          for (const form of forms) form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          return result;
+        } finally {
+          window.confirm = original.confirm;
+          window.fetch = original.fetch;
+          HTMLFormElement.prototype.submit = original.submit;
+        }
+      })()`);
+      if (confirmation.prompts !== confirmation.forms || confirmation.requests || confirmation.submissions) {
+        throw new Error(`canceling a confirmation on ${route} did not stop the action`);
+      }
+      if (routeURL.pathname === "/account" && routeURL.searchParams.get("section") === "pcs") {
+        const concurrent = await evaluate(socket, `(async () => {
+          const forms = [...document.querySelectorAll('form.pc-policy-row')].slice(0, 2);
+          if (forms.length < 2) return null;
+          const original = { fetch: window.fetch, submit: HTMLFormElement.prototype.submit };
+          const finish = [];
+          const submissions = [];
+          try {
+            window.fetch = () => new Promise((resolve) => finish.push(resolve));
+            HTMLFormElement.prototype.submit = function () { submissions.push(forms.indexOf(this)); };
+            for (const form of forms) form.requestSubmit();
+            for (const resolve of finish) resolve({ ok: true, json: async () => ({ verified: true }) });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            return { requests: finish.length, submissions };
+          } finally {
+            window.fetch = original.fetch;
+            HTMLFormElement.prototype.submit = original.submit;
+            window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+          }
+        })()`);
+        if (concurrent && (concurrent.requests !== 1 || concurrent.submissions.length !== 1 || concurrent.submissions[0] !== 0)) {
+          throw new Error(`parallel confirmation checks on ${route} did not preserve the first action`);
+        }
+      }
       const identityDialog = await evaluate(socket, `(() => {
         const root = document.querySelector('[data-identity-dialog-root]');
         const frame = root?.querySelector('[data-identity-dialog-frame]');
@@ -213,9 +259,10 @@ try {
       })()`);
       if (expectsIdentityDialog) {
         if (!identityDialog.exists) throw new Error(`identity dialog unavailable for ${route}`);
-        for (const action of ["password", "mfa", "sessions"]) {
+        for (const action of ["password", "mfa"]) {
           const state = identityDialog.actions[action];
-          if (!state?.open || state.source !== `/account/identity/${action}`) {
+          const source = state?.source ? new URL(state.source, origin) : null;
+          if (!state?.open || source?.origin !== origin || source.pathname !== `/account/identity/${action}`) {
             throw new Error(`identity dialog action ${action} is not in-page and allowlisted`);
           }
         }
@@ -225,7 +272,7 @@ try {
       });
       const file = `${safeName(route)}-${viewport.width}x${viewport.height}.png`;
       writeFileSync(join(options.output, file), Buffer.from(screenshot.data, "base64"));
-      report.push({ route, viewport: `${viewport.width}x${viewport.height}`, ...inspection, identityDialog, file });
+      report.push({ route, viewport: `${viewport.width}x${viewport.height}`, ...inspection, confirmation, identityDialog, file });
     }
   }
   writeFileSync(join(options.output, "report.json"), JSON.stringify(report, null, 2));

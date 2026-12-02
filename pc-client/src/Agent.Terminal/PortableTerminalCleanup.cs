@@ -74,7 +74,7 @@ public sealed partial class PortableTerminalHost
                 if (session.Checkpoint is { } checkpoint) CryptographicOperations.ZeroMemory(checkpoint.Bytes);
                 foreach (var item in session.Events) CryptographicOperations.ZeroMemory(item.Payload);
                 foreach (var receipt in session.Receipts.Values) CryptographicOperations.ZeroMemory(receipt.Hash);
-                session.Events.Clear(); session.Receipts.Clear(); session.InputSequences.Clear();
+                session.Events.Clear(); session.Receipts.Clear(); session.ReceiptOrder.Clear(); session.InputSequences.Clear();
                 return "DELETED";
             }
             finally { session.Gate.Release(); }

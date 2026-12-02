@@ -40,6 +40,10 @@ curl --fail --silent --show-error --retry 60 --retry-connrefused --retry-all-err
 docker exec termlink-ci-server /termlink-server healthcheck
 curl --fail --silent --show-error --max-time 10 \
   http://127.0.0.1:18080/realms/termlink/.well-known/openid-configuration > "$RUNNER_TEMP/oidc.json"
+workspace_status=$(curl --silent --show-error --max-time 10 --output /dev/null \
+  --dump-header "$RUNNER_TEMP/workspace-headers.txt" --write-out '%{http_code}' http://127.0.0.1:18080/app/)
+[[ "$workspace_status" == 303 ]]
+tr -d '\r' < "$RUNNER_TEMP/workspace-headers.txt" | grep -Fxi 'Location: /login?return_to=/app/'
 python3 - <<'PY'
 import json, os
 from pathlib import Path

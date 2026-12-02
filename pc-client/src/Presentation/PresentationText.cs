@@ -15,6 +15,8 @@ public static class PresentationText
     public static string ServerConnection => Pick("服务器连接", "Server connection");
     public static string RelayEnabled => Pick("Relay 已启用", "Relay enabled");
     public static string RelayDisabled => Pick("Relay 已关闭", "Relay disabled");
+    public static string PauseAutoConnect => Pick("暂停自动连接", "Pause auto-connect");
+    public static string ResumeAutoConnect => Pick("恢复自动连接", "Resume auto-connect");
     public static string PortableConnectionDetail => Pick("登录后可启用 Relay 在线连接。此版本尚未开放手机远程终端、文件和 AI 会话。", "Sign in to enable the Relay connection. Remote terminal, files and AI sessions are not available in this build.");
     public static string PortableSessionsDetail => Pick("此版本尚未开放远程终端和 AI 会话。", "Remote terminal and AI sessions are not available in this build.");
     public static string PortableCommandsDetail => Pick("检测本机已安装的 Shell，刷新可重新检测。远程终端尚未接通，暂不提供命令编辑。", "Shows installed local shells. Refresh to detect changes. Command editing requires the remote terminal integration.");
@@ -70,6 +72,12 @@ public static class PresentationText
     public static string Refreshing => Pick("正在刷新状态…", "Refreshing status…");
     public static string ReopenBrowser => Pick("重新打开浏览器", "Reopen browser");
     public static string SessionSearch => Pick("搜索标题、Agent、工作目录", "Search titles, Agents and directories");
+    public static string RemoteCliTitle => Pick("创建远程 CLI", "Create remote CLI");
+    public static string RemoteCliDetail => Pick("选择本机 Shell 和工作目录，创建后从手机 CLI 页面连接。", "Choose a shell and directory, then connect from the phone CLI page.");
+    public static string TerminalWorkingDirectory => Pick("工作目录的绝对路径", "Absolute working directory");
+    public static string NewTerminal => Pick("新建终端", "New terminal");
+    public static string DetectAgain => Pick("重新检测", "Rescan");
+    public static string OpenRelatedSettings => Pick("打开相关设置", "Open settings");
     public static string OpenDirectory => Pick("目录", "Folder");
     public static string AgentSetupHelp => Pick("安装 / 登录说明", "Install / sign in");
     public static string CancelAuthorization => Pick("取消授权", "Cancel sign-in");
@@ -87,11 +95,14 @@ public static class PresentationText
     public static string OnlineDevices => Pick("在线设备", "Online devices");
     public static string SignedInDevices => Pick("已登录设备", "Signed-in devices");
     public static string AgentVersion => Pick("Agent 版本", "Agent version");
-    public static string NoSessions => Pick("还没有受管会话", "No managed sessions yet");
+    public static string NoMatchingSessions => Pick("没有匹配的会话", "No matching sessions");
+    public static string NoMatchingSessionsDetail => Pick("试试其他关键词，或清空搜索。", "Try a different search or clear the field.");
+    public static string NoSessions => Pick("还没有终端会话", "No terminal sessions yet");
     public static string NoSessionsDetail => Pick("从 Android 端打开本机终端后，会话会安全地显示在这里。", "Sessions appear here after a terminal is opened from Android.");
     public static string NoDevices => Pick("没有其他已登录设备", "No other signed-in devices");
     public static string NoDevicesDetail => Pick("使用同一账户登录 Android 后，设备会显示在这里。", "Devices appear here after Android signs in with the same account.");
     public static string StopSession => Pick("停止远程访问", "Stop remote access");
+    public static string EndSession => Pick("结束会话", "End session");
     public static string GrantControl => Pick("授予控制", "Grant control");
     public static string Revoke => Pick("撤销", "Revoke");
     public static string DeviceOnline => Pick("在线", "Online");
@@ -187,6 +198,9 @@ public static class PresentationText
     public static string Save => Pick("保存", "Save");
     public static string AddCustomCommand => Pick("添加自定义命令", "Add custom command");
     public static string Edit => Pick("编辑", "Edit");
+    public static string EditCommand => Pick("编辑启动命令", "Edit launch command");
+    public static string ApplyCommand => Pick("应用", "Apply");
+    public static string CommandDisabled => Pick("已停用", "Disabled");
     public static string Cancel => Pick("取消", "Cancel");
     public static string DiscardChanges => Pick("放弃更改", "Discard changes");
     public static string UnsavedChanges => Pick("命令配置有尚未保存的更改", "Command settings have unsaved changes");
@@ -348,6 +362,19 @@ public static class PresentationText
             : version;
     }
     public static string SessionStopped => Pick("会话的远程访问已停止。", "Remote access to the session was stopped.");
+    public static string SessionEndedNotice => Pick("会话已结束。", "The session ended.");
+    public static string EndSessionFailed(string title) => Pick(
+        $"未能关闭“{title}”的本机 Shell。请刷新状态，如果会话仍在运行，再试一次。",
+        $"The local Agent couldn’t finish closing the shell for “{title}”. Refresh the status and try again if the session is still running.");
+    public static string TerminalHostUnavailable => Pick(
+        "Mac 上的终端服务暂不可用。请刷新状态，等服务恢复后再试。",
+        "The terminal service on this Mac is unavailable. Refresh the status and try again once the service is available.");
+    public static string EndSessionUnconfirmed(string title) => Pick(
+        $"无法确认“{title}”是否已结束。请先刷新状态，如果会话仍在运行，再试一次。",
+        $"TermLink couldn’t confirm whether “{title}” ended. Refresh the status and try again if the session is still running.");
+    public static string SessionEndedRefreshFailed => Pick(
+        "会话已结束，但无法刷新会话列表。请稍后刷新状态。",
+        "The session ended, but the session list couldn’t be refreshed. Try refreshing the status again shortly.");
     public static string DeviceGranted => Pick("设备控制权限已更新。", "Device control permission was updated.");
     public static string DeviceRevoked => Pick("设备授权已撤销。", "Device authorization was revoked.");
     public static string LoginSucceeded => Pick("登录成功，Agent 正在重新建立连接。", "Signed in; the Agent is reconnecting.");
@@ -361,6 +388,8 @@ public static class PresentationText
     public static string UnsupportedDesktopOperation => Pick("当前平台不支持此桌面操作。", "This desktop operation is unsupported on the current platform.");
     public static string CurrentAccount => Pick("当前账户：", "Current account: ");
     public static string SessionCount(int count) => Pick($"{count} 个会话", count == 1 ? "1 session" : $"{count} sessions");
+    public static string SessionTypeCounts(int terminals, int agents) => Pick(
+        $"终端 {terminals} · AI {agents}", $"Terminal {terminals} · AI {agents}");
     public static string DeviceHeaderSummary(string remoteAccessStatus, int activeSessionCount) => Pick(
         $"{remoteAccessStatus} · {activeSessionCount} 个活动会话",
         $"{remoteAccessStatus} · {activeSessionCount} active {(activeSessionCount == 1 ? "session" : "sessions")}");
@@ -371,7 +400,7 @@ public static class PresentationText
     public static string SessionEnded => Pick("已结束", "Ended");
     public static string SessionInterrupted => Pick("已中断", "Interrupted");
     public static string SessionFaulted => Pick("异常", "Faulted");
-    public static string Viewers(int count) => Pick($"{count} 个查看者", $"{count} viewers");
+    public static string Viewers(int count) => Pick($"{count} 个查看者", count == 1 ? "1 viewer" : $"{count} viewers");
     public static string LastActive(string value) => Pick($"最后活动 {value}", $"Last active {value}");
     public static string SessionCarrier(SessionDataPlaneCarrier carrier) =>
         SessionDataPlaneCarrierContract.Normalize(carrier) switch
@@ -393,6 +422,10 @@ public static class PresentationText
     public static string ConfirmStopRemoteDetail => Pick("Android 将无法新建或控制会话，但本地终端不会关闭。", "Android will no longer create or control sessions. Local terminals stay open.");
     public static string ConfirmStopSessionTitle => Pick("停止此会话的远程访问？", "Stop remote access to this session?");
     public static string ConfirmStopSessionDetail(string title) => Pick($"“{title}”将从远程会话列表中关闭，本地 Shell 生命周期按 Agent 策略处理。", $"Remote access to “{title}” will stop. The Agent retains ownership of the local shell lifecycle.");
+    public static string ConfirmEndSessionTitle => Pick("结束此会话？", "End this session?");
+    public static string ConfirmEndSessionDetail(string title) => Pick(
+        $"这会关闭“{title}”的本机 Shell。正在运行的命令可能会中断，已连接的设备会退出此会话。",
+        $"This closes the local shell for “{title}”. Running commands may be interrupted, and connected devices will be disconnected from this session.");
     public static string ConfirmRevokeDeviceTitle => Pick("撤销此设备？", "Revoke this device?");
     public static string ConfirmRevokeDeviceDetail(string name) => Pick($"“{name}”需要重新登录才能再次访问这台终端。", $"“{name}” must sign in again before accessing this terminal.");
     public static string ConfirmSignOutTitle => Pick("退出 TermLink 账户？", "Sign out of TermLink?");

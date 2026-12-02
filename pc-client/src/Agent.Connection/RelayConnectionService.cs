@@ -170,9 +170,12 @@ public sealed partial class RelayConnectionService : IAsyncDisposable
                     await SaveAsync("relay-identity-" + scope, retained, attempt.Token).ConfigureAwait(false);
                 }
                 using var device = OpenIdentity(retained);
+                // A fresh macOS sign-in connects automatically. Reauthorizing the same account keeps its saved pause.
+                var remoteAccessEnabled = localIdentity.Platform == PcPlatform.MacOS &&
+                    (account is not { } previous || previous.Subject != claims.Subject || previous.Issuer != oidc.Issuer || previous.RemoteAccessEnabled);
                 var candidate = new Account(selectedOrigin, oidc.Issuer, oidc.ClientId, claims.Subject,
                     claims.Username, claims.Nickname, pcName, retained, tokens.AccessToken, tokens.RefreshToken,
-                    Min(claims.ExpiresAt, DateTimeOffset.UtcNow.AddSeconds(tokens.ExpiresIn)), false);
+                    Min(claims.ExpiresAt, DateTimeOffset.UtcNow.AddSeconds(tokens.ExpiresIn)), remoteAccessEnabled);
                 await RegisterAndVerifyAsync(candidate, device, attempt.Token).ConfigureAwait(false);
                 await UpsertAsync(candidate, device, attempt.Token).ConfigureAwait(false);
                 await SaveAsync(SettingsKey, selectedOrigin, attempt.Token).ConfigureAwait(false);

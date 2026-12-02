@@ -92,11 +92,17 @@ public sealed class SessionsPageViewModel : PageViewModel
     private string aiStatus = "";
     public string AiStatus { get => aiStatus; internal set => SetProperty(ref aiStatus, value); }
     public bool HasAiSessions => VisibleAiSessions.Count > 0;
+    public bool HasTerminalSessions => VisibleItems.Count > 0;
+    public bool IsSearching => !string.IsNullOrWhiteSpace(Search);
+    public bool HasNoSearchResults => IsSearching && !HasTerminalSessions && !HasAiSessions;
     internal void Filter() {
         bool Matches(string value) => value.Contains(Search.Trim(), StringComparison.CurrentCultureIgnoreCase);
         ObservableCollectionDiff.Apply(VisibleItems, Items.Where(item => Matches(item.Title + " " + item.ShellType)).ToArray(), item => item.SessionId);
         ObservableCollectionDiff.Apply(VisibleAiSessions, AiSessions.Where(item => Matches(item.Title + " " + item.Agent + " " + item.Directory)).ToArray(), item => item.Id);
         RaisePropertyChanged(nameof(HasAiSessions));
+        RaisePropertyChanged(nameof(HasTerminalSessions));
+        RaisePropertyChanged(nameof(IsSearching));
+        RaisePropertyChanged(nameof(HasNoSearchResults));
     }
 }
 
@@ -241,7 +247,18 @@ public sealed class SettingsPageViewModel : PageViewModel
         get => canConfigureTerminalIntegration;
         internal set => SetProperty(ref canConfigureTerminalIntegration, value);
     }
-    public string? EditingCommandId { get => editingCommandId; internal set => SetProperty(ref editingCommandId, value); }
+    public string? EditingCommandId
+    {
+        get => editingCommandId;
+        internal set
+        {
+            if (!SetProperty(ref editingCommandId, value)) return;
+            RaisePropertyChanged(nameof(CommandEditorTitle));
+            RaisePropertyChanged(nameof(CommandEditorActionText));
+        }
+    }
+    public string CommandEditorTitle => EditingCommandId is null ? PresentationText.AddCustomCommand : PresentationText.EditCommand;
+    public string CommandEditorActionText => EditingCommandId is null ? PresentationText.Add : PresentationText.ApplyCommand;
     public bool CommandEditorOpen { get => commandEditorOpen; internal set => SetProperty(ref commandEditorOpen, value); }
     public bool HasUnsavedCommands { get => hasUnsavedCommands; internal set => SetProperty(ref hasUnsavedCommands, value); }
     public ObservableCollection<AiAgentCapability> AiAgents { get; } = new();
@@ -509,6 +526,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public bool SupportsCapabilityDetection => client.SupportsCapabilityDetection;
     public bool SupportsTerminalCommandEditing => client.SupportsTerminalCommandEditing;
     public bool UsesPosixCommandArguments => platform == PcPlatform.MacOS;
+    public string StopSessionText => platform == PcPlatform.MacOS ? PresentationText.EndSession : PresentationText.StopSession;
     public string CommandArgumentsHelp => PresentationText.PosixCommandArgumentsHelp;
     public bool SupportsAutomaticUpdates => desktopOperations?.SupportsAutomaticUpdates == true;
     public bool SupportsWindowsTerminalIntegration => platform == PcPlatform.Windows && desktopOperations?.SupportsWindowsTerminalIntegration == true;
@@ -516,8 +534,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public bool IsPortableHost => platform is PcPlatform.MacOS or PcPlatform.Linux;
     public string RemoteAccessTitle => IsPortableHost ? PresentationText.ServerConnection : PresentationText.RemoteAccess;
     public string RemoteAccessDetail => platform == PcPlatform.MacOS
-        ? PresentationText.Pick("启用 Relay 后可从手机连接 CLI 和 ZCode 会话。CLI 控制需要手机的控制权限和有效租约。", "Enable Relay to connect CLI and ZCode sessions from your phone. Terminal input requires control permission and a valid lease.")
+        ? PresentationText.Pick("登录后自动通过 Relay 连接，网络恢复时会自动重试。", "Connects through Relay after sign-in and retries automatically when the network returns.")
         : IsPortableHost ? PresentationText.PortableConnectionDetail : PresentationText.RemoteAccessDetail;
+    public string EnableRemoteAccessText => platform == PcPlatform.MacOS ? PresentationText.ResumeAutoConnect : PresentationText.Enable;
+    public string DisableRemoteAccessText => platform == PcPlatform.MacOS ? PresentationText.PauseAutoConnect : PresentationText.Stop;
+    public bool CanOpenConnectionSignIn => platform == PcPlatform.MacOS ? IsAccountSignedOut : RequiresReauthentication;
+    public string ConnectionSignInText => platform == PcPlatform.MacOS ? AccountActionText : PresentationText.SignInAgain;
     public string EmptySessionsDetail => platform == PcPlatform.MacOS
         ? PresentationText.Pick("创建终端后从手机 CLI 页面连接；ZCode 会话在手机 AI 页面管理。", "Create a terminal here, then connect from the phone CLI page. Manage ZCode on the phone AI page.")
         : IsPortableHost ? PresentationText.PortableSessionsDetail : PresentationText.NoSessionsDetail;
@@ -621,7 +643,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public bool IsWarningNotice => NoticeSeverity == UiNoticeSeverity.Warning;
     public bool IsErrorNotice => NoticeSeverity == UiNoticeSeverity.Error;
     public bool ConfirmationVisible { get => confirmationVisible; private set { if (SetProperty(ref confirmationVisible, value)) RaisePropertyChanged(nameof(BlockingOverlayVisible)); } }
-    public bool BlockingOverlayVisible => ConfirmationVisible || UpdateProgressVisible || TerminalDiagnosticVisible;
+    public bool BlockingOverlayVisible => ConfirmationVisible || UpdateProgressVisible || TerminalDiagnosticVisible || Settings.CommandEditorOpen;
     public string TerminalDiagnosticText {
         get => terminalDiagnosticText;
         private set { if (SetProperty(ref terminalDiagnosticText, value)) {
@@ -644,7 +666,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public string ServerConnectionToolTip => string.IsNullOrWhiteSpace(Connection.Detail)
         ? StatusText
         : $"{StatusText} · {Connection.Detail}";
-    public bool CanRetryConnection => (!IsPortableHost || Connection.RemoteAccessEnabled) && Connection.State is AgentConnectionState.Offline or AgentConnectionState.Faulted;
+    public bool CanRetryConnection => platform != PcPlatform.MacOS && (!IsPortableHost || Connection.RemoteAccessEnabled) &&
+        Connection.State is AgentConnectionState.Offline or AgentConnectionState.Faulted;
     public bool CanEnableRemoteAccess => !Connection.RemoteAccessEnabled && Account.AccountLinked &&
         !RequiresReauthentication && !AgentUnavailable && (IsConnected || IsPortableHost);
     public bool CanDisableRemoteAccess => Connection.RemoteAccessEnabled && !RequiresReauthentication;
@@ -652,7 +675,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         ? (Connection.RemoteAccessEnabled ? PresentationText.RelayEnabled : PresentationText.RelayDisabled)
         : Connection.RemoteAccessEnabled ? PresentationText.RemoteAccessOn : PresentationText.RemoteAccessOff;
     public int ActiveSessionCount => Sessions.Sessions.Count(session => session.State is ManagedSessionState.Starting or ManagedSessionState.Connected or ManagedSessionState.Disconnected);
-    public string SessionCountText => PresentationText.SessionCount(Sessions.Items.Count);
+    public string SessionCountText => Sessions.AiSessions.Count > 0
+        ? PresentationText.SessionTypeCounts(Sessions.Items.Count, Sessions.AiSessions.Count)
+        : PresentationText.SessionCount(Sessions.Items.Count);
     public int OnlineDeviceCount => Devices.Devices.Count(device => device.Online);
     public bool HasSessions => Sessions.Items.Count > 0;
     public bool HasNoSessions => !AgentUnavailable && !HasSessions;
@@ -970,14 +995,24 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     {
         var session = Sessions.Items.FirstOrDefault(item => item.SessionId == sessionId);
         if (session is null || !session.CanStop) return;
+        var endsShell = platform == PcPlatform.MacOS;
         if (!await RequestConfirmationAsync(
-                PresentationText.ConfirmStopSessionTitle,
-                PresentationText.ConfirmStopSessionDetail(session.Title),
-                cancellationToken)) return;
+                endsShell ? PresentationText.ConfirmEndSessionTitle : PresentationText.ConfirmStopSessionTitle,
+                endsShell ? PresentationText.ConfirmEndSessionDetail(session.Title) : PresentationText.ConfirmStopSessionDetail(session.Title),
+                cancellationToken,
+                action: endsShell ? StopSessionText : null)) return;
         await MutateAsync(
             token => client.StopSessionAsync(sessionId, token),
-            PresentationText.SessionStopped,
-            cancellationToken).ConfigureAwait(false);
+            endsShell ? PresentationText.SessionEndedNotice : PresentationText.SessionStopped,
+            cancellationToken,
+            describeFailure: endsShell
+                ? (code, ended) => ended ? PresentationText.SessionEndedRefreshFailed : code switch
+                {
+                    "TERMINAL_SESSION_STOP_FAILED" => PresentationText.EndSessionFailed(session.Title),
+                    "TERMINAL_HOST_UNAVAILABLE" => PresentationText.TerminalHostUnavailable,
+                    _ => PresentationText.EndSessionUnconfirmed(session.Title),
+                }
+                : null).ConfigureAwait(false);
     }
 
     private async Task RevokeDeviceAsync(Guid deviceId, CancellationToken cancellationToken)
@@ -1337,25 +1372,37 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private async Task MutateAsync(
         Func<CancellationToken, ValueTask> mutation,
         string successMessage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string, bool, string>? describeFailure = null)
     {
+        var mutationCompleted = false;
         try
         {
             ShowNotice(UiNoticeSeverity.Info, PresentationText.Processing, string.Empty);
             await mutation(cancellationToken).ConfigureAwait(false);
+            mutationCompleted = true;
             await stateStore.RefreshAsync(true, cancellationToken).ConfigureAwait(false);
             await dispatcher.InvokeAsync(
                 () => ShowNotice(UiNoticeSeverity.Success, successMessage, string.Empty),
                 cancellationToken);
         }
-        catch (Exception error) when (error is not OperationCanceledException)
+        // A portable socket connect timeout can cancel its own token while the command is still active.
+        catch (Exception error) when (error is not OperationCanceledException ||
+            (describeFailure is not null && !cancellationToken.IsCancellationRequested))
         {
-            await ShowFailureAsync(error);
+            if (describeFailure is null)
+            {
+                await ShowFailureAsync(error);
+                return;
+            }
+            var code = error is AgentClientOperationException agentError ? agentError.Code : error.GetType().Name;
+            await ShowFailureAsync((code, describeFailure(code, mutationCompleted)));
         }
     }
 
     private void OpenTerminalCommandEditor(TerminalCommandCapability? command)
     {
+        ClearNotice();
         Settings.EditingCommandId = command?.Id;
         Settings.NewCommandName = command?.DisplayName ?? string.Empty;
         Settings.NewExecutable = command?.Executable ?? string.Empty;
@@ -1363,6 +1410,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             UsesPosixCommandArguments ? PosixTerminalCommandRules.FormatArguments(command.Arguments) : string.Join(' ', command.Arguments);
         Settings.NewCommandEnabled = command?.Enabled ?? true;
         Settings.CommandEditorOpen = true;
+        RaisePropertyChanged(nameof(BlockingOverlayVisible));
     }
 
     private void CommitTerminalCommandEditor()
@@ -1456,6 +1504,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         Settings.NewArguments = string.Empty;
         Settings.NewCommandEnabled = true;
         Settings.CommandEditorOpen = false;
+        RaisePropertyChanged(nameof(BlockingOverlayVisible));
     }
 
     private int FindCommandIndex(string id)
@@ -1495,9 +1544,10 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         return ShowFailureAsync(error);
     }
 
-    private async Task ShowFailureAsync(Exception error)
+    private Task ShowFailureAsync(Exception error) => ShowFailureAsync(LocalizeFailure(ErrorCode(error), error.Message));
+
+    private async Task ShowFailureAsync((string Code, string Detail) failure)
     {
-        var failure = LocalizeFailure(ErrorCode(error), error.Message);
         await dispatcher.InvokeAsync(
             () => ShowNotice(UiNoticeSeverity.Error, PresentationText.OperationFailedTitle, failure.Detail, failure.Code),
             CancellationToken.None);
@@ -1589,6 +1639,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         RaisePropertyChanged(nameof(IsAccountStateLoading));
         RaisePropertyChanged(nameof(IsAccountLinked));
         RaisePropertyChanged(nameof(IsAccountSignedOut));
+        RaisePropertyChanged(nameof(CanOpenConnectionSignIn));
+        RaisePropertyChanged(nameof(ConnectionSignInText));
         RaisePropertyChanged(nameof(AccountStateTitle));
         RaisePropertyChanged(nameof(AccountStateDetail));
         RaisePropertyChanged(nameof(AccountActionText));

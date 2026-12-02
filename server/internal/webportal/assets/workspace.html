@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="color-scheme" content="light dark">
+  <title>工作台 · TermLink</title>
+  <link rel="icon" href="/assets/termlink-favicon.svg" type="image/svg+xml">
+  <script src="/assets/theme-init.js?v=01b-v11"></script>
+  <link rel="stylesheet" href="/assets/site.css?v=step-up-v2">
+  <link rel="stylesheet" href="/assets/admin.css?v=01b-v17">
+  <link rel="stylesheet" href="/assets/portal-dashboard.css?v=workspace-v3">
+  <script src="/assets/theme.js?v=theme-sync-v1" defer></script>
+</head>
+<body class="admin-body portal-body">
+  <header class="site-header workspace-header">
+    <a class="brand" href="/" aria-label="TermLink 首页">
+      <img class="brand-mark" src="/assets/termlink-app-icon.svg" alt="">
+      <strong>TermLink</strong>
+    </a>
+    <div class="site-header-actions">
+      <button class="button button-quiet theme-toggle" type="button" data-theme-toggle aria-label="切换主题">主题</button>
+      <a class="button button-quiet" href="/account">个人中心</a>
+    </div>
+  </header>
+  <main class="workspace-main portal-user-content">
+    <header class="admin-topbar">
+      <div>
+        <h1>工作台</h1>
+        <p class="portal-muted">浏览器远程操作正在开发。</p>
+      </div>
+      <a class="button button-quiet" href="/app/">刷新状态</a>
+    </header>
+
+    <section class="portal-card" aria-labelledby="workspace-computers">
+      <div class="portal-card-heading"><h2 id="workspace-computers">电脑</h2></div>
+      {{if .PCs}}
+      <div class="portal-table-wrap" role="region" aria-labelledby="workspace-computers" tabindex="0">
+        <table class="portal-table">
+          <thead><tr><th scope="col">名称</th><th scope="col">平台</th><th scope="col">连接状态</th><th scope="col">远程访问</th></tr></thead>
+          <tbody>
+            {{range .PCs}}
+            <tr>
+              <td><strong>{{.Name}}</strong></td>
+              <td>{{.Platform}} {{.Architecture}}</td>
+              <td>{{if .Online}}<span class="portal-state state-ACTIVE">在线</span>{{else}}<span class="portal-state">离线</span>{{end}}</td>
+              <td>{{if not .AgentAuthorized}}不可用{{else if .RemoteRoutingEnabled}}已开启{{else}}已关闭{{end}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{else}}<div class="portal-empty-state">当前账号还没有已登记的电脑。请在电脑上启动 TermLink Agent 并登录同一账号。</div>{{end}}
+    </section>
+
+    <section class="portal-card" aria-labelledby="workspace-sessions">
+      <div class="portal-card-heading"><h2 id="workspace-sessions">最近的终端会话</h2></div>
+      {{if .Sessions}}
+      <div class="portal-table-wrap" role="region" aria-labelledby="workspace-sessions" tabindex="0">
+        <table class="portal-table">
+          <thead><tr><th scope="col">电脑</th><th scope="col">会话</th><th scope="col">状态</th><th scope="col">创建时间</th></tr></thead>
+          <tbody>
+            {{range .Sessions}}
+            <tr>
+              <td><strong>{{.PCName}}</strong></td>
+              <td>{{shortID .ID}}</td>
+              <td>
+                {{if eq .State "RUNNING"}}
+                  {{if .Online}}<span class="portal-state state-ACTIVE">运行中</span>{{else}}<span class="portal-state state-WARNING">状态待同步</span>{{end}}
+                {{else if eq .State "EXITED"}}<span class="portal-state">已结束</span>
+                {{else if eq .State "INTERRUPTED"}}<span class="portal-state state-WARNING">已中断</span>
+                {{else}}<span class="portal-state">{{.State}}</span>{{end}}
+              </td>
+              <td>{{formatTime .CreatedAt}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{else}}<div class="portal-empty-state">当前账号还没有终端会话。</div>{{end}}
+    </section>
+  </main>
+</body>
+</html>

@@ -52,7 +52,7 @@ func TestUserPortalDTOsExposeOnlyContractFields(t *testing.T) {
 	t.Parallel()
 	assertFields(t, UserPortalAccountOverview{}, "ID", "Role", "Status", "CreatedAt", "AndroidDevices", "PCDevices", "PCs", "OnlinePCs", "Sessions", "ActiveSessions")
 	assertFields(t, UserPortalDevice{}, "ID", "Type", "Name", "TrustState", "Online", "LastSeenAt", "CreatedAt", "RevokedAt")
-	assertFields(t, UserPortalPC{}, "ID", "DeviceID", "Name", "AgentVersion", "Platform", "Architecture", "PlatformVersion", "RemoteRoutingEnabled", "Online", "LastSeenAt", "CreatedAt")
+	assertFields(t, UserPortalPC{}, "ID", "DeviceID", "Name", "AgentVersion", "Platform", "Architecture", "PlatformVersion", "RemoteRoutingEnabled", "AgentAuthorized", "Online", "LastSeenAt", "CreatedAt")
 	assertFields(t, UserPortalSession{}, "ID", "PCID", "PCName", "State", "Online", "CreatedAt", "EndedAt")
 }
 

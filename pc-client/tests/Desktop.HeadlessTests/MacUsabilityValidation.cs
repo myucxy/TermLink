@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using TermLink.Desktop;
 using TermLink.Pc.Contracts;
 using TermLink.Platform;
@@ -31,8 +32,25 @@ internal static class MacUsabilityValidation
         try
         {
             await store.RefreshAsync();
+            await ValidateSessionEndingAsync(model, client, store, window);
+            model.Navigate("devices");
+            Dispatcher.UIThread.RunJobs();
             Require(model.CanEnableRemoteAccess, "A signed-in Mac with disabled Relay could not enable it while offline.");
             Require(!model.CanRetryConnection, "Disabled Relay offered an ineffective reconnect action.");
+            Require(window.FindControl<Button>("ResumeConnectionButton") is { IsVisible: true } resume &&
+                Equals(resume.Content, PresentationText.ResumeAutoConnect), "Paused Relay did not offer to resume auto-connect.");
+            client.ConnectionState = AgentConnectionState.Reconnecting;
+            await store.RefreshAsync(true);
+            Dispatcher.UIThread.RunJobs();
+            Require(model.IsConnectionBusy && window.FindControl<Button>("RetryConnectionButton")?.IsVisible == false &&
+                window.FindControl<Button>("PauseConnectionButton")?.IsVisible == true, "Mac reconnect offered manual retry or could not be paused.");
+            client.ConnectionState = AgentConnectionState.ReauthenticationRequired;
+            await store.RefreshAsync(true);
+            Dispatcher.UIThread.RunJobs();
+            Require(window.FindControl<Button>("ConnectionSignInButton") is { IsVisible: true } signIn &&
+                Equals(signIn.Content, PresentationText.SignInAgain), "An expired Mac authorization did not offer sign-in again.");
+            client.ConnectionState = AgentConnectionState.Offline;
+            await store.RefreshAsync(true);
             Require(!model.SupportsTerminalCommandEditing && !model.OpenTerminalCommandEditorCommand.CanExecute(null),
                 "Mac exposed a command editor whose configuration cannot be used.");
             model.OpenTerminalCommandEditorCommand.Execute(null);
@@ -100,6 +118,73 @@ internal static class MacUsabilityValidation
         {
             window.Close();
             try { Directory.Delete(fixtureRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static async Task ValidateSessionEndingAsync(MainWindowViewModel model, MacClient client, AgentStateStore store, MainWindow window)
+    {
+        var session = new ManagedSessionSnapshot(Guid.NewGuid(), "Shell fixture", "zsh", ManagedSessionState.Connected,
+            1, DateTimeOffset.UnixEpoch, 0);
+        client.SetSession(session);
+        await store.RefreshAsync(true);
+        model.Navigate("sessions");
+        Dispatcher.UIThread.RunJobs();
+        var end = window.FindControl<ListBox>("SessionList")!.GetVisualDescendants().OfType<Button>()
+            .Single(button => button.Command == model.StopSessionCommand);
+        Require(Equals(end.Content, PresentationText.EndSession) && Equals(end.CommandParameter, session.SessionId),
+            "The Mac session row did not show End session for the managed shell.");
+        end.Command!.Execute(end.CommandParameter);
+        await UntilAsync(() => model.ConfirmationVisible);
+        Require(model.ConfirmationTitle == PresentationText.ConfirmEndSessionTitle &&
+                model.ConfirmationDetail == PresentationText.ConfirmEndSessionDetail(session.Title) &&
+                model.ConfirmationAction == PresentationText.EndSession && model.ConfirmationDanger,
+            "Mac confirmation did not explain that ending the session closes its shell.");
+        Require(client.StopSessionRequested is null, "The Mac session was stopped before confirmation.");
+        model.CancelPendingActionCommand.Execute(null);
+        await DrainAsync(model.StopSessionCommand);
+        Require(client.StopSessionRequested is null && model.Sessions.Items.Single().CanStop,
+            "Cancel still stopped the Mac session.");
+
+        (Exception Error, string Code, string Detail)[] failures =
+        [
+            (new AgentClientOperationException("TERMINAL_SESSION_STOP_FAILED"), "TERMINAL_SESSION_STOP_FAILED", PresentationText.EndSessionFailed(session.Title)),
+            (new AgentClientOperationException("TERMINAL_HOST_UNAVAILABLE"), "TERMINAL_HOST_UNAVAILABLE", PresentationText.TerminalHostUnavailable),
+            (new AgentClientOperationException("ACCOUNT_CONNECTION_FAILED"), "ACCOUNT_CONNECTION_FAILED", PresentationText.EndSessionUnconfirmed(session.Title)),
+            (new OperationCanceledException(), nameof(OperationCanceledException), PresentationText.EndSessionUnconfirmed(session.Title)),
+            (new System.Net.Sockets.SocketException(), nameof(System.Net.Sockets.SocketException), PresentationText.EndSessionUnconfirmed(session.Title)),
+        ];
+        foreach (var (error, code, detail) in failures)
+        {
+            client.StopSessionFailure = error;
+            await ConfirmEndAsync();
+            Require(client.StopSessionRequested == session.SessionId && model.Sessions.Items.Single().CanStop &&
+                    model.NoticeSeverity == UiNoticeSeverity.Error && model.NoticeCode == code && model.NoticeDetail == detail,
+                $"The Mac end-session failure {code} did not surface its own notice and diagnostic code.");
+        }
+
+        client.StopSessionFailure = null;
+        await ConfirmEndAsync();
+        Require(!model.Sessions.Items.Single().CanStop && model.NoticeSeverity == UiNoticeSeverity.Success &&
+                model.NoticeTitle == PresentationText.SessionEndedNotice,
+            "A successful Mac stop did not show the ended session.");
+
+        client.SetSession(session);
+        await store.RefreshAsync(true);
+        client.FailNext = true;
+        await ConfirmEndAsync();
+        Require(model.NoticeSeverity == UiNoticeSeverity.Error && model.NoticeCode == nameof(IOException) &&
+                model.NoticeDetail == PresentationText.SessionEndedRefreshFailed,
+            "A failed refresh was reported as an unconfirmed stop after the Agent acknowledged it.");
+        await store.RefreshAsync(true);
+        Require(!model.Sessions.Items.Single().CanStop, "Refreshing did not recover the ended Mac session state.");
+        Console.WriteLine("PASS macOS session ending: button, confirmation, cancellation, refusal, success and refresh recovery");
+
+        async Task ConfirmEndAsync()
+        {
+            model.StopSessionCommand.Execute(session.SessionId);
+            await UntilAsync(() => model.ConfirmationVisible);
+            model.ConfirmPendingActionCommand.Execute(null);
+            await DrainAsync(model.StopSessionCommand);
         }
     }
 
@@ -204,6 +289,23 @@ internal static class MacUsabilityValidation
     private sealed class MacClient : IAgentClient
     {
         public bool FailNext { get; set; }
+        public Exception? StopSessionFailure { get; set; }
+        public Guid? StopSessionRequested { get; private set; }
+        private ManagedSessionSnapshot? session;
+        private int revision = 1;
+
+        public void SetSession(ManagedSessionSnapshot value)
+        {
+            session = value;
+            revision++;
+        }
+
+        private AgentConnectionState connectionState = AgentConnectionState.Offline;
+        public AgentConnectionState ConnectionState
+        {
+            get => connectionState;
+            set { connectionState = value; revision++; }
+        }
         public bool FailCapabilities { get;set; }
         public bool SupportsCapabilityDetection=>true;
         public async ValueTask<CapabilityDetectionReport> DetectCapabilitiesAsync(CancellationToken token)
@@ -222,14 +324,21 @@ internal static class MacUsabilityValidation
         public ValueTask<AgentStatusSnapshot> GetStatusAsync(bool forceRefresh, CancellationToken token)
         {
             if (FailNext) { FailNext = false; throw new IOException("Simulated IPC outage"); }
-            return ValueTask.FromResult(new AgentStatusSnapshot(1, DateTimeOffset.UtcNow,
+            return ValueTask.FromResult(new AgentStatusSnapshot(revision, DateTimeOffset.UtcNow,
                 new PcAgentIdentity(Guid.Parse("a87a387b-3730-4cba-9f25-c5251d34c028"), "Mac", PcPlatform.MacOS, PcArchitecture.Arm64, "macOS", "0.3.16.146"),
-                AgentConnectionState.Offline, true, "user", "Mac user", "https://example.invalid", false, null, null,
-                new HashSet<string>(), [], [], []));
+                ConnectionState, true, "user", "Mac user", "https://example.invalid", ConnectionState != AgentConnectionState.Offline, null, null,
+                new HashSet<string>(), [], session is { } current ? [current] : [], []));
         }
         public ValueTask SetRemoteAccessAsync(bool enabled, CancellationToken token) => ValueTask.CompletedTask;
         public ValueTask RetryConnectionAsync(CancellationToken token) => ValueTask.CompletedTask;
-        public ValueTask StopSessionAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
+        public ValueTask StopSessionAsync(Guid id, CancellationToken token)
+        {
+            if (session is not { } current || current.SessionId != id) throw new InvalidOperationException("Unexpected session ID.");
+            StopSessionRequested = id;
+            if (StopSessionFailure is { } failure) throw failure;
+            SetSession(current with { State = ManagedSessionState.Ended });
+            return ValueTask.CompletedTask;
+        }
         public ValueTask GrantDeviceAsync(Guid id, string permission, CancellationToken token) => throw new NotSupportedException();
         public ValueTask RevokeDeviceAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
         public ValueTask BeginAccountAuthorizationAsync(string name, CancellationToken token) => throw new NotSupportedException();

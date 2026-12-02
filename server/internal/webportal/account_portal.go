@@ -57,7 +57,7 @@ type userPortalPCRow struct {
 }
 
 func (p *Portal) accountDashboard(w http.ResponseWriter, r *http.Request) {
-	session, account, ok := p.requireAccount(w, r)
+	session, account, ok := p.requireAccount(w, r, "/account")
 	if !ok {
 		return
 	}
@@ -177,21 +177,25 @@ func (p *Portal) applyCachedPortalPresence(accountID uuid.UUID, data *userPortal
 		}
 	}
 	for index := range data.PCs {
-		seen, online := p.config.Presence.Online(accountID, data.PCs[index].DeviceID)
-		data.PCs[index].Online = online
-		if online {
-			seen = seen.UTC()
-			data.PCs[index].LastSeenAt = &seen
-		}
+		p.applyPCPresence(accountID, &data.PCs[index])
 	}
 	// The PCs table renders its own row slice; without this pass the page
 	// falls back to the stored heartbeat and shows a live agent offline.
 	for index := range data.PCRows {
-		seen, online := p.config.Presence.Online(accountID, data.PCRows[index].PC.DeviceID)
-		data.PCRows[index].PC.Online = online
-		if online {
+		p.applyPCPresence(accountID, &data.PCRows[index].PC)
+	}
+}
+
+func (p *Portal) applyPCPresence(accountID uuid.UUID, pc *store.UserPortalPC) {
+	if !pc.AgentAuthorized {
+		pc.Online = false
+		return
+	}
+	if seen, online := p.config.Presence.Online(accountID, pc.DeviceID); online {
+		pc.Online = true
+		if pc.LastSeenAt == nil || seen.After(*pc.LastSeenAt) {
 			seen = seen.UTC()
-			data.PCRows[index].PC.LastSeenAt = &seen
+			pc.LastSeenAt = &seen
 		}
 	}
 }
@@ -226,11 +230,12 @@ func userPortalNotice(value string) string {
 	}[value]
 }
 
-func (p *Portal) requireAccount(w http.ResponseWriter, r *http.Request) (webSession, store.PortalAccount, bool) {
+func (p *Portal) requireAccount(w http.ResponseWriter, r *http.Request, returnTo string) (webSession, store.PortalAccount, bool) {
 	session, err := p.readSession(r)
 	if err != nil {
 		p.clearCookie(r, w, sessionCookieName)
-		http.Redirect(w, r, "/login?return_to=/account", http.StatusSeeOther)
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/login?return_to="+returnTo, http.StatusSeeOther)
 		return webSession{}, store.PortalAccount{}, false
 	}
 	account, err := p.currentAccount(r.Context(), session)
@@ -241,7 +246,10 @@ func (p *Portal) requireAccount(w http.ResponseWriter, r *http.Request) (webSess
 	// Slide on reads only: mutating handlers may re-issue the session cookie
 	// themselves, and a second Set-Cookie here would race their write.
 	if r.Method == http.MethodGet {
-		p.slideSession(w, r, &session)
+		if err := p.slideSession(w, r, &session); err != nil {
+			p.renderError(w, http.StatusInternalServerError, "会话续期失败", "浏览器会话无法续期，请重新登录。")
+			return webSession{}, store.PortalAccount{}, false
+		}
 	}
 	return session, account, true
 }
@@ -249,18 +257,17 @@ func (p *Portal) requireAccount(w http.ResponseWriter, r *http.Request) (webSess
 // slideSession re-issues the portal cookie once less than half of the
 // inactivity window remains, so browsers in regular use never see the login
 // page while abandoned ones age out after webSessionTTL.
-func (p *Portal) slideSession(w http.ResponseWriter, r *http.Request, session *webSession) {
-	if time.UnixMilli(session.ExpiresAtMS).Sub(p.now()) > webSessionTTL/2 {
-		return
+func (p *Portal) slideSession(w http.ResponseWriter, r *http.Request, session *webSession) error {
+	now := p.now()
+	if time.UnixMilli(session.ExpiresAtMS).Sub(now) > webSessionTTL/2 {
+		return nil
 	}
-	session.ExpiresAtMS = p.now().Add(webSessionTTL).UnixMilli()
-	if err := p.refreshSessionCookie(r, w, *session); err != nil {
-		p.renderError(w, http.StatusInternalServerError, "会话续期失败", "浏览器会话无法续期，请重新登录。")
-	}
+	session.ExpiresAtMS = now.Add(webSessionTTL).UnixMilli()
+	return p.refreshSessionCookie(r, w, *session)
 }
 
 func (p *Portal) requireAccountAction(w http.ResponseWriter, r *http.Request) (webSession, store.PortalAccount, bool) {
-	session, account, ok := p.requireAccount(w, r)
+	session, account, ok := p.requireAccount(w, r, "/account")
 	if !ok {
 		return webSession{}, store.PortalAccount{}, false
 	}

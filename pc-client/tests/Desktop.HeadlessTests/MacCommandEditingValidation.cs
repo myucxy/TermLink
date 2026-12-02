@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Threading;
 using TermLink.Pc.Contracts;
 using TermLink.Platform;
@@ -22,6 +24,12 @@ internal static class MacCommandEditingValidation
         {
             model.SelectSettingsSection("commands");
             model.OpenTerminalCommandEditorCommand.Execute(null); await Drain(model.OpenTerminalCommandEditorCommand);
+            Require(model.BlockingOverlayVisible && window.FindControl<TextBox>("NewCommandName")?.IsFocused == true,
+                "The command editor left keyboard focus behind its modal overlay.");
+            window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+            await Drain(model.CancelTerminalCommandEditorCommand);
+            Require(!model.BlockingOverlayVisible && !model.Settings.CommandEditorOpen, "Escape did not dismiss the command editor.");
+            model.OpenTerminalCommandEditorCommand.Execute(null); await Drain(model.OpenTerminalCommandEditorCommand);
             var enabled = window.FindControl<CheckBox>("NewCommandEnabledToggle");
             Require(model.UsesPosixCommandArguments && model.Settings.NewArguments == "[]" && enabled?.IsVisible == true,
                 "Mac command editor did not expose literal argv and enable state.");
@@ -29,6 +37,8 @@ internal static class MacCommandEditingValidation
             model.Settings.NewArguments = "--login --flag";
             model.AddTerminalCommandCommand.Execute(null); await Drain(model.AddTerminalCommandCommand);
             Require(model.Settings.CommandEditorOpen && model.Settings.TerminalCommands.Count == 0, "Mac accepted an ambiguous command string as argv.");
+            Require(window.FindControl<StackPanel>("CommandEditorNotice")?.IsVisible == true,
+                "The modal hid its validation message behind the scrim.");
             var expected = new[] { "value with spaces", "$(literal)", "", "Unicode😀", "one\ntwo" };
             model.Settings.NewArguments = PosixTerminalCommandRules.FormatArguments(expected);
             model.Settings.NewCommandEnabled = false;
@@ -37,6 +47,8 @@ internal static class MacCommandEditingValidation
             Require(!model.Settings.CommandEditorOpen && command.Arguments.SequenceEqual(expected) && !command.RunAsAdministrator && !command.Enabled && !command.Detected,
                 "Mac editor lost argv, enabled state, source or allowed elevation.");
             model.OpenTerminalCommandEditorCommand.Execute(command); await Drain(model.OpenTerminalCommandEditorCommand);
+            Require(window.FindControl<TextBlock>("CommandEditorTitle")?.Text == PresentationText.EditCommand,
+                "Editing a saved command still shows the Add dialog title.");
             Require(PosixTerminalCommandRules.ParseArguments(model.Settings.NewArguments).SequenceEqual(expected) && !model.Settings.NewCommandEnabled,
                 "Editing a configured Mac command collapsed its argument array.");
             model.Settings.NewCommandEnabled = true;
