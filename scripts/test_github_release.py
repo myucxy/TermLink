@@ -116,6 +116,20 @@ class ReleaseChecks(unittest.TestCase):
                     release.publish(args, api)
             self.assertEqual(api.request.call_count, 1)
 
+    def test_macos_only_release_preserves_the_existing_latest_release(self):
+        api = unittest.mock.Mock()
+        tag, revision, digest = 'v0.3.19', 'a'*40, 'b'*64
+        api.request.side_effect = [
+            dict(draft=True, tag_name=tag, target_commitish=revision),
+            [dict(name='github-release.json', state='uploaded', digest='sha256:'+digest)],
+            dict(draft=False, prerelease=False, tag_name=tag, target_commitish=revision,
+                 html_url='https://github.com/example/repo/releases/tag/'+tag),
+        ]
+        metadata = dict(version='0.3.19', build_number=149, artifact_types=['macos-zip'], files=[])
+        with redirect_stdout(io.StringIO()):
+            release.publish_bundle(api, metadata, revision, 12, digest)
+        self.assertEqual(api.request.call_args.args[2]['make_latest'], 'false')
+
     def test_release_filenames_reject_path_traversal_and_invalid_build(self):
         for version, build in [('../escape', 136), ('0.3.6', True), ('0.3.6', 65536)]:
             with self.assertRaises(ValueError):

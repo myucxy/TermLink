@@ -3,7 +3,9 @@ run-name: Client build ${{ github.ref_name }} ${{ inputs.version }} ${{ inputs.b
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
+    paths: ['.github/workflows/client-release.yml', 'scripts/github_release.py']
   workflow_dispatch:
     inputs:
       version:
@@ -31,7 +33,9 @@ concurrency:
 
 jobs:
   identity:
-    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'push' && github.event.created && !github.event.deleted && !github.event.forced)
+    if: >-
+      github.ref == 'refs/heads/main' ||
+      (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted && !github.event.forced)
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.identity.outputs.version }}
@@ -47,14 +51,14 @@ jobs:
       - id: identity
         name: Resolve client version and source
         env:
-          TEST_VERSION: ${{ inputs.version }}
-          TEST_BUILD: ${{ inputs.build }}
-          TEST_PLATFORM: ${{ inputs.platform }}
+          TEST_VERSION: ${{ inputs.version || '0.3.19' }}
+          TEST_BUILD: ${{ inputs.build || '149' }}
+          TEST_PLATFORM: ${{ inputs.platform || 'macos' }}
         run: |
           set -euo pipefail
           revision=$(git rev-parse HEAD)
           git merge-base --is-ancestor "$revision" origin/main
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             part='(0|[1-9][0-9]{0,4})'
             [[ "$TEST_VERSION" =~ ^${part}\.${part}\.${part}$ && "$TEST_BUILD" =~ ^[1-9][0-9]{0,4}$ ]]
             ((TEST_BUILD <= 65535))
@@ -146,7 +150,7 @@ jobs:
           python scripts/github_release.py verify-bundle --directory $dir
           if ($LASTEXITCODE -ne 0) { throw 'Client release bundle verification failed.' }
       - name: Preserve the exact verified bytes for publication retry
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         id: assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -210,7 +214,7 @@ jobs:
           GH_MACOS_SIGNING_P12_PASSWORD: ${{ secrets.GH_MACOS_SIGNING_P12_PASSWORD }}
         run: bash scripts/build-github-macos.sh
       - name: Preserve the verified macOS package for assembly
-        if: github.event_name == 'push' || needs.identity.outputs.platform == 'macos'
+        if: github.event_name == 'push' && github.ref_type == 'tag' || needs.identity.outputs.platform == 'macos'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-macos-${{ matrix.rid }}
@@ -287,7 +291,7 @@ jobs:
           if [[ "$CLIENT_PLATFORM" == macos ]]; then scope=--macos-only; fi
           python3 scripts/github_release.py verify-bundle --directory "artifacts/release/$CLIENT_VERSION-$CLIENT_BUILD" "$scope"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         id: combined
         with:
           name: verified-client-release-assets
@@ -297,7 +301,7 @@ jobs:
           retention-days: 14
 
   publish:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     concurrency:
       group: github-client-stable-publication
       cancel-in-progress: false

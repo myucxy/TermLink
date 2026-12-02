@@ -512,7 +512,8 @@ def publish_bundle(api, metadata, revision, release_id, metadata_sha256, tag_obj
         matches = [asset for asset in remote if asset['name'] == row['name']]
         require(len(matches) == 1 and matches[0]['state'] == 'uploaded' and matches[0].get('digest') == 'sha256:'+row['sha256'], 'Remote asset changed during verification')
     if release['draft']:
-        release = api.request(f'/releases/{release_id}', 'PATCH', dict(draft=False, make_latest='true',
+        make_latest = 'false' if metadata.get('artifact_types') == ['macos-zip'] else 'true'
+        release = api.request(f'/releases/{release_id}', 'PATCH', dict(draft=False, make_latest=make_latest,
             tag_name='v'+metadata['version'], target_commitish=revision))
     require(not release['draft'] and not release['prerelease'] and release['tag_name'] == 'v'+metadata['version'] and
             release['target_commitish'] == revision, 'Release was not published at the expected tag and source')
