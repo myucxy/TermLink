@@ -258,9 +258,9 @@
   {
     "rule": "generic-api-key",
     "path": "pc-client/tests/TerminalRelayValidation/Program.cs",
-    "line": 307,
+    "line": 378,
     "column": 73,
-    "sha256": "f0afbc39c2e12b9d95fb40e6f89618faa175c7576f0cf078853b08dc92a46fdb",
+    "sha256": "37b7db61ade3fdd57021841716a8d2f1396c629060b648e22db222c40df963f9",
     "reason": "Loopback-only synthetic JWT assembled by the protocol validation fixture with alg none and fixture-signature suffix; no live credential. Reviewed 2026-11-13."
   },
   {
