@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "run_id": null,
+  "candidate_id": null,
+  "created_at_utc": null,
+  "plan": "docs/testing/cross-platform-20261114/PLAN.md",
+  "server_origin": "https://termlink3.kget.cc:8910",
+  "transport": "relay_only",
+  "candidate": {
+    "application_base_revision": "2447aad0cdb977854de76d236aab8466b3cb52fd",
+    "application_dirty": true,
+    "core_compiled_revision": "ef177a8d38ee3fe0b6747e75636a169de061038a",
+    "snapshot_manifest_sha256": null,
+    "native_locks_sha256": {
+      "windows_android": null,
+      "macos": null,
+      "ios": null
+    }
+  },
+  "server_observation": {
+    "image_id": null,
+    "revision_label": null,
+    "healthz": null,
+    "readyz": null,
+    "observed_at_utc": null
+  },
+  "devices": {
+    "windows": {
+      "device_id": null,
+      "pc_id": null,
+      "name": null,
+      "os_version": null,
+      "architecture": null,
+      "app_version": null,
+      "build_number": null,
+      "package_sha256": null,
+      "capabilities": [],
+      "fixture_root": null
+    },
+    "macos": {
+      "device_id": null,
+      "pc_id": null,
+      "name": null,
+      "os_version": null,
+      "architecture": null,
+      "app_version": null,
+      "build_number": null,
+      "package_sha256": null,
+      "capabilities": [],
+      "fixture_root": null
+    },
+    "ios_simulator": {
+      "device_id": null,
+      "pc_id": null,
+      "name": null,
+      "os_version": null,
+      "architecture": null,
+      "app_version": null,
+      "build_number": null,
+      "package_sha256": null,
+      "capabilities": [],
+      "fixture_root": null
+    },
+    "android_emulator": {
+      "device_id": null,
+      "pc_id": null,
+      "name": null,
+      "os_version": null,
+      "architecture": null,
+      "app_version": null,
+      "build_number": null,
+      "package_sha256": null,
+      "capabilities": [],
+      "fixture_root": null
+    }
+  },
+  "coordination": {
+    "active_pair": null,
+    "active_case": null,
+    "active_step": null,
+    "last_handoff_id": null,
+    "shared_artifact_location": null
+  },
+  "credentials": "Do not store passwords, tokens, callback URLs, private keys, or secret references here.",
+  "known_open_risks": [
+    "mac_terminal_state_restore_intermittency",
+    "microsoft_outer_catalog_integrity",
+    "ios_host_diagnostic_presentation_gap",
+    "formal_signing_and_distribution",
+    "untested_physical_and_intel_runtime"
+  ]
+}

@@ -20,6 +20,7 @@
 ## 当前架构与专项契约
 
 - [当前架构](architecture/CURRENT.md)：模块、数据归属、Relay、AI 策略和升级边界。
+- [Android 功能迁移至独立 Web 与微信小程序的可行性](architecture/ANDROID_WEB_WECHAT_FEASIBILITY_20261127.md)，含功能对照、Chrome 加密实测和分阶段验收条件。
 - [终端核心](TERMLINK_TERMINAL_CORE_V2.md)、[协议总览](../protocol/README.md)、[生产实时消息](../protocol/protobuf/PRODUCTION_REALTIME_V1.md)。
 - [远程终端命令](REMOTE_TERMINAL_COMMANDS.md)、[主机历史](HOST_OWNED_TERMINAL_HISTORY.md)、[主机会话目录](HOST_SESSION_CATALOG.md)。
 - [AI 文件目录跳转](AI_FILE_DIRECTORY_NAVIGATION.md)、[模型选择](AI_MODEL_SELECTION.md)、[Grok ACP](AI_GROK_ACP_20261004.md)。

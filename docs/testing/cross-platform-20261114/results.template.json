@@ -1,0 +1,701 @@
+{
+  "schema_version": 1,
+  "run_id": null,
+  "candidate_id": null,
+  "allowed_statuses": [
+    "NOT_RUN",
+    "RUNNING",
+    "PASS",
+    "FAIL",
+    "BLOCKED",
+    "NOT_APPLICABLE"
+  ],
+  "attempt_example": {
+    "attempt": 1,
+    "started_at_utc": null,
+    "finished_at_utc": null,
+    "layer": "product_relay",
+    "command_or_step": null,
+    "expected": null,
+    "actual": null,
+    "exit_code": null,
+    "error_code": null,
+    "pc_id": null,
+    "session_id": null,
+    "operation_id": null,
+    "marker": null,
+    "host_sequence": null,
+    "mobile_sequence": null,
+    "process_disposition": null,
+    "evidence": [
+      {
+        "owner": "windows",
+        "path": null,
+        "sha256": null
+      },
+      {
+        "owner": "mac",
+        "path": null,
+        "sha256": null
+      }
+    ],
+    "status": "NOT_RUN",
+    "blocker_or_scope_reason": null
+  },
+  "cases": [
+    {
+      "case_id": "W00",
+      "pair": null,
+      "owner": "windows",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "W01",
+      "pair": null,
+      "owner": "windows",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "W02",
+      "pair": null,
+      "owner": "windows",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "W03",
+      "pair": null,
+      "owner": "windows",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "W04",
+      "pair": null,
+      "owner": "windows",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "W05",
+      "pair": null,
+      "owner": "windows",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "W06",
+      "pair": null,
+      "owner": "windows",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "W07",
+      "pair": null,
+      "owner": "windows",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "M00",
+      "pair": null,
+      "owner": "mac",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "M01",
+      "pair": null,
+      "owner": "mac",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "M02",
+      "pair": null,
+      "owner": "mac",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "M03",
+      "pair": null,
+      "owner": "mac",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "M04",
+      "pair": null,
+      "owner": "mac",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X01",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X02",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X03",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X04",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X05",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X06",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X07",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X08",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X09",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X10",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X11",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X12",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X13",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X14",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X15",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X16",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X17",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X18",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X19",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X20",
+      "pair": "WIN-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X01",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X02",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X03",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X04",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X05",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X06",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X07",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X08",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X09",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X10",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X11",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X12",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X13",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X14",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X15",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X16",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X17",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X18",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X19",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X20",
+      "pair": "WIN-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X01",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X02",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X03",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X04",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X05",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X06",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X07",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X08",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X09",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X10",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X11",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X12",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X13",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X14",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X15",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X16",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X17",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X18",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X19",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X20",
+      "pair": "MAC-IOS",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X01",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X02",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X03",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X04",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X05",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X06",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X07",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X08",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X09",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X10",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X11",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X12",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X13",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X14",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X15",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X16",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X17",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X18",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X19",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    },
+    {
+      "case_id": "X20",
+      "pair": "MAC-ANDROID",
+      "owner": "joint",
+      "status": "NOT_RUN",
+      "attempts": []
+    }
+  ],
+  "capability_gaps": [],
+  "unresolved_failures": [],
+  "release_conclusion": "NOT_EVALUATED"
+}

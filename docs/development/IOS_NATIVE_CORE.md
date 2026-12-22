@@ -1,5 +1,9 @@
 # iOS 原生核心导入与继续迁移
 
+2026-11-14 后续：mode1034 修复已更新独立 iOS core pin 到 clean `0d5b8d9fbdfc9c6cbb21588b729eefa916d9d221`；诊断展示与最终 200 项单元回归、真实 CLI/AI/文件联测范围见 [Mac 模式1034与诊断修复](MACOS_MODE1034_20261114.md)。较早 revision 和验收数字保留原批次含义。
+
+2026-11-14：已将独立 iOS 锁与 XCFramework 更新到 clean core `ef177a8d38ee3fe0b6747e75636a169de061038a`。本轮构建、44 项定向回归及运行范围见 [Rust 环境与原生依赖补齐](NATIVE_COMPLETION_20261114.md)。以下较早的版本和验收数字保留其原日期。
+
 2026-10-25 已将独立 core 构建的 `TermLinkTerminalCore.xcframework` 导入应用的 `native/terminal-core/ios/`。iOS 工程通过 Frameworks 阶段链接整个 XCFramework，由 Xcode 为设备/模拟器选择切片；静态 framework 不嵌入应用运行目录。
 
 ## 分平台来源

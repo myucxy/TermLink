@@ -71,6 +71,8 @@ jobs:
           node-version: '24.14.1'
           cache: npm
           cache-dependency-path: ai-web/package-lock.json
+      - name: Test browser workspace protocol
+        run: node --test server/ops/workspace-*.test.mjs
       - name: Build and verify embedded Web resources
         working-directory: ai-web
         run: |
