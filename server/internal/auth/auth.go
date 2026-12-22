@@ -24,7 +24,7 @@ import (
 
 const (
 	proofDomain  = "TERMLINK-DEVICE-PROOF-V1"
-	maxBodyBytes = 1 << 20
+	maxBodyBytes = 2 << 20
 	proofWindow  = 60 * time.Second
 )
 
@@ -33,6 +33,7 @@ var (
 	ErrDevicePending   = errors.New("device approval required")
 	ErrDeviceRevoked   = errors.New("device revoked")
 	ErrDeviceDisabled  = errors.New("device disabled")
+	ErrBodyTooLarge    = errors.New("request body too large")
 )
 
 type Identity struct {
@@ -165,12 +166,19 @@ type NonceConsumer interface {
 }
 
 type Principal struct {
-	Identity Identity
-	UserID   uuid.UUID
-	Device   Device
+	Identity               Identity
+	UserID                 uuid.UUID
+	Device                 Device
+	BrowserTerminalExpires time.Time
 }
 
 type principalKey struct{}
+
+// WithBrowserRelayDevice carries an already verified browser principal from
+// the same-origin ticket redeemer to the Relay upgrade handler.
+func WithBrowserRelayDevice(r *http.Request, device Device, terminalExpires time.Time) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), principalKey{}, Principal{UserID: device.UserID, Device: device, BrowserTerminalExpires: terminalExpires}))
+}
 
 func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 	principal, ok := ctx.Value(principalKey{}).(Principal)
@@ -206,6 +214,8 @@ func (m Middleware) authenticate(next http.Handler, requireTrusted bool) http.Ha
 			status := http.StatusUnauthorized
 			if errors.Is(err, ErrDevicePending) {
 				status = http.StatusForbidden
+			} else if errors.Is(err, ErrBodyTooLarge) {
+				status = http.StatusRequestEntityTooLarge
 			}
 			slog.Warn("request authentication rejected",
 				"method", r.Method,
@@ -259,6 +269,10 @@ func (m Middleware) VerifyRequest(r *http.Request) (Principal, error) {
 		}
 		return Principal{}, fmt.Errorf("%w: unknown device", ErrUnauthenticated)
 	}
+	// Browser devices must use the workspace portion of the portal.
+	if device.Type == "WEB" {
+		return Principal{}, ErrUnauthenticated
+	}
 	switch device.TrustState {
 	case "TRUSTED", "PENDING":
 	case "REVOKED":
@@ -268,6 +282,9 @@ func (m Middleware) VerifyRequest(r *http.Request) (Principal, error) {
 	}
 	body, err := readAndRestoreBody(r)
 	if err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			return Principal{}, ErrBodyTooLarge
+		}
 		return Principal{}, fmt.Errorf("%w: request body", ErrUnauthenticated)
 	}
 	if err := m.verifyProof(r, device, body); err != nil {
@@ -314,6 +331,19 @@ func (m Middleware) verifyProof(r *http.Request, device Device, body []byte) err
 	return nil
 }
 
+// VerifyBrowserDeviceProof verifies a request already bound to an active
+// portal account and a browser-only, trusted device.
+func (m Middleware) VerifyBrowserDeviceProof(r *http.Request, device Device) error {
+	if device.Type != "WEB" || device.TrustState != "TRUSTED" || m.Nonces == nil {
+		return ErrUnauthenticated
+	}
+	body, err := readAndRestoreBody(r)
+	if err != nil {
+		return ErrUnauthenticated
+	}
+	return m.verifyProof(r, device, body)
+}
+
 func CanonicalRequest(method, target, timestamp, nonce string, bodyHash [32]byte) []byte {
 	return []byte(strings.Join([]string{
 		proofDomain, strings.ToUpper(method), target, timestamp, nonce,
@@ -343,8 +373,11 @@ func readAndRestoreBody(r *http.Request) ([]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	_ = r.Body.Close()
-	if err != nil || len(data) > maxBodyBytes {
-		return nil, errors.New("body exceeds limit")
+	if err != nil {
+		return nil, errors.New("body read failed")
+	}
+	if len(data) > maxBodyBytes {
+		return nil, ErrBodyTooLarge
 	}
 	r.Body = io.NopCloser(bytes.NewReader(data))
 	return data, nil
@@ -361,6 +394,8 @@ func writeAuthError(w http.ResponseWriter, status int, err error) {
 		code = "DEVICE_REVOKED"
 	} else if errors.Is(err, ErrDeviceDisabled) {
 		code = "DEVICE_DISABLED"
+	} else if errors.Is(err, ErrBodyTooLarge) {
+		code = "BODY_TOO_LARGE"
 	}
 	_, _ = fmt.Fprintf(w, `{"error":{"code":%q,"message_key":%q}}`, code, "auth."+strings.ToLower(code))
 }

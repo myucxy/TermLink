@@ -81,7 +81,7 @@ const userPortalRevokeDevicePCsSQL = `
 		device_id=$1 OR id IN (SELECT pc_id FROM device_grants WHERE device_id=$1)
 		OR ($3 AND EXISTS (
 			SELECT 1 FROM devices target
-			WHERE target.id=$1 AND target.user_id=$2 AND target.device_type IN ('ANDROID','IOS')
+			WHERE target.id=$1 AND target.user_id=$2 AND target.device_type IN ('ANDROID','IOS','WEB')
 		))
 	)`
 
@@ -272,7 +272,7 @@ func (s *Postgres) RevokeUserPortalDevice(ctx context.Context, accountID, device
 		if command.RowsAffected() != 1 {
 			return UserPortalActionResult{}, ErrConflict
 		}
-		if _, err := tx.Exec(ctx, userPortalRevokeDevicePCsSQL, deviceID, accountID, s.AutoTrustDevices && IsMobileDeviceType(deviceType)); err != nil {
+		if _, err := tx.Exec(ctx, userPortalRevokeDevicePCsSQL, deviceID, accountID, s.AutoTrustDevices && (IsMobileDeviceType(deviceType) || deviceType == DeviceTypeWeb)); err != nil {
 			return UserPortalActionResult{}, err
 		}
 		if _, err := tx.Exec(ctx, userPortalDeleteDeviceGrantsSQL, deviceID, accountID); err != nil {
@@ -324,8 +324,9 @@ func (s *Postgres) DisableUserPortalDevice(ctx context.Context, accountID, devic
 	if replayed {
 		return result, tx.Commit(ctx)
 	}
+	var deviceType string
 	var disabledAt *time.Time
-	err = tx.QueryRow(ctx, `SELECT disabled_at FROM devices WHERE id=$1 AND user_id=$2 FOR UPDATE`, deviceID, accountID).Scan(&disabledAt)
+	err = tx.QueryRow(ctx, `SELECT device_type,disabled_at FROM devices WHERE id=$1 AND user_id=$2 FOR UPDATE`, deviceID, accountID).Scan(&deviceType, &disabledAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
@@ -337,10 +338,21 @@ func (s *Postgres) DisableUserPortalDevice(ctx context.Context, accountID, devic
 		if _, err = tx.Exec(ctx, `UPDATE devices SET disabled_at=now(),disabled_reason='user_portal' WHERE id=$1 AND user_id=$2`, deviceID, accountID); err != nil {
 			return result, err
 		}
-		if _, err = tx.Exec(ctx, userPortalRevokeDevicePCsSQL, deviceID, accountID, false); err != nil {
+		if _, err = tx.Exec(ctx, userPortalRevokeDevicePCsSQL, deviceID, accountID, s.AutoTrustDevices && (IsMobileDeviceType(deviceType) || deviceType == DeviceTypeWeb)); err != nil {
 			return result, err
 		}
 		if _, err = tx.Exec(ctx, userPortalDeleteDeviceGrantsSQL, deviceID, accountID); err != nil {
+			return result, err
+		}
+		rows, err := tx.Query(ctx, userPortalDeleteDeviceLeasesSQL, deviceID, accountID)
+		if err != nil {
+			return result, err
+		}
+		leases, err := scanRevokedLeases(rows)
+		if err != nil {
+			return result, err
+		}
+		if err := enqueueRevokedLeases(ctx, tx, leases); err != nil {
 			return result, err
 		}
 		// Invalidate existing transports in the same transaction as the disable.
@@ -396,11 +408,34 @@ func (s *Postgres) deleteUserPortalDeviceOnce(ctx context.Context, accountID, de
 		return result, tx.Commit(ctx)
 	}
 	var exists uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id FROM devices WHERE id=$1 AND user_id=$2 FOR UPDATE`, deviceID, accountID).Scan(&exists)
+	var deviceType string
+	err = tx.QueryRow(ctx, `SELECT id,device_type FROM devices WHERE id=$1 AND user_id=$2 FOR UPDATE`, deviceID, accountID).Scan(&exists, &deviceType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
 	if err != nil {
+		return result, err
+	}
+	// Rotate affected PC epochs, release control leases, and notify active
+	// transports before deleting the device row so EXISTS checks still see it.
+	if _, err = tx.Exec(ctx, userPortalRevokeDevicePCsSQL, deviceID, accountID, s.AutoTrustDevices && (IsMobileDeviceType(deviceType) || deviceType == DeviceTypeWeb)); err != nil {
+		return result, err
+	}
+	if _, err = tx.Exec(ctx, userPortalDeleteDeviceGrantsSQL, deviceID, accountID); err != nil {
+		return result, err
+	}
+	rows, err := tx.Query(ctx, userPortalDeleteDeviceLeasesSQL, deviceID, accountID)
+	if err != nil {
+		return result, err
+	}
+	leases, err := scanRevokedLeases(rows)
+	if err != nil {
+		return result, err
+	}
+	if err := enqueueRevokedLeases(ctx, tx, leases); err != nil {
+		return result, err
+	}
+	if _, err = tx.Exec(ctx, userPortalDeviceRevokedOutboxSQL, deviceID, accountID); err != nil {
 		return result, err
 	}
 	// Release the target's bootstrap slot first. Dependent devices are then

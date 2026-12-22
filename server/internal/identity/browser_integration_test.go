@@ -580,3 +580,34 @@ func assertHostCookie(t *testing.T, response *httptest.ResponseRecorder, name st
 	}
 	t.Fatalf("response omitted cookie %q", name)
 }
+
+func TestIdentityForwardedOriginRequiresTrustedPeer(t *testing.T) {
+	provider := &Provider{publicOrigin: identityTestOrigin}
+	r := httptest.NewRequest(http.MethodPost, "http://server:8080/login", nil)
+	r.RemoteAddr = "172.18.0.2:54321"
+	r.Header.Set("Origin", "https://alias.example:9443")
+	r.Header.Set("X-Forwarded-Host", "alias.example:9443")
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if got, ok := requestHTTPSOrigin(r); !ok || got != "https://alias.example:9443" || !provider.trustedIdentityFormOrigin(r) {
+		t.Fatalf("trusted alias rejected: %q", got)
+	}
+	r.Header.Add("X-Forwarded-Proto", "https")
+	if _, ok := requestHTTPSOrigin(r); ok || provider.trustedIdentityFormOrigin(r) {
+		t.Fatal("duplicate proto accepted")
+	}
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.RemoteAddr = "203.0.113.1:54321"
+	if _, ok := requestHTTPSOrigin(r); ok || provider.trustedIdentityFormOrigin(r) {
+		t.Fatal("untrusted forwarded origin accepted")
+	}
+	r.Header.Set("Origin", "null")
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.Header.Set("X-Forwarded-Host", "identity.example.test")
+	if provider.trustedIdentityFormOrigin(r) {
+		t.Fatal("forged configured host enabled privacy fallback")
+	}
+	r.RemoteAddr = "[::1]:54321"
+	if !provider.trustedIdentityFormOrigin(r) {
+		t.Fatal("trusted proxy lost configured host privacy fallback")
+	}
+}

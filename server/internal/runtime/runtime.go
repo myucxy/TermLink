@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultReadHeaderTimeout = 5 * time.Second
+	defaultReadTimeout       = 20 * time.Second
 	defaultIdleTimeout       = 60 * time.Second
 	defaultShutdownTimeout   = 10 * time.Second
 )
@@ -68,6 +69,7 @@ func NewHTTPServer(cfg config.Config, handler http.Handler) *http.Server {
 		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		ReadTimeout:       defaultReadTimeout,
 		IdleTimeout:       defaultIdleTimeout,
 		MaxHeaderBytes:    128 << 10,
 	}

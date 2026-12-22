@@ -632,6 +632,24 @@ assert_running_service() {
   [[ "$running" == 1 ]] || die "service is not running exactly once: $service"
 }
 
+assert_stopped_service() {
+  local service="$1"
+  local containers
+  local container
+  local state
+  containers="$("${COMPOSE[@]}" ps --all --quiet "$service")" || \
+    die "cannot verify stopped service: $service"
+  while IFS= read -r container; do
+    [[ -n "$container" ]] || continue
+    state="$(docker inspect --format '{{.State.Status}}' "$container")" || \
+      die "cannot verify stopped service: $service"
+    case "$state" in
+      created|exited|dead) ;;
+      *) die "service must be stopped before restore: $service" ;;
+    esac
+  done <<< "$containers"
+}
+
 doctor_runtime() {
   local response
   local migration
@@ -802,7 +820,8 @@ restore_runtime() {
 
   RESTORE_ACTIVE=1
   log 'stopping the application service for restore'
-  "${COMPOSE[@]}" stop server >/dev/null 2>&1 || true
+  "${COMPOSE[@]}" stop server >/dev/null 2>&1 || die 'cannot stop application service before restore'
+  assert_stopped_service server
   "${COMPOSE[@]}" up -d --wait --wait-timeout 180 postgres
 
   log 'restoring TermLink database'

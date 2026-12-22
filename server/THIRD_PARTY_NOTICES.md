@@ -41,3 +41,10 @@ This product includes software developed by Paul Querna
 (http://paul.querna.org/).
 
 Source: https://github.com/pquerna/otp
+
+## noble-ciphers
+
+The browser workbench uses `@noble/ciphers` 2.4.0 under the MIT License for
+ChaCha20-Poly1305. The original copyright and license, upstream revision,
+package provenance, and bundled digest are in the browser module header.
+[Vendored module](internal/webportal/assets/workspace-crypto-vendor-noble-ciphers.mjs)

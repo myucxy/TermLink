@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/cipher"
 	"errors"
+	"html"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -19,19 +22,106 @@ type workspaceTestRepository struct {
 	*testAccountPortalRepository
 	pcAccountID      uuid.UUID
 	sessionAccountID uuid.UUID
+	pcPage           store.UserPortalPageRequest
+	sessionPage      store.UserPortalPageRequest
+	sessions         []store.UserPortalSession
 }
 
-func (r *workspaceTestRepository) ListUserPortalPCs(_ context.Context, accountID uuid.UUID, _ store.UserPortalPageRequest) ([]store.UserPortalPC, error) {
+func (r *workspaceTestRepository) ListUserPortalPCs(_ context.Context, accountID uuid.UUID, page store.UserPortalPageRequest) ([]store.UserPortalPC, error) {
 	r.pcAccountID = accountID
+	r.pcPage = page
 	return []store.UserPortalPC{{Name: "<Workstation>", Platform: "windows", Architecture: "x64", Online: true, AgentAuthorized: true, RemoteRoutingEnabled: true}}, nil
 }
 
-func (r *workspaceTestRepository) ListUserPortalSessions(_ context.Context, accountID uuid.UUID, _ store.UserPortalPageRequest) ([]store.UserPortalSession, error) {
+func (r *workspaceTestRepository) ListWorkspaceSessions(_ context.Context, accountID uuid.UUID, page store.UserPortalPageRequest) ([]store.UserPortalSession, error) {
 	r.sessionAccountID = accountID
+	r.sessionPage = page
+	if r.sessions != nil {
+		return r.sessions, nil
+	}
 	return []store.UserPortalSession{{
 		ID: uuid.MustParse("88888888-8888-4888-8888-888888888888"), PCName: "<Workstation>", State: "RUNNING", Online: true,
 		CreatedAt: time.Date(2026, time.August, 4, 9, 0, 0, 0, time.UTC),
 	}}, nil
+}
+
+func (r *testUserPortalActionRepository) ListWorkspaceSessions(ctx context.Context, accountID uuid.UUID, page store.UserPortalPageRequest) ([]store.UserPortalSession, error) {
+	return r.ListUserPortalSessions(ctx, accountID, page)
+}
+
+func nextWorkspacePage(t *testing.T, body string) string {
+	t.Helper()
+	match := regexp.MustCompile(`rel="next" href="([^"]+)"`).FindStringSubmatch(body)
+	if len(match) != 2 {
+		t.Fatal("workspace has no next page link")
+	}
+	link, err := url.Parse(html.UnescapeString(match[1]))
+	if err != nil || link.IsAbs() || link.Host != "" || link.Path != workspacePath || link.Fragment != "workspace-sessions" {
+		t.Fatalf("unexpected workspace pagination link %q", match[1])
+	}
+	return link.RequestURI()
+}
+
+func TestWorkspaceRunningSessionPagination(t *testing.T) {
+	flow := &testOIDCFlow{identity: accountIdentity{Subject: "workspace-pages", Username: "workspace-pages"}}
+	portal := newTestPortal(t, flow)
+	repository := &workspaceTestRepository{testAccountPortalRepository: &testAccountPortalRepository{testPortalRepository: newTestPortalRepository()}}
+	portal.config.Repository = repository
+	cookie, _ := completeLoginAt(t, portal, flow, workspacePath)
+	handler := portal.Handler()
+	request := func(target string) string {
+		t.Helper()
+		page := performRequest(handler, http.MethodGet, target, nil, cookie)
+		if page.Code != http.StatusOK || page.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("workspace page status %d, headers %v", page.Code, page.Header())
+		}
+		if repository.pcPage.Limit != 50 || repository.pcPage.Before != nil || repository.sessionPage.Limit != 51 {
+			t.Fatalf("unexpected page boundaries: PCs %+v, sessions %+v", repository.pcPage, repository.sessionPage)
+		}
+		return page.Body.String()
+	}
+	created := time.Date(2026, time.December, 1, 8, 15, 33, 123456000, time.FixedZone("UTC+8", 8*3600))
+	for i := 51; i > 0; i-- {
+		repository.sessions = append(repository.sessions, store.UserPortalSession{
+			ID: uuid.UUID{byte(i)}, CreatedAt: created, State: "RUNNING", Online: true,
+		})
+	}
+	first := request(workspacePath + "?account_id=other")
+	last, extra := repository.sessions[49], repository.sessions[50]
+	if repository.sessionPage.Before != nil || strings.Count(first, ">运行中</span>") != 50 ||
+		!strings.Contains(first, shortID(last.ID)) || strings.Contains(first, shortID(extra.ID)) {
+		t.Fatal("first page must contain exactly 50 running sessions, excluding the lookahead")
+	}
+	next := nextWorkspacePage(t, first)
+	if strings.Contains(next, "account_id") {
+		t.Fatal("workspace pagination reflected unrelated query parameters")
+	}
+	repository.sessions = []store.UserPortalSession{extra}
+	for range 50 {
+		repository.sessions = append(repository.sessions, store.UserPortalSession{ID: uuid.New(), CreatedAt: created.Add(time.Hour), State: "EXITED"})
+	}
+	second := request(next)
+	before := repository.sessionPage.Before
+	if before == nil || before.ID != last.ID || !before.CreatedAt.Equal(created) {
+		t.Fatalf("wrong running cursor: %+v", before)
+	}
+	if !strings.Contains(second, shortID(extra.ID)) || !strings.Contains(second, "返回会话首页") ||
+		strings.Count(second, "已结束") != 49 || strings.Contains(second, `rel="next"`) {
+		t.Fatal("last page must fill remaining slots with history without offering more history pages")
+	}
+
+	valid := url.Values{"before_created_at": {created.UTC().Format(time.RFC3339Nano)}, "before_id": {last.ID.String()}}
+	for _, query := range []string{
+		"before_id=" + last.ID.String(), "before_created_at=" + valid.Get("before_created_at"),
+		valid.Encode() + "&before_id=" + last.ID.String(), valid.Encode() + "&before_created_at=",
+		"before_created_at=bad&before_id=" + last.ID.String(), "before_created_at=" + valid.Get("before_created_at") + "&before_id=" + uuid.Nil.String(),
+	} {
+		repository.pcAccountID, repository.sessionAccountID = uuid.Nil, uuid.Nil
+		page := performRequest(handler, http.MethodGet, workspacePath+"?"+query, nil, cookie)
+		if page.Code != http.StatusBadRequest || repository.pcAccountID != uuid.Nil || repository.sessionAccountID != uuid.Nil {
+			t.Errorf("invalid cursor %q did not fail before listing PCs or sessions, status %d", query, page.Code)
+		}
+	}
 }
 
 func TestWorkspaceUsesPortalLoginAndAccountScope(t *testing.T) {
@@ -61,10 +151,14 @@ func TestWorkspaceUsesPortalLoginAndAccountScope(t *testing.T) {
 	if repository.pcAccountID != repository.account.ID || repository.sessionAccountID != repository.account.ID {
 		t.Fatalf("workspace queried the wrong account: PCs %s, sessions %s", repository.pcAccountID, repository.sessionAccountID)
 	}
-	for _, text := range []string{"&lt;Workstation&gt;", "在线", "运行中", `href="/app/">刷新状态`} {
+	for _, text := range []string{"&lt;Workstation&gt;", "在线", "运行中", `href="/app/">刷新状态`, `id="workspace-drawer"`, `id="workspace-tabbar"`, `id="panel-overview"`} {
 		if !strings.Contains(page.Body.String(), text) {
 			t.Errorf("workspace omitted %q", text)
 		}
+	}
+	tabsAsset := performRequest(handler, http.MethodGet, "/assets/workspace-tabs.mjs", nil)
+	if tabsAsset.Code != http.StatusOK || !strings.Contains(tabsAsset.Body.String(), "createWorkspaceTabStore") {
+		t.Fatalf("workspace tabs module response: %d", tabsAsset.Code)
 	}
 	for _, text := range []string{"<Workstation>", testPublicHost, "服务器地址"} {
 		if strings.Contains(page.Body.String(), text) {

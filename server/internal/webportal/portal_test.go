@@ -1837,6 +1837,7 @@ func TestPortalFormOriginAllowsOnlySameOriginProxyFallback(t *testing.T) {
 
 	forwarded := httptest.NewRequest(http.MethodPost, "http://server:8080/logout", nil)
 	forwarded.Host = "server:8080"
+	forwarded.RemoteAddr = "172.18.0.2:43210"
 	forwarded.Header.Set("Origin", "https://portal.example")
 	forwarded.Header.Set("X-Forwarded-Host", "portal.example")
 	if !portal.usesTrustedFormOrigin(forwarded) {
@@ -2106,5 +2107,36 @@ func TestPortalLoginOnRewrittenHostUsesOnlyProtocolRequiredAbsoluteRedirect(t *t
 	location, err := url.Parse(response.Header().Get("Location"))
 	if err != nil || location.Scheme != "https" || location.Host != "identity.example" || flow.theme != "dark" {
 		t.Fatalf("OIDC redirect location=%q theme=%q err=%v", response.Header().Get("Location"), flow.theme, err)
+	}
+}
+
+func TestPortalForwardedOriginRequiresTrustedPeer(t *testing.T) {
+	portal := newTestPortal(t, &testOIDCFlow{})
+	r := httptest.NewRequest(http.MethodPost, "http://server:8080/logout", nil)
+	r.Header.Set("Origin", "https://alias.example:9443")
+	r.Header.Set("X-Forwarded-Host", "alias.example:9443")
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.RemoteAddr = "198.51.100.1:54321"
+	r.Header.Set("X-Forwarded-For", "127.0.0.1")
+	if _, ok := requestOrigin(r); ok || portal.usesTrustedFormOrigin(r) || portal.workspaceOrigin(r) != "" {
+		t.Fatal("public peer controlled the portal or workspace origin")
+	}
+	r.RemoteAddr = "10.0.0.2:54321"
+	if got, ok := requestOrigin(r); !ok || got != r.Header.Get("Origin") || !portal.usesTrustedFormOrigin(r) || portal.workspaceOrigin(r) != got {
+		t.Fatalf("trusted proxy rejected: %q", got)
+	}
+	r.Header.Add("X-Forwarded-Host", "alias.example:9443")
+	if _, ok := requestOrigin(r); ok || portal.usesTrustedFormOrigin(r) || portal.workspaceOrigin(r) != "" {
+		t.Fatal("duplicate forwarded host accepted")
+	}
+	r.Header.Del("Origin")
+	r.Header.Set("X-Forwarded-Host", testPublicHost)
+	r.RemoteAddr = "203.0.113.4:54321"
+	if portal.usesTrustedFormOrigin(r) {
+		t.Fatal("forged configured host accepted without Origin")
+	}
+	r.Header.Set("Origin", "https://"+testPublicHost)
+	if !portal.usesTrustedFormOrigin(r) {
+		t.Fatal("configured public origin rejected")
 	}
 }

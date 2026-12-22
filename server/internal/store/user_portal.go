@@ -101,7 +101,7 @@ const userPortalDevicesSQL = `
 	       device.last_seen_at,device.created_at,device.revoked_at,device.disabled_at
 	FROM devices device
 	JOIN users account ON account.id=device.user_id AND account.id=$1 AND account.status='ACTIVE'
-	WHERE device.user_id=$1 AND device.device_type IN ('ANDROID','IOS','WINDOWS_PC','PC_AGENT')
+	WHERE device.user_id=$1 AND device.device_type IN ('ANDROID','IOS','WINDOWS_PC','PC_AGENT','WEB')
 	  AND ($2::timestamptz IS NULL OR (device.created_at,device.id)<($2::timestamptz,$3::uuid))
 	ORDER BY device.created_at DESC,device.id DESC
 	LIMIT $5`
@@ -123,7 +123,7 @@ const userPortalPCsSQL = `
 	ORDER BY coalesce(pc.created_at,device.created_at) DESC,coalesce(pc.id,device.id) DESC
 	LIMIT $5`
 
-const userPortalSessionsSQL = `
+const userPortalSessionRowsSQL = `
 	SELECT session.id,session.pc_id,pc.name,session.state,
 	       coalesce(session.state='RUNNING' AND device.trust_state='TRUSTED'
 	           AND device.disabled_at IS NULL AND device.revoked_at IS NULL AND CASE
@@ -135,9 +135,18 @@ const userPortalSessionsSQL = `
 	JOIN pcs pc ON pc.id=session.pc_id AND pc.owner_user_id=$1
 	JOIN devices device ON device.id=pc.device_id AND device.user_id=$1
 	JOIN users account ON account.id=pc.owner_user_id AND account.id=$1 AND account.status='ACTIVE'
-	WHERE pc.owner_user_id=$1 AND session.state<>'DELETED' AND session.deleted_at IS NULL
+	WHERE pc.owner_user_id=$1 AND session.state<>'DELETED' AND session.deleted_at IS NULL`
+
+const userPortalSessionsSQL = userPortalSessionRowsSQL + `
 	  AND ($2::timestamptz IS NULL OR (session.created_at,session.id)<($2::timestamptz,$3::uuid))
 	ORDER BY session.created_at DESC,session.id DESC
+	LIMIT $5`
+
+// Only running sessions advance the workspace cursor. Keep recent history
+// eligible regardless of the cursor so it can fill the last page.
+const workspaceSessionsSQL = userPortalSessionRowsSQL + `
+	  AND (session.state<>'RUNNING' OR $2::timestamptz IS NULL OR (session.created_at,session.id)<($2::timestamptz,$3::uuid))
+	ORDER BY (session.state='RUNNING') DESC,session.created_at DESC,session.id DESC
 	LIMIT $5`
 
 func normalizeUserPortalLimit(limit int) int {
@@ -249,6 +258,14 @@ func (s *Postgres) ListUserPortalPCs(ctx context.Context, accountID uuid.UUID, r
 }
 
 func (s *Postgres) ListUserPortalSessions(ctx context.Context, accountID uuid.UUID, request UserPortalPageRequest) ([]UserPortalSession, error) {
+	return s.listPortalSessions(ctx, accountID, request, userPortalSessionsSQL)
+}
+
+func (s *Postgres) ListWorkspaceSessions(ctx context.Context, accountID uuid.UUID, request UserPortalPageRequest) ([]UserPortalSession, error) {
+	return s.listPortalSessions(ctx, accountID, request, workspaceSessionsSQL)
+}
+
+func (s *Postgres) listPortalSessions(ctx context.Context, accountID uuid.UUID, request UserPortalPageRequest, query string) ([]UserPortalSession, error) {
 	limit, beforeAt, beforeID, err := normalizeUserPortalPage(request)
 	if err != nil {
 		return nil, err
@@ -256,7 +273,7 @@ func (s *Postgres) ListUserPortalSessions(ctx context.Context, accountID uuid.UU
 	if err := s.requireUserPortalAccount(ctx, accountID); err != nil {
 		return nil, err
 	}
-	rows, err := s.Pool.Query(ctx, userPortalSessionsSQL, accountID, beforeAt, beforeID, int(sessionOnlineWindow/time.Second), limit)
+	rows, err := s.Pool.Query(ctx, query, accountID, beforeAt, beforeID, int(sessionOnlineWindow/time.Second), limit)
 	if err != nil {
 		return nil, err
 	}

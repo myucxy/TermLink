@@ -56,7 +56,18 @@ func (p *peer) routeSessionCatalog(envelope realtimewire.Envelope, pcID uuid.UUI
 		if !ok {
 			return store.ErrDenied
 		}
-		authorizedPC, err = manager.SessionCleanupDevice(ctx, p.principal.UserID, androidID, pcID)
+		authCtx := ctx
+		if p.principal.Device.Type == store.DeviceTypeWeb {
+			authCtx = p.sessionRouteContext(ctx)
+		} else {
+			p.hub.mu.RLock()
+			peerTarget := p.hub.peers[recipient]
+			p.hub.mu.RUnlock()
+			if peerTarget != nil && peerTarget.principal.Device.Type == store.DeviceTypeWeb {
+				authCtx = peerTarget.sessionRouteContext(ctx)
+			}
+		}
+		authorizedPC, err = manager.SessionCleanupDevice(authCtx, p.principal.UserID, androidID, pcID)
 	} else {
 		authorizedPC, err = authority.SessionCatalogDevice(ctx, p.principal.UserID, androidID, pcID)
 	}

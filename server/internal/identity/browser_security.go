@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/termlink/termlink/server/internal/clientaddress"
 	"github.com/termlink/termlink/server/internal/localnet"
-
 )
 
 const identityFormCSRFLifetime = 10 * time.Minute
@@ -412,35 +412,11 @@ func (p *Provider) identityRequestUsesPublicHost(r *http.Request) bool {
 	if err != nil || expected.Host == "" {
 		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Host), expected.Host) {
-		return true
-	}
-	host, ok := forwardedRequestHost(r)
-	return ok && strings.EqualFold(host, expected.Host)
+	return clientaddress.RequestUsesHost(r, expected.Host)
 }
 
 func requestHTTPSOrigin(r *http.Request) (string, bool) {
-	if r == nil {
-		return "", false
-	}
-	host := strings.TrimSpace(r.Host)
-	if forwarded, ok := forwardedRequestHost(r); ok {
-		host = forwarded
-	}
-	if host == "" || strings.ContainsAny(host, " /\\\t\r\n@") {
-		return "", false
-	}
-	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if proto == "" {
-		if r.TLS == nil {
-			return "", false
-		}
-		proto = "https"
-	}
-	if !strings.EqualFold(proto, "https") {
-		return "", false
-	}
-	return callbackOrigin("https://" + host)
+	return clientaddress.RequestHTTPSOrigin(r)
 }
 
 func callbackOrigin(raw string) (string, bool) {
@@ -454,28 +430,7 @@ func callbackOrigin(raw string) (string, bool) {
 }
 
 func originUsesRequestHost(value string, r *http.Request) bool {
-	origin, err := url.Parse(value)
-	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil ||
-		(origin.Path != "" && origin.Path != "/") || origin.RawPath != "" || origin.RawQuery != "" || origin.Fragment != "" {
-		return false
-	}
-	if strings.EqualFold(origin.Host, strings.TrimSpace(r.Host)) {
-		return true
-	}
-	host, ok := forwardedRequestHost(r)
-	return ok && strings.EqualFold(origin.Host, host)
-}
-
-func forwardedRequestHost(r *http.Request) (string, bool) {
-	values := r.Header.Values("X-Forwarded-Host")
-	if len(values) != 1 || strings.Contains(values[0], ",") {
-		return "", false
-	}
-	host := strings.TrimSpace(values[0])
-	if host == "" || strings.ContainsAny(host, " /\\\t\r\n@") {
-		return "", false
-	}
-	return host, true
+	return clientaddress.OriginUsesRequestHost(value, r)
 }
 
 func (p *Provider) clearIdentityFormCSRF(r *http.Request, w http.ResponseWriter) {

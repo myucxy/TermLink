@@ -136,7 +136,9 @@ func (m *Metrics) HTTPMiddleware(next http.Handler) http.Handler {
 			status := capture.statusCode()
 			statusClass := strconv.Itoa(status/100) + "xx"
 			m.httpRequests.WithLabelValues(method, route, statusClass).Inc()
-			m.httpDuration.WithLabelValues(method, route).Observe(time.Since(started).Seconds())
+			if status != http.StatusSwitchingProtocols {
+				m.httpDuration.WithLabelValues(method, route).Observe(time.Since(started).Seconds())
+			}
 			if strings.Contains(route, "/lease") {
 				m.leaseRequests.WithLabelValues(method, coarseResult(status)).Inc()
 			}
@@ -255,14 +257,14 @@ func boundedMessageType(value string) string {
 		return "unknown"
 	}
 	parsed, err := strconv.ParseUint(value, 10, 32)
-	if err != nil || parsed > 82 {
+	if err != nil || parsed > 94 {
 		return "unknown"
 	}
 	return value
 }
 
 func boundedRouteResult(value string) string {
-	if value == "accepted" || value == "denied" {
+	if value == "accepted" || value == "denied" || value == "rejected" {
 		return value
 	}
 	return "error"

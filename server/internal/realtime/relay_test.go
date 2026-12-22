@@ -2255,6 +2255,25 @@ func TestLiveSubscriberACKAdvancesFenceWithoutOpeningReplayEpoch(t *testing.T) {
 	}
 }
 
+func TestSnapshotCommitCompletesExistingReplayEpoch(t *testing.T) {
+	pc := testPeer(NewHubWithObserver(nil, nil, nil, nil), uuid.New())
+	sessionID, recipientID := uuid.New(), uuid.New()
+	state := pc.pcReplayRoute(pcRouteKey{sessionID: sessionID, recipientID: recipientID})
+	state.highWater = 200
+	pc.beginPCReplayEpochLocked(sessionID, recipientID, 100)
+	pc.advancePCVisibleACKLocked(sessionID, recipientID, 199)
+	if state.epoch == nil {
+		t.Fatal("partial cursor ended replay")
+	}
+	pc.advancePCVisibleACKLocked(sessionID, recipientID, 220)
+	if state.epoch != nil || state.highWater != 220 {
+		t.Fatalf("snapshot cursor did not replace the replay fence: %+v", state)
+	}
+	if _, ok := state.validate(221, realtimewire.OutputChunk, [32]byte{}); !ok {
+		t.Fatal("first output after the snapshot was rejected")
+	}
+}
+
 func TestUnsubscribeRemovesCachedSubscriptionReplay(t *testing.T) {
 	hub := NewHubWithObserver(nil, nil, nil, nil)
 	userID := uuid.New()

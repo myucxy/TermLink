@@ -75,6 +75,13 @@ func TestDeviceProofAuthenticatesAndRejectsReplay(t *testing.T) {
 	if _, err := middleware.VerifyRequest(req); err == nil {
 		t.Fatal("replayed proof was accepted")
 	}
+
+	device.Type = "WEB"
+	middleware.Devices = fixedDevices{device}
+	nonces.seen = map[string]bool{}
+	if _, err := middleware.VerifyRequest(req); !errors.Is(err, ErrUnauthenticated) || len(nonces.seen) != 0 {
+		t.Fatalf("browser device reached native request proof: %v", err)
+	}
 }
 
 func TestSubjectHashSeparatesIssuerAndSubject(t *testing.T) {

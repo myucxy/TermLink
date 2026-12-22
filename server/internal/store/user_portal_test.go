@@ -59,10 +59,11 @@ func TestUserPortalDTOsExposeOnlyContractFields(t *testing.T) {
 func TestUserPortalSQLIsAccountScopedAndOmitsSensitiveColumns(t *testing.T) {
 	t.Parallel()
 	queries := map[string]string{
-		"overview": userPortalAccountOverviewSQL,
-		"devices":  userPortalDevicesSQL,
-		"pcs":      userPortalPCsSQL,
-		"sessions": userPortalSessionsSQL,
+		"overview":  userPortalAccountOverviewSQL,
+		"devices":   userPortalDevicesSQL,
+		"pcs":       userPortalPCsSQL,
+		"sessions":  userPortalSessionsSQL,
+		"workspace": workspaceSessionsSQL,
 	}
 	for name, query := range queries {
 		query := strings.ToLower(query)
@@ -93,9 +94,10 @@ func TestUserPortalSQLIsAccountScopedAndOmitsSensitiveColumns(t *testing.T) {
 func TestUserPortalListSQLUsesBoundedStableKeysetOrdering(t *testing.T) {
 	t.Parallel()
 	for name, query := range map[string]string{
-		"devices":  userPortalDevicesSQL,
-		"pcs":      userPortalPCsSQL,
-		"sessions": userPortalSessionsSQL,
+		"devices":   userPortalDevicesSQL,
+		"pcs":       userPortalPCsSQL,
+		"sessions":  userPortalSessionsSQL,
+		"workspace": workspaceSessionsSQL,
 	} {
 		query := strings.ToLower(query)
 		t.Run(name, func(t *testing.T) {
@@ -103,6 +105,23 @@ func TestUserPortalListSQLUsesBoundedStableKeysetOrdering(t *testing.T) {
 				t.Fatalf("query is not a bounded created_at/UUID keyset query: %s", query)
 			}
 		})
+	}
+}
+
+func TestWorkspaceSessionsPrioritizeRunningWithoutChangingAccountOrder(t *testing.T) {
+	t.Parallel()
+	for _, clause := range []string{
+		"session.state<>'DELETED' AND session.deleted_at IS NULL",
+		"session.state<>'RUNNING' OR $2::timestamptz IS NULL OR (session.created_at,session.id)<($2::timestamptz,$3::uuid)",
+		"ORDER BY (session.state='RUNNING') DESC,session.created_at DESC,session.id DESC",
+	} {
+		if !strings.Contains(workspaceSessionsSQL, clause) {
+			t.Errorf("workspace session query missing %q", clause)
+		}
+	}
+	if !strings.Contains(userPortalSessionsSQL, "ORDER BY session.created_at DESC,session.id DESC") ||
+		strings.Contains(userPortalSessionsSQL, "session.state<>'RUNNING'") {
+		t.Error("account sessions must retain chronological pagination")
 	}
 }
 

@@ -42,6 +42,7 @@ func TestRealtimeMetricsHaveBoundedLabels(t *testing.T) {
 	metrics.ConnectionClosed("attacker-role")
 	metrics.SubscriptionsChanged(2)
 	metrics.EnvelopeRouted("pc_to_android", "20", "accepted", 128, 2*time.Millisecond)
+	metrics.EnvelopeRouted("android_to_pc", "92", "rejected", 64, time.Millisecond)
 	metrics.EnvelopeRouted("unbounded-direction", strings.Repeat("9", 200), "unexpected", 64, time.Millisecond)
 	metrics.SlowConsumerDisconnected()
 
@@ -51,6 +52,7 @@ func TestRealtimeMetricsHaveBoundedLabels(t *testing.T) {
 		`termlink_realtime_connections{role="unknown"} 0`,
 		`termlink_realtime_subscriptions 2`,
 		`termlink_realtime_envelopes_total{direction="pc_to_android",message_type="20",result="accepted"} 1`,
+		`termlink_realtime_envelopes_total{direction="android_to_pc",message_type="92",result="rejected"} 1`,
 		`termlink_realtime_envelopes_total{direction="unknown",message_type="unknown",result="error"} 1`,
 		`termlink_realtime_slow_consumer_disconnects_total 1`,
 	} {

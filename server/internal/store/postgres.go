@@ -133,6 +133,8 @@ func (s *Postgres) VerifySchema(ctx context.Context) error {
 	return nil
 }
 
+const DeviceTypeWeb = "WEB"
+
 type RegisterDeviceInput struct {
 	ID                uuid.UUID
 	Type              string
@@ -192,7 +194,17 @@ func (s *Postgres) registerDeviceOnce(ctx context.Context, subjectHash [32]byte,
 		return uuid.Nil, DeviceRecord{}, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	userID, err := ensureUser(ctx, tx, subjectHash)
+	var userID uuid.UUID
+	if input.Type == DeviceTypeWeb {
+		// Portal enrollment requires an existing active account, including if
+		// the account was disabled or removed after its session was verified.
+		err = tx.QueryRow(ctx, `SELECT id FROM users WHERE oidc_subject_hash=$1 AND status='ACTIVE' FOR UPDATE`, subjectHash[:]).Scan(&userID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = ErrDenied
+		}
+	} else {
+		userID, err = ensureUser(ctx, tx, subjectHash)
+	}
 	if err != nil {
 		return uuid.Nil, DeviceRecord{}, false, err
 	}
@@ -206,7 +218,9 @@ func (s *Postgres) registerDeviceOnce(ctx context.Context, subjectHash [32]byte,
 	trustState := "PENDING"
 	var approvedAt *time.Time
 	var approvedBy *uuid.UUID
-	if bootstrap || s.AutoTrustDevices {
+	// Browser device enrollment has already required portal step-up. Browser
+	// authorization stays scoped to the workspace endpoints.
+	if bootstrap || s.AutoTrustDevices || input.Type == DeviceTypeWeb {
 		trustState = "TRUSTED"
 		now := time.Now().UTC()
 		approvedAt = &now
@@ -596,7 +610,7 @@ func (s *Postgres) RevokeDevice(ctx context.Context, userID, actorID, targetID u
 			SELECT p.id
 			FROM pcs p
 			WHERE $4 AND p.owner_user_id=$2
-			  AND EXISTS(SELECT 1 FROM target WHERE target.device_type IN ('ANDROID','IOS'))
+			  AND EXISTS(SELECT 1 FROM target WHERE target.device_type IN ('ANDROID','IOS','WEB'))
 		), authority AS (
 			SELECT 1
 			FROM actor
@@ -635,7 +649,7 @@ func (s *Postgres) RevokeDevice(ctx context.Context, userID, actorID, targetID u
 			device_id=$1 OR id IN (SELECT pc_id FROM device_grants WHERE device_id=$1)
 			OR ($3 AND EXISTS (
 				SELECT 1 FROM devices target
-				WHERE target.id=$1 AND target.user_id=$2 AND target.device_type IN ('ANDROID','IOS')
+				WHERE target.id=$1 AND target.user_id=$2 AND target.device_type IN ('ANDROID','IOS','WEB')
 			))
 		)`, targetID, userID, s.AutoTrustDevices); err != nil {
 		return err
@@ -1415,8 +1429,9 @@ func (s *Postgres) ListPCGrants(ctx context.Context, userID, actorID, pcID uuid.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var keyEpoch int64
+	var browserCatalogRecipients bool
 	err = tx.QueryRow(ctx, `
-		SELECT p.key_epoch
+		SELECT p.key_epoch,p.device_id=actor.id AND 'host_session_catalog_v1'=ANY(p.capabilities)
 		FROM pcs p
 		JOIN users account ON account.id=p.owner_user_id AND account.status='ACTIVE'
 		JOIN devices actor ON actor.id=$2 AND actor.user_id=$1 AND actor.trust_state='TRUSTED'
@@ -1424,7 +1439,7 @@ func (s *Postgres) ListPCGrants(ctx context.Context, userID, actorID, pcID uuid.
 		  ON manager.pc_id=p.id AND manager.device_id=actor.id
 		 AND (manager.expires_at IS NULL OR manager.expires_at>now())
 		WHERE p.id=$3 AND p.owner_user_id=$1 AND p.remote_routing_enabled
-		  AND ($4 OR p.device_id=actor.id OR manager.permission='MANAGE')`, userID, actorID, pcID, s.AutoTrustDevices).Scan(&keyEpoch)
+		  AND ($4 OR p.device_id=actor.id OR manager.permission='MANAGE')`, userID, actorID, pcID, s.AutoTrustDevices).Scan(&keyEpoch, &browserCatalogRecipients)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil, ErrDenied
 	}
@@ -1433,15 +1448,16 @@ func (s *Postgres) ListPCGrants(ctx context.Context, userID, actorID, pcID uuid.
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT d.id,d.device_type,d.name,d.signing_public_key,d.exchange_public_key,d.key_id,
-		       CASE WHEN $3 AND d.device_type IN ('ANDROID','IOS') THEN 'MANAGE' ELSE g.permission END,
-		       CASE WHEN $3 AND d.device_type IN ('ANDROID','IOS') THEN NULL ELSE g.expires_at END
+		       CASE WHEN $3 AND d.device_type IN ('ANDROID','IOS','WEB') THEN 'MANAGE' ELSE g.permission END,
+		       CASE WHEN d.device_type='WEB' OR ($3 AND d.device_type IN ('ANDROID','IOS')) THEN NULL ELSE g.expires_at END
 		FROM devices d
 		LEFT JOIN device_grants g
 		  ON g.device_id=d.id AND g.pc_id=$2
 		 AND (g.expires_at IS NULL OR g.expires_at>now())
 		WHERE d.user_id=$1 AND d.trust_state='TRUSTED'
-		  AND (($3 AND d.device_type IN ('ANDROID','IOS')) OR g.device_id IS NOT NULL)
-		ORDER BY d.created_at,d.id`, userID, pcID, s.AutoTrustDevices)
+		  AND (CASE WHEN d.device_type='WEB' THEN $3 AND $4 AND d.disabled_at IS NULL AND d.revoked_at IS NULL
+		       ELSE ($3 AND d.device_type IN ('ANDROID','IOS')) OR g.device_id IS NOT NULL END)
+		ORDER BY d.created_at,d.id`, userID, pcID, s.AutoTrustDevices, browserCatalogRecipients)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1480,7 +1496,7 @@ func (s *Postgres) SessionRoute(ctx context.Context, userID, deviceID, sessionID
 		-- Treat same-account devices as full MANAGE participants so clients do
 		-- not need a separate grant/pairing step. Explicit legacy grants still
 		-- retain their VIEW/CONTROL/MANAGE semantics when AutoTrustDevices is off.
-		SELECT CASE WHEN p.device_id=actor.id THEN 'MANAGE' WHEN $4 THEN 'MANAGE' ELSE g.permission END,
+		SELECT CASE WHEN p.device_id=actor.id OR $4 THEN 'MANAGE' ELSE g.permission END,
 		       p.device_id,
 		       CASE WHEN $4 THEN NULL ELSE g.expires_at END
 		FROM sessions s
@@ -1492,7 +1508,9 @@ func (s *Postgres) SessionRoute(ctx context.Context, userID, deviceID, sessionID
 		  AND actor.disabled_at IS NULL AND actor.revoked_at IS NULL
 		LEFT JOIN device_grants g ON g.pc_id=p.id AND g.device_id=actor.id AND (g.expires_at IS NULL OR g.expires_at>now())
 		WHERE s.id=$1 AND p.owner_user_id=$3 AND p.remote_routing_enabled AND s.deleted_at IS NULL
-		  AND ($4 OR p.device_id=actor.id OR g.device_id IS NOT NULL)`, sessionID, deviceID, userID, s.AutoTrustDevices).
+		  AND CASE WHEN actor.device_type='WEB' THEN $5 AND $4 AND s.state<>'DELETED' AND 'host_session_catalog_v1'=ANY(p.capabilities)
+		           ELSE $4 OR p.device_id=actor.id OR g.device_id IS NOT NULL END`,
+		sessionID, deviceID, userID, s.AutoTrustDevices, workspaceTerminalRoute(ctx)).
 		Scan(&result.Permission, &result.PCDeviceID, &result.GrantExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SessionRouteAuthorization{}, ErrDenied

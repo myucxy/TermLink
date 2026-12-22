@@ -541,6 +541,10 @@ func runProduction() error {
 		identityProfiles = embeddedIdentity.Accounts()
 		identityMFAStatus = embeddedIdentity.Accounts()
 	}
+	workspaceTerminalCore, err := webportal.LoadWorkspaceTerminalCore(os.Getenv("TERMLINK_WORKSPACE_CORE_WASM"), os.Getenv("TERMLINK_WORKSPACE_CORE_SHA256"))
+	if err != nil {
+		return fmt.Errorf("initialize workspace terminal core: %w", err)
+	}
 	portal, err := webportal.New(ctx, webportal.Config{
 		PublicURL:                   cfg.PublicURL,
 		Issuer:                      cfg.OIDCIssuer,
@@ -575,14 +579,17 @@ func runProduction() error {
 			}
 			return directTickets.SetSTUNServers(servers)
 		},
-		ServiceEmail:      serviceEmail,
-		AdminRoutes:       adminRoutes,
-		IdentityProfiles:  identityProfiles,
-		IdentityMFAStatus: identityMFAStatus,
-		OIDCDiscovery:     localDiscovery,
-		OIDCHTTPClient:    localOIDCHTTPClient,
-		Repository:        repository,
-		Presence:          onlinePresence,
+		ServiceEmail:          serviceEmail,
+		AdminRoutes:           adminRoutes,
+		IdentityProfiles:      identityProfiles,
+		IdentityMFAStatus:     identityMFAStatus,
+		OIDCDiscovery:         localDiscovery,
+		OIDCHTTPClient:        localOIDCHTTPClient,
+		Repository:            repository,
+		Presence:              onlinePresence,
+		WorkspaceNonces:       coordinator,
+		WorkspaceRelay:        hub.Handler(),
+		WorkspaceTerminalCore: workspaceTerminalCore,
 		AccountStatusChanged: func(ctx context.Context, accountID uuid.UUID, status string) error {
 			return coordinator.Publish(ctx, "account-status-changed", accountID)
 		},

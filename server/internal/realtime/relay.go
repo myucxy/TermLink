@@ -391,7 +391,11 @@ func (h *Hub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "relay shutting down", http.StatusServiceUnavailable)
 		return
 	}
-	upgrader := websocket.Upgrader{Subprotocols: []string{subprotocol}, ReadBufferSize: 16 << 10, WriteBufferSize: 16 << 10, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}
+	browser := principal.Device.Type == store.DeviceTypeWeb
+	upgrader := websocket.Upgrader{Subprotocols: []string{subprotocol}, ReadBufferSize: 16 << 10, WriteBufferSize: 16 << 10, CheckOrigin: func(r *http.Request) bool {
+		// The portal has already checked exact Origin and redeemed a ticket.
+		return browser == (r.Header.Get("Origin") != "")
+	}}
 	socket, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -411,11 +415,23 @@ func (h *Hub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		closeSocket(socket, websocket.ClosePolicyViolation, "unsupported role or capabilities")
 		return
 	}
-	if hello.Role == "pc" && !store.IsPCAgentDeviceType(principal.Device.Type) || hello.Role == "android" && !store.IsMobileDeviceType(principal.Device.Type) {
+	if hello.Role == "pc" && !store.IsPCAgentDeviceType(principal.Device.Type) || hello.Role == "android" && !browser && !store.IsMobileDeviceType(principal.Device.Type) {
 		closeSocket(socket, websocket.ClosePolicyViolation, "role does not match device")
 		return
 	}
 	negotiated := h.negotiatedCapabilities(hello.Capabilities)
+	if browser {
+		workspaceEnabled := time.Now().Before(principal.BrowserTerminalExpires)
+		negotiated = slices.DeleteFunc(negotiated, func(capability string) bool {
+			if slices.Contains(requiredCapabilities, capability) || capability == "host_session_catalog_v1" {
+				return false
+			}
+			return !workspaceEnabled || !slices.Contains([]string{
+				"host_session_cleanup_v1", "ai_agent_v1",
+				"host_history_v1", "terminal_attach_v1", "terminal_snapshot_v2",
+			}, capability)
+		})
+	}
 	connection := &peer{hub: h, socket: socket, principal: principal, role: hello.Role, presenceID: uuid.New(), send: make(chan []byte, peerQueueFrames), controlSend: make(chan []byte, 4), done: make(chan struct{}), subscriptions: map[uuid.UUID]bool{}, subscriptionRoutes: map[uuid.UUID]cachedSessionRoute{}, subscriptionFrames: map[uuid.UUID][]byte{}, subscriptionACKs: map[uuid.UUID]uint64{}, subscriptionControls: map[uuid.UUID]retainedSubscriberControl{}, controlPolicies: map[uuid.UUID]cachedControlPolicy{}, lastSequences: map[uuid.UUID]uint64{}, pcReplayRoutes: map[pcRouteKey]*pcReplayRoute{}, capabilities: capabilitySet(negotiated)}
 	if !h.add(connection) {
 		closeSocket(socket, websocket.CloseTryAgainLater, "relay shutting down")
@@ -447,9 +463,23 @@ func (h *Hub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	connection.refreshPresence()
-	_ = socket.SetReadDeadline(time.Now().Add(pongTimeout))
+	var browserDeadline time.Time
+	if browser {
+		browserDeadline = time.Now().Add(30 * time.Second)
+		if connection.browserTerminalEnabled() {
+			browserDeadline = principal.BrowserTerminalExpires
+		}
+	}
+	readDeadline := func() time.Time {
+		deadline := time.Now().Add(pongTimeout)
+		if !browserDeadline.IsZero() && browserDeadline.Before(deadline) {
+			return browserDeadline
+		}
+		return deadline
+	}
+	_ = socket.SetReadDeadline(readDeadline())
 	socket.SetPongHandler(func(string) error {
-		if err := socket.SetReadDeadline(time.Now().Add(pongTimeout)); err != nil {
+		if err := socket.SetReadDeadline(readDeadline()); err != nil {
 			return err
 		}
 		// Presence represents a live round trip from the peer, not merely the
@@ -599,6 +629,10 @@ func (p *peer) readLoop() {
 			p.rejectApplicationFrame("direction_rejected", len(frame))
 			continue
 		}
+		if p.principal.Device.Type == store.DeviceTypeWeb && !p.allowedBrowserMessage(envelope.MessageType) {
+			p.rejectApplicationFrame("browser_message_rejected", len(frame))
+			continue
+		}
 		if !allowedMessage(p.role, envelope.MessageType) || !validEnvelopeACK(envelope) {
 			p.rejectApplicationFrame("message_or_ack_rejected", len(frame))
 			continue
@@ -682,6 +716,39 @@ func (p *peer) handleLivenessControl(frame []byte) bool {
 	}
 	encoded, err := json.Marshal(livenessControl{Type: "pong", ProbeID: control.ProbeID})
 	return err == nil && p.enqueueControl(encoded)
+}
+
+func (p *peer) browserTerminalEnabled() bool {
+	return p.principal.Device.Type == store.DeviceTypeWeb && time.Now().Before(p.principal.BrowserTerminalExpires) &&
+		(p.capabilities["host_history_v1"] && p.capabilities["terminal_attach_v1"] ||
+			p.capabilities["ai_agent_v1"] || p.capabilities["host_session_cleanup_v1"])
+}
+
+func (p *peer) allowedBrowserMessage(messageType realtimewire.MessageType) bool {
+	workspaceActive := p.principal.Device.Type == store.DeviceTypeWeb && time.Now().Before(p.principal.BrowserTerminalExpires)
+	switch messageType {
+	case realtimewire.SessionCatalogRequest, realtimewire.Heartbeat, realtimewire.Goodbye:
+		return true
+	case realtimewire.AiAgentRequest:
+		return workspaceActive && p.capabilities["ai_agent_v1"]
+	case realtimewire.SessionCleanupRequest:
+		return workspaceActive && p.capabilities["host_session_cleanup_v1"]
+	case realtimewire.HostHistoryRequest, realtimewire.HostHistoryControl:
+		return workspaceActive && p.capabilities["host_history_v1"]
+	case realtimewire.Subscribe, realtimewire.Unsubscribe, realtimewire.OutputACK, realtimewire.FlowControl,
+		realtimewire.InputEvent, realtimewire.ResizeRequest, realtimewire.LeaseRequest,
+		realtimewire.SessionTerminateRequest:
+		return workspaceActive && p.capabilities["terminal_attach_v1"]
+	default:
+		return false
+	}
+}
+
+func (p *peer) sessionRouteContext(ctx context.Context) context.Context {
+	if p.browserTerminalEnabled() {
+		return store.WithWorkspaceTerminalRoute(ctx)
+	}
+	return ctx
 }
 
 func allowedMessage(role string, messageType realtimewire.MessageType) bool {
@@ -891,11 +958,30 @@ func (state *pcReplayRoute) commit(commit pcSequenceCommit) {
 }
 
 func (p *peer) pcReplayRoute(key pcRouteKey) *pcReplayRoute {
+	return p.pcReplayRouteWithHubLock(key, false)
+}
+
+func (p *peer) pcReplayRouteWithHubLock(key pcRouteKey, hubLocked bool) *pcReplayRoute {
 	if p.pcReplayRoutes == nil {
 		p.pcReplayRoutes = map[pcRouteKey]*pcReplayRoute{}
 	}
 	state := p.pcReplayRoutes[key]
 	if state == nil {
+		if len(p.pcReplayRoutes) >= maxPCReplayRoutesPerPeer && p.hub != nil {
+			// Evict stale replay routes whose subscribers are no longer active
+			// before enforcing the per-peer memory cap (lock order: pcReplayMu -> hub.mu).
+			if !hubLocked {
+				p.hub.mu.RLock()
+			}
+			for existingKey := range p.pcReplayRoutes {
+				if p.hub.subscriptions[existingKey.sessionID][existingKey.recipientID] == nil {
+					delete(p.pcReplayRoutes, existingKey)
+				}
+			}
+			if !hubLocked {
+				p.hub.mu.RUnlock()
+			}
+		}
 		if len(p.pcReplayRoutes) >= maxPCReplayRoutesPerPeer {
 			// Authenticated-peer memory guard, mirrored from the session
 			// sequence budget: unbounded (session, recipient) routes would let
@@ -916,21 +1002,28 @@ func (state *pcReplayRoute) remember(sequence uint64, digest [32]byte) {
 	}
 	state.digests[sequence] = digest
 	state.order = append(state.order, sequence)
-	for len(state.order) > maxPCReplayFrames {
-		oldest := state.order[0]
-		state.order = state.order[1:]
-		delete(state.digests, oldest)
+	if len(state.order) > maxPCReplayFrames {
+		excess := len(state.order) - maxPCReplayFrames
+		for _, oldest := range state.order[:excess] {
+			delete(state.digests, oldest)
+		}
+		copy(state.order, state.order[excess:])
+		state.order = state.order[:maxPCReplayFrames]
 	}
 }
 
 func (p *peer) beginPCReplayEpoch(sessionID, recipientID uuid.UUID, ack uint64) {
 	p.pcReplayMu.Lock()
 	defer p.pcReplayMu.Unlock()
-	p.beginPCReplayEpochLocked(sessionID, recipientID, ack)
+	p.beginPCReplayEpochWithHubLock(sessionID, recipientID, ack, false)
 }
 
 func (p *peer) beginPCReplayEpochLocked(sessionID, recipientID uuid.UUID, ack uint64) {
-	state := p.pcReplayRoute(pcRouteKey{sessionID: sessionID, recipientID: recipientID})
+	p.beginPCReplayEpochWithHubLock(sessionID, recipientID, ack, true)
+}
+
+func (p *peer) beginPCReplayEpochWithHubLock(sessionID, recipientID uuid.UUID, ack uint64, hubLocked bool) {
+	state := p.pcReplayRouteWithHubLock(pcRouteKey{sessionID: sessionID, recipientID: recipientID}, hubLocked)
 	if state == nil {
 		return
 	}
@@ -949,15 +1042,18 @@ func (p *peer) beginPCReplayEpochLocked(sessionID, recipientID uuid.UUID, ack ui
 // advancePCVisibleACKLocked applies a live cumulative Android ACK to the
 // current PC generation without opening a replay epoch. A live ACK may lag
 // output that is already in flight, so only a cursor beyond the Relay's known
-// high-water advances the fence. Replay epochs are created exclusively by a
-// SUBSCRIBE or replacement-PC restoration boundary.
+// high-water advances the fence. A snapshot commit covering the full target
+// completes an existing replay epoch without opening a new one.
 func (p *peer) advancePCVisibleACKLocked(sessionID, recipientID uuid.UUID, ack uint64) {
-	state := p.pcReplayRoute(pcRouteKey{sessionID: sessionID, recipientID: recipientID})
+	state := p.pcReplayRouteWithHubLock(pcRouteKey{sessionID: sessionID, recipientID: recipientID}, true)
 	if state == nil {
 		return
 	}
 	if ack > state.highWater {
 		state.highWater = ack
+	}
+	if state.epoch != nil && ack >= state.epoch.target {
+		state.epoch = nil
 	}
 }
 
@@ -997,7 +1093,7 @@ func (p *peer) route(envelope realtimewire.Envelope, sessionID uuid.UUID, frame 
 		if p.hub.subscriptionACKRegresses(p, sessionID, envelope.ACK) {
 			return denyRoute("cumulative_ack_regressed", errCumulativeACKRegressed)
 		}
-		route, err = p.hub.store.SessionRoute(ctx, p.principal.UserID, p.principal.Device.ID, sessionID)
+		route, err = p.hub.store.SessionRoute(p.sessionRouteContext(ctx), p.principal.UserID, p.principal.Device.ID, sessionID)
 		if err != nil {
 			return denyRoute("subscription_authority_lookup", err)
 		}
@@ -1144,7 +1240,7 @@ func (p *peer) authorizedSubscriptionRoute(ctx context.Context, sessionID uuid.U
 	if routeAuthorizationLive(cached.authorization, now) && now.Before(cached.validUntil) {
 		return cached.authorization, nil
 	}
-	route, err := p.hub.store.SessionRoute(ctx, p.principal.UserID, p.principal.Device.ID, sessionID)
+	route, err := p.hub.store.SessionRoute(p.sessionRouteContext(ctx), p.principal.UserID, p.principal.Device.ID, sessionID)
 	if err != nil {
 		if errors.Is(err, store.ErrDenied) || errors.Is(err, store.ErrNotFound) {
 			p.invalidateSubscription(ctx, sessionID)
@@ -1930,6 +2026,7 @@ func (p *peer) releaseQueueBytes(size int64) {
 func (p *peer) writeLoop() {
 	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
+	var refreshing atomic.Bool
 	for {
 		select {
 		case control := <-p.controlSend:
@@ -1946,7 +2043,14 @@ func (p *peer) writeLoop() {
 				return
 			}
 		case <-ticker.C:
-			p.refreshSubscriptions()
+			// Run subscription/lease store refreshes off writeLoop so slow
+			// PostgreSQL/Valkey I/O never stalls outbound frame draining or pings.
+			if refreshing.CompareAndSwap(false, true) {
+				go func() {
+					defer refreshing.Store(false)
+					p.refreshSubscriptions()
+				}()
+			}
 			_ = p.socket.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := p.socket.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
 				p.close(websocket.CloseAbnormalClosure, "ping failed")
@@ -1973,6 +2077,7 @@ func (p *peer) refreshSubscriptions() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	ctx = p.sessionRouteContext(ctx)
 	if batchStore, ok := p.hub.store.(batchRouteAuthorityStore); ok {
 		p.refreshSubscriptionsBatched(ctx, batchStore, sessions)
 		return
@@ -2166,12 +2271,17 @@ func (h *Hub) Close(ctx context.Context) error {
 	for _, p := range peers {
 		p.close(websocket.CloseGoingAway, "relay shutting down")
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-		return nil
+	for _, p := range peers {
+		if p.done == nil {
+			continue
+		}
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	return nil
 }
 func shortID(id uuid.UUID) string { return fmt.Sprintf("%x", id[:4]) }
 

@@ -107,14 +107,43 @@ func (s *Postgres) sessionDeviceAuthority(ctx context.Context, userID, androidID
 	var deviceID uuid.UUID
 	err := s.Pool.QueryRow(ctx, `SELECT p.device_id FROM pcs p
 		JOIN users u ON u.id=p.owner_user_id AND u.status='ACTIVE'
-		JOIN devices a ON a.id=$2 AND a.user_id=$1 AND a.trust_state='TRUSTED' AND a.disabled_at IS NULL AND a.revoked_at IS NULL AND a.device_type IN ('ANDROID','IOS')
+		JOIN devices a ON a.id=$2 AND a.user_id=$1 AND a.trust_state='TRUSTED' AND a.disabled_at IS NULL AND a.revoked_at IS NULL
+		 AND (a.device_type IN ('ANDROID','IOS') OR (a.device_type='WEB' AND $4 AND (NOT $5 OR $6) AND 'host_session_catalog_v1'=ANY(p.capabilities)))
 		JOIN devices d ON d.id=p.device_id AND d.user_id=$1 AND d.trust_state='TRUSTED' AND d.disabled_at IS NULL AND d.revoked_at IS NULL AND d.device_type IN ('WINDOWS_PC','PC_AGENT')
 		WHERE p.id=$3 AND p.owner_user_id=$1 AND p.remote_routing_enabled AND
 		($4 OR EXISTS(SELECT 1 FROM device_grants g WHERE g.pc_id=p.id AND g.device_id=a.id
 		AND g.permission IN ('VIEW','CONTROL','MANAGE') AND (NOT $5 OR g.permission='MANAGE')
-		AND (g.expires_at IS NULL OR g.expires_at>now())))`, userID, androidID, pcID, s.AutoTrustDevices, manage).Scan(&deviceID)
+		AND (g.expires_at IS NULL OR g.expires_at>now())))`, userID, androidID, pcID, s.AutoTrustDevices, manage, workspaceTerminalRoute(ctx)).Scan(&deviceID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, ErrDenied
 	}
 	return deviceID, err
+}
+
+// WorkspaceCatalogHost publishes only the public key and epoch used by a
+// trusted browser to initiate an encrypted catalog request for its own PC.
+type WorkspaceCatalogHost struct {
+	DeviceID          uuid.UUID `json:"device_id"`
+	ExchangePublicKey []byte    `json:"exchange_public_key"`
+	KeyEpoch          int64     `json:"key_epoch,string"`
+}
+
+func (s *Postgres) WorkspaceCatalogHost(ctx context.Context, userID, browserID, pcID uuid.UUID) (WorkspaceCatalogHost, error) {
+	if !s.AutoTrustDevices {
+		return WorkspaceCatalogHost{}, ErrDenied
+	}
+	var host WorkspaceCatalogHost
+	err := s.Pool.QueryRow(ctx, `SELECT p.device_id,d.exchange_public_key,p.key_epoch FROM pcs p
+		JOIN users u ON u.id=p.owner_user_id AND u.status='ACTIVE'
+		JOIN devices a ON a.id=$2 AND a.user_id=$1 AND a.device_type='WEB'
+		 AND a.trust_state='TRUSTED' AND a.disabled_at IS NULL AND a.revoked_at IS NULL
+		JOIN devices d ON d.id=p.device_id AND d.user_id=$1 AND d.device_type IN ('WINDOWS_PC','PC_AGENT')
+		 AND d.trust_state='TRUSTED' AND d.disabled_at IS NULL AND d.revoked_at IS NULL
+		WHERE p.id=$3 AND p.owner_user_id=$1 AND p.remote_routing_enabled
+		 AND 'host_session_catalog_v1'=ANY(p.capabilities)`, userID, browserID, pcID).
+		Scan(&host.DeviceID, &host.ExchangePublicKey, &host.KeyEpoch)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (host.KeyEpoch < 1 || len(host.ExchangePublicKey) != 32)) {
+		return WorkspaceCatalogHost{}, ErrDenied
+	}
+	return host, err
 }

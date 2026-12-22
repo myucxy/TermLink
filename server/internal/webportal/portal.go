@@ -29,6 +29,7 @@ import (
 	"github.com/termlink/termlink/server/internal/adminroute"
 	"github.com/termlink/termlink/server/internal/auth"
 	"github.com/termlink/termlink/server/internal/buildinfo"
+	"github.com/termlink/termlink/server/internal/clientaddress"
 	"github.com/termlink/termlink/server/internal/humanverification"
 	"github.com/termlink/termlink/server/internal/localnet"
 	"github.com/termlink/termlink/server/internal/presence"
@@ -55,7 +56,7 @@ const (
 	themeQueryParameter = "termlink_theme"
 )
 
-//go:embed assets/*.html assets/*.css assets/*.js assets/*.svg
+//go:embed assets/*.html assets/*.css assets/*.js assets/*.mjs assets/*.svg
 var portalAssets embed.FS
 
 // Config contains only the public OIDC metadata and the server-held cookie key.
@@ -97,6 +98,9 @@ type Config struct {
 	IdentityMFAStatus      identityMFAStatusService
 	Repository             portalRepository
 	Presence               *presence.Registry
+	WorkspaceNonces        auth.NonceConsumer
+	WorkspaceRelay         http.Handler
+	WorkspaceTerminalCore  []byte
 	AccountStatusChanged   func(context.Context, uuid.UUID, string) error
 	Clock                  func() time.Time
 }
@@ -237,27 +241,28 @@ type cookieCodec struct {
 
 // Portal is the production web handler.
 type Portal struct {
-	config             Config
-	publicOrigin       *url.URL
-	identityURL        string
-	flow               oidcFlow
-	oauthCodec         cookieCodec
-	sessionCodec       cookieCodec
-	templates          *template.Template
-	styles             []byte
-	identityStyles     []byte
-	adminStyles        []byte
-	portalStyles       []byte
-	publicStyles       []byte
-	themeInit          []byte
-	themeScript        []byte
-	registerScript     []byte
-	registrationScript []byte
-	appIcon            []byte
-	favicon            []byte
-	releaseSource      PublicReleaseSource
-	releaseCache       *publicReleaseCache
-	systemVersions     *SystemVersionsService
+	config              Config
+	publicOrigin        *url.URL
+	identityURL         string
+	flow                oidcFlow
+	oauthCodec          cookieCodec
+	sessionCodec        cookieCodec
+	workspaceRelayCodec cookieCodec
+	templates           *template.Template
+	styles              []byte
+	identityStyles      []byte
+	adminStyles         []byte
+	portalStyles        []byte
+	publicStyles        []byte
+	themeInit           []byte
+	themeScript         []byte
+	registerScript      []byte
+	registrationScript  []byte
+	appIcon             []byte
+	favicon             []byte
+	releaseSource       PublicReleaseSource
+	releaseCache        *publicReleaseCache
+	systemVersions      *SystemVersionsService
 }
 
 type productionOIDCFlow struct {
@@ -475,30 +480,35 @@ func newPortal(config Config, publicOrigin *url.URL, flow oidcFlow) (*Portal, er
 	if err != nil {
 		return nil, err
 	}
+	workspaceRelayCodec, err := newCookieCodec(config.CookieKey, workspaceRelayCookie)
+	if err != nil {
+		return nil, err
+	}
 	if config.Clock == nil {
 		config.Clock = time.Now
 	}
 	return &Portal{
-		config:             config,
-		publicOrigin:       publicOrigin,
-		identityURL:        identityURL,
-		flow:               flow,
-		oauthCodec:         oauthCodec,
-		sessionCodec:       sessionCodec,
-		templates:          parsed,
-		styles:             styles,
-		identityStyles:     identityStyles,
-		adminStyles:        adminStyles,
-		portalStyles:       portalStyles,
-		publicStyles:       publicStyles,
-		themeInit:          themeInit,
-		themeScript:        themeScript,
-		registerScript:     registerScript,
-		registrationScript: registrationScript,
-		appIcon:            appIcon,
-		favicon:            favicon,
-		releaseSource:      config.ReleaseSource,
-		releaseCache:       newPublicReleaseCache(publicReleaseCacheTTL, config.Clock),
+		config:              config,
+		publicOrigin:        publicOrigin,
+		identityURL:         identityURL,
+		flow:                flow,
+		oauthCodec:          oauthCodec,
+		sessionCodec:        sessionCodec,
+		workspaceRelayCodec: workspaceRelayCodec,
+		templates:           parsed,
+		styles:              styles,
+		identityStyles:      identityStyles,
+		adminStyles:         adminStyles,
+		portalStyles:        portalStyles,
+		publicStyles:        publicStyles,
+		themeInit:           themeInit,
+		themeScript:         themeScript,
+		registerScript:      registerScript,
+		registrationScript:  registrationScript,
+		appIcon:             appIcon,
+		favicon:             favicon,
+		releaseSource:       config.ReleaseSource,
+		releaseCache:        newPublicReleaseCache(publicReleaseCacheTTL, config.Clock),
 		systemVersions: NewSystemVersionsService(SystemVersionsOptions{
 			Server: config.BuildInfo, ReleaseSource: config.ReleaseSource, Clock: config.Clock,
 		}),
@@ -657,6 +667,24 @@ func (p *Portal) Handler() http.Handler {
 	mux.HandleFunc("GET /auth/step-up/result", p.sensitiveStepUpResult)
 	mux.HandleFunc("GET /account", p.account)
 	mux.HandleFunc("GET "+workspacePath+"{$}", p.workspace)
+	mux.HandleFunc("GET /assets/workspace.mjs", p.workspaceScript("workspace.mjs"))
+	mux.HandleFunc("GET /assets/workspace-device.mjs", p.workspaceScript("workspace-device.mjs"))
+	mux.HandleFunc("GET /assets/workspace-relay.mjs", p.workspaceScript("workspace-relay.mjs"))
+	mux.HandleFunc("GET /assets/workspace-crypto.mjs", p.workspaceScript("workspace-crypto.mjs"))
+	mux.HandleFunc("GET /assets/workspace-wire.mjs", p.workspaceScript("workspace-wire.mjs"))
+	mux.HandleFunc("GET /assets/workspace-crypto-vendor-noble-ciphers.mjs", p.workspaceScript("workspace-crypto-vendor-noble-ciphers.mjs"))
+	for _, name := range []string{"workspace-live-terminal.mjs", "workspace-terminal-core.mjs", "workspace-terminal-frame.mjs", "workspace-history.mjs", "workspace-snapshot.mjs", "workspace-ai.mjs", "workspace-tabs.mjs", "workspace-relay-mux.mjs"} {
+		mux.HandleFunc("GET /assets/"+name, p.workspaceScript(name))
+	}
+	mux.HandleFunc("GET /assets/workspace-terminal-core.wasm", p.workspaceTerminalCore)
+	mux.HandleFunc("POST /app/device/register", p.registerWorkspaceDevice)
+	mux.HandleFunc("POST /app/device/status", p.workspaceDeviceStatus)
+	mux.HandleFunc("POST /app/relay/ticket", p.workspaceRelayTicket)
+	mux.HandleFunc("POST /app/pcs/{pc}/catalog-host", p.workspaceCatalogHost)
+	mux.HandleFunc("POST /app/sessions/{id}/lease", p.workspaceAcquireLease)
+	mux.HandleFunc("POST /app/sessions/{id}/lease/{leaseId}/renew", p.workspaceRenewLease)
+	mux.HandleFunc("POST /app/sessions/{id}/lease/{leaseId}/release", p.workspaceReleaseLease)
+	mux.HandleFunc("GET "+workspaceRelayPath, p.workspaceRelayConnect)
 	mux.HandleFunc("POST /account/devices/{id}/revoke", p.strongAccountAction("user.device.revoke", p.userPortalRevokeDevice))
 	mux.HandleFunc("POST /account/devices/{id}/disable", p.strongAccountAction("user.device.disable", p.userPortalDisableDevice))
 	mux.HandleFunc("POST /account/devices/{id}/delete", p.strongAccountAction("user.device.delete", p.userPortalDeleteDevice))
@@ -1598,6 +1626,9 @@ func (p *Portal) internalError(w http.ResponseWriter, err error) {
 func (p *Portal) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		policy := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+		if r.URL.Path == workspacePath && p.config.WorkspaceTerminalCore != nil {
+			policy = strings.Replace(policy, "script-src 'self';", "script-src 'self' 'wasm-unsafe-eval';", 1)
+		}
 		if r.URL.Path == "/register" {
 			humanRuntime, humanErr := p.humanVerificationRuntime(r.Context())
 			if humanErr != nil || humanRuntime.Enabled {
@@ -1685,63 +1716,15 @@ func (p *Portal) usesTrustedFormOrigin(r *http.Request) bool {
 }
 
 func (p *Portal) requestUsesConfiguredPublicHost(r *http.Request) bool {
-	if strings.EqualFold(strings.TrimSpace(r.Host), p.publicOrigin.Host) {
-		return true
-	}
-	host, ok := forwardedRequestHost(r)
-	return ok && strings.EqualFold(host, p.publicOrigin.Host)
+	return clientaddress.RequestUsesHost(r, p.publicOrigin.Host)
 }
 
 func originUsesRequestHost(value string, r *http.Request) bool {
-	origin, err := url.Parse(value)
-	if err != nil || !strings.EqualFold(origin.Scheme, "https") || origin.Host == "" || origin.User != nil ||
-		origin.RawPath != "" || (origin.Path != "" && origin.Path != "/") || origin.RawQuery != "" || origin.Fragment != "" {
-		return false
-	}
-	if strings.EqualFold(origin.Host, strings.TrimSpace(r.Host)) {
-		return true
-	}
-	host, ok := forwardedRequestHost(r)
-	return ok && strings.EqualFold(origin.Host, host)
-}
-
-func forwardedRequestHost(r *http.Request) (string, bool) {
-	values := r.Header.Values("X-Forwarded-Host")
-	if len(values) != 1 || strings.Contains(values[0], ",") {
-		return "", false
-	}
-	for _, value := range values {
-		host := strings.TrimSpace(value)
-		if host == "" || strings.ContainsAny(host, " /\\\t\r\n@") {
-			return "", false
-		}
-		return host, true
-	}
-	return "", false
+	return clientaddress.OriginUsesRequestHost(value, r)
 }
 
 func requestOrigin(r *http.Request) (string, bool) {
-	if r == nil {
-		return "", false
-	}
-	host := strings.TrimSpace(r.Host)
-	if forwarded, ok := forwardedRequestHost(r); ok {
-		host = forwarded
-	}
-	if host == "" || strings.ContainsAny(host, " /\\\t\r\n@") {
-		return "", false
-	}
-	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if proto == "" {
-		if r.TLS == nil {
-			return "", false
-		}
-		proto = "https"
-	}
-	if !strings.EqualFold(proto, "https") {
-		return "", false
-	}
-	return "https://" + host, true
+	return clientaddress.RequestHTTPSOrigin(r)
 }
 
 func sameCallbackURI(left, right string) bool {

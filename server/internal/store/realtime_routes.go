@@ -14,6 +14,18 @@ const MaxSessionRouteBatchSize = 256
 
 var ErrSessionRouteBatchTooLarge = errors.New("session route batch exceeds limit")
 
+type workspaceTerminalRouteKey struct{}
+
+// WithWorkspaceTerminalRoute scopes browser viewing authority to a verified Relay connection.
+func WithWorkspaceTerminalRoute(ctx context.Context) context.Context {
+	return context.WithValue(ctx, workspaceTerminalRouteKey{}, true)
+}
+
+func workspaceTerminalRoute(ctx context.Context) bool {
+	allowed, _ := ctx.Value(workspaceTerminalRouteKey{}).(bool)
+	return allowed
+}
+
 // SessionRoutes resolves the same authority tuple as SessionRoute for several
 // sessions owned by one account and requested by one Android device. Missing
 // map entries are authoritative denials (deleted, revoked, expired, disabled,
@@ -31,7 +43,7 @@ func (s *Postgres) SessionRoutes(ctx context.Context, userID, deviceID uuid.UUID
 		-- automatic trust grants MANAGE, while legacy explicit grants retain
 		-- VIEW/CONTROL/MANAGE and their expiry when automatic trust is disabled.
 		SELECT session.id,
-		       CASE WHEN pc.device_id=actor.id THEN 'MANAGE' WHEN $4 THEN 'MANAGE' ELSE device_grant.permission END,
+		       CASE WHEN pc.device_id=actor.id OR $4 THEN 'MANAGE' ELSE device_grant.permission END,
 		       pc.device_id,
 		       CASE WHEN $4 THEN NULL ELSE device_grant.expires_at END
 		FROM sessions session
@@ -45,8 +57,9 @@ func (s *Postgres) SessionRoutes(ctx context.Context, userID, deviceID uuid.UUID
 		  AND (device_grant.expires_at IS NULL OR device_grant.expires_at>now())
 		WHERE session.id=ANY($1::uuid[]) AND pc.owner_user_id=$3
 		  AND pc.remote_routing_enabled AND session.deleted_at IS NULL
-		  AND ($4 OR pc.device_id=actor.id OR device_grant.device_id IS NOT NULL)`,
-		sessionIDs, deviceID, userID, s.AutoTrustDevices)
+		  AND CASE WHEN actor.device_type='WEB' THEN $5 AND $4 AND session.state<>'DELETED' AND 'host_session_catalog_v1'=ANY(pc.capabilities)
+		           ELSE $4 OR pc.device_id=actor.id OR device_grant.device_id IS NOT NULL END`,
+		sessionIDs, deviceID, userID, s.AutoTrustDevices, workspaceTerminalRoute(ctx))
 	if err != nil {
 		return nil, err
 	}

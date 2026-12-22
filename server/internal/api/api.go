@@ -19,6 +19,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -685,6 +686,9 @@ func (a *API) listDevices(w http.ResponseWriter, r *http.Request) {
 	// Device list V1 predates PC_AGENT and is still consumed by released
 	// Android clients using a closed enum. Preserve that wire value during the
 	// compatibility window; platform and capability truth is exposed by /v1/pcs.
+	// Released native clients have a closed device type enum. Workspace
+	// identities are listed and managed separately in the account portal.
+	items = slices.DeleteFunc(items, func(item store.DeviceRecord) bool { return item.Type == store.DeviceTypeWeb })
 	projectDeviceTypesForV1(items)
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -1437,7 +1441,7 @@ func (a *API) listPCGrants(w http.ResponseWriter, r *http.Request) {
 	}
 	// Released Windows agents use ANDROID as the V1 mobile recipient role.
 	for index := range items {
-		if items[index].DeviceType == "IOS" {
+		if items[index].DeviceType == "IOS" || items[index].DeviceType == store.DeviceTypeWeb {
 			items[index].DeviceType = "ANDROID"
 		}
 	}
