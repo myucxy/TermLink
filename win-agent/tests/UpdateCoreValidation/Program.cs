@@ -10,6 +10,9 @@ namespace TermLink.UpdateCore.Validation
     {
         public static int Main(string[] args)
         {
+            ValidateGitHubDownloads();
+            if (args is ["--github-downloads"]) return 0;
+
             var updateId = Guid.NewGuid();
             var root = RemoteUpdateTransactionStore.CreateTransactionRoot(updateId);
             try
@@ -39,6 +42,50 @@ namespace TermLink.UpdateCore.Validation
                     Directory.Exists(resolved))
                     Directory.Delete(resolved, recursive: true);
             }
+        }
+
+        private static void ValidateGitHubDownloads()
+        {
+            const string name = "TermLink-Setup-0.3.9.139-x64.exe";
+            const string url = "https://github.com/myucxy/TermLink/releases/download/v0.3.9/" + name;
+            const string signer = "91ae60bc06d866628b8eb2c62f32bde9dab56466";
+            var setup = GitHubReleaseDownloadPolicy.ValidateSetupUrl(url, "0.3.9", 139, name, signer.ToUpperInvariant());
+            Assert(setup.AbsoluteUri == url, "The canonical GitHub Setup was rejected.");
+            AssertThrows<CryptographicException>(() => GitHubReleaseDownloadPolicy.ValidateSigner(null),
+                "A missing GitHub publisher was accepted.");
+            foreach (var version in new[] { "v0.3.9", "0.3.09", "0.3", "0.3.9.139", "0.3.9-beta", "0.3.9/" })
+                AssertThrows<InvalidDataException>(() => GitHubReleaseDownloadPolicy.SetupFileName(version, 139),
+                    "A noncanonical release version was accepted.");
+            foreach (var build in new[] { 0, 65536 })
+                AssertThrows<InvalidDataException>(() => GitHubReleaseDownloadPolicy.SetupFileName("0.3.9", build),
+                    "An out-of-range release build was accepted.");
+            foreach (var invalid in new[] { url + "?token=x", url + "#fragment", url.Replace("v0.3.9", "v0.3.8"),
+                url.Replace("myucxy", "other"), url.Replace("TermLink/", "termlink/"), url.Replace("139", "140"),
+                url.Replace("139", "%31%33%39"), url.Replace("download/", "download/x/../"), url.Replace("x64", "arm64") })
+                AssertThrows<InvalidDataException>(() =>
+                    GitHubReleaseDownloadPolicy.ValidateSetupUrl(invalid, "0.3.9", 139, name, signer),
+                    "An invalid initial GitHub URL was accepted.");
+            var api = GitHubReleaseDownloadPolicy.LatestRelease;
+            Assert(GitHubReleaseDownloadPolicy.ValidateTarget(api, allowApi: true).AbsoluteUri ==
+                "https://api.github.com/repos/myucxy/TermLink/releases/latest", "Unexpected GitHub API host.");
+            AssertThrows<InvalidDataException>(() => GitHubReleaseDownloadPolicy.ValidateTarget(api),
+                "A Setup redirect to the API was accepted.");
+            foreach (var host in new[] { "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com" })
+            {
+                var target = new Uri("https://" + host + ":443/file?sig=a%2Fb");
+                Assert(GitHubReleaseDownloadPolicy.ResolveRedirect(setup, target, 2) == target,
+                    "A signed GitHub redirect was rejected.");
+                AssertThrows<InvalidDataException>(() => GitHubReleaseDownloadPolicy.ResolveRedirect(setup, target, 3),
+                    "A fourth GitHub redirect was accepted.");
+            }
+            foreach (var invalid in new[] { "http://github.com/file", "https://github.com:8443/file",
+                "https://user@github.com/file", "https://@github.com/file", "https://github.com/file#fragment",
+                "https://github.com.example/file", "https://github.com./file", "https://uploads.github.com/file",
+                "https://raw.githubusercontent.com/file", "//outside.example/file" })
+                AssertThrows<InvalidDataException>(() => GitHubReleaseDownloadPolicy.ResolveRedirect(
+                    setup, new Uri(invalid, UriKind.RelativeOrAbsolute), 0, allowApi: true),
+                    "An unsafe redirect was accepted: " + invalid);
+            Console.WriteLine("PASS GitHub version, Setup URL, publisher and redirect policy.");
         }
 
         private static void ValidateUpdateSecurity(string root)

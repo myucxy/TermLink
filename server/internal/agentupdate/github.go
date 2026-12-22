@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,7 @@ type githubReleaseSnapshot struct {
 	release   githubRelease
 	manifest  []byte
 	metadata  []byte
+	err       error
 }
 
 type githubRelease struct {
@@ -143,7 +145,7 @@ func newGitHubReleaseCatalog(apiBaseURL, repository, windowsSignerSHA1 string, t
 		Transport: transport,
 		Timeout:   githubReleaseRequestTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= githubReleaseRedirectLimit || req.URL.Scheme != "https" || req.URL.User != nil ||
+			if len(via) > githubReleaseRedirectLimit || req.URL.Scheme != "https" || req.URL.User != nil ||
 				(req.URL.Port() != "" && req.URL.Port() != "443") || !githubRedirectHost(req.URL.Hostname()) {
 				return http.ErrUseLastResponse
 			}
@@ -188,48 +190,48 @@ func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, archi
 		!regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(manifest.Source) {
 		return Offer{}, fmt.Errorf("%w: GitHub artifact manifest identity is invalid", ErrInvalidArtifact)
 	}
-	if manifest.BuildNumber <= currentBuild {
-		return Offer{}, nil
-	}
-	setup, err := githubWindowsArtifact(manifest)
-	if err != nil {
-		return Offer{}, err
-	}
-	asset, err := c.requireAsset(release, path.Base(setup.Path))
-	if err != nil {
-		return Offer{}, err
-	}
-	digest := normalizeGitHubDigest(asset.Digest)
-	if asset.Size != setup.Size || digest != setup.SHA256 {
-		return Offer{}, fmt.Errorf("%w: GitHub Windows asset digest or size differs from its manifest", ErrInvalidArtifact)
-	}
-	apk, err := githubAndroidArtifact(manifest)
-	if err != nil {
-		return Offer{}, err
-	}
-	apkAsset, err := c.requireAsset(release, path.Base(apk.Path))
-	if err != nil {
-		return Offer{}, err
-	}
-	if apkAsset.Size != apk.Size || normalizeGitHubDigest(apkAsset.Digest) != apk.SHA256 {
-		return Offer{}, fmt.Errorf("%w: GitHub Android asset digest or size differs from its manifest", ErrInvalidArtifact)
-	}
 	var metadata githubReleaseMetadata
 	if err := decodeSingleJSON(metadataBytes, &metadata); err != nil {
 		return Offer{}, fmt.Errorf("%w: GitHub release metadata is invalid", ErrInvalidArtifact)
 	}
 	if metadata.SchemaVersion != 1 || metadata.Version != version || metadata.BuildNumber != manifest.BuildNumber ||
-		metadata.Source != manifest.Source || !containsString(metadata.ArtifactTypes, "apk") ||
-		!containsString(metadata.ArtifactTypes, "setup") ||
-		normalizeHex(metadata.Signers["android_signer_sha256"]) != DefaultGitHubAndroidSignerSHA256 ||
-		normalizeHex(metadata.Signers["windows_signer_sha1"]) != c.windowsSignerSHA1 {
+		metadata.Source != manifest.Source || normalizeHex(metadata.Signers["android_signer_sha256"]) != DefaultGitHubAndroidSignerSHA256 {
 		return Offer{}, fmt.Errorf("%w: GitHub release signer or identity policy is invalid", ErrInvalidArtifact)
 	}
-	if !metadataHasFile(metadata.Files, path.Base(setup.Path), setup.Size, setup.SHA256) {
-		return Offer{}, fmt.Errorf("%w: GitHub release metadata is not bound to the Windows asset", ErrInvalidArtifact)
+
+	// Only APK and APK+Setup are published. A missing Setup is legitimate
+	// only when both declarations agree and no installer was published.
+	hasSetup := slices.Contains(metadata.ArtifactTypes, "setup")
+	expectedCount := 1
+	if hasSetup {
+		expectedCount++
 	}
-	if !metadataHasFile(metadata.Files, path.Base(apk.Path), apk.Size, apk.SHA256) {
-		return Offer{}, fmt.Errorf("%w: GitHub release metadata is not bound to the Android asset", ErrInvalidArtifact)
+	if len(metadata.ArtifactTypes) != expectedCount || !slices.Contains(metadata.ArtifactTypes, "apk") ||
+		len(manifest.Artifacts) != expectedCount {
+		return Offer{}, fmt.Errorf("%w: GitHub client artifact types are inconsistent", ErrInvalidArtifact)
+	}
+	apk, err := githubAndroidArtifact(manifest)
+	if err != nil {
+		return Offer{}, err
+	}
+	if err := c.verifyClientArtifact(release, metadata, apk); err != nil {
+		return Offer{}, err
+	}
+	var setup githubArtifactRecord
+	if hasSetup {
+		if normalizeHex(metadata.Signers["windows_signer_sha1"]) != c.windowsSignerSHA1 {
+			return Offer{}, fmt.Errorf("%w: GitHub Windows signer is invalid", ErrInvalidArtifact)
+		}
+		setup, err = githubWindowsArtifact(manifest)
+		if err != nil {
+			return Offer{}, err
+		}
+		if err := c.verifyClientArtifact(release, metadata, setup); err != nil {
+			return Offer{}, err
+		}
+	}
+	if !matchesClientFiles(release, metadata, apk, setup) {
+		return Offer{}, fmt.Errorf("%w: GitHub release contains duplicate or undeclared client files", ErrInvalidArtifact)
 	}
 	manifestAsset, err := c.requireAsset(release, "artifact-manifest.json")
 	if err != nil {
@@ -241,6 +243,10 @@ func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, archi
 	notes := strings.TrimSpace(release.Body)
 	if len(notes) > 32*1024 || strings.IndexFunc(notes, func(r rune) bool { return r == '\u0000' }) >= 0 {
 		return Offer{}, fmt.Errorf("%w: GitHub release notes are invalid", ErrInvalidArtifact)
+	}
+	// Validate the entire release before a no-update response can allow fallback.
+	if manifest.BuildNumber <= currentBuild || (windows && !hasSetup) {
+		return Offer{}, nil
 	}
 	selected, fileType, signer := apk, "apk", DefaultGitHubAndroidSignerSHA256
 	if windows {
@@ -256,47 +262,90 @@ func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, archi
 	}, nil
 }
 
+// Source archives, checksums and macOS ZIPs may accompany the client files.
+func matchesClientFiles(release githubRelease, metadata githubReleaseMetadata, apk, setup githubArtifactRecord) bool {
+	declared := func(name string) bool {
+		switch strings.ToLower(path.Ext(name)) {
+		case ".apk":
+			return name == path.Base(apk.Path)
+		case ".exe":
+			return setup.Path != "" && name == path.Base(setup.Path)
+		default:
+			return true
+		}
+	}
+	seen := make(map[string]bool, len(metadata.Files))
+	for _, file := range metadata.Files {
+		if seen[file.Name] || !declared(file.Name) {
+			return false
+		}
+		seen[file.Name] = true
+	}
+	for _, asset := range release.Assets {
+		if !declared(asset.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *GitHubReleaseCatalog) verifyClientArtifact(release githubRelease, metadata githubReleaseMetadata, artifact githubArtifactRecord) error {
+	name := path.Base(artifact.Path)
+	asset, err := c.requireAsset(release, name)
+	if err != nil {
+		return err
+	}
+	if asset.Size != artifact.Size || normalizeGitHubDigest(asset.Digest) != artifact.SHA256 ||
+		!metadataHasFile(metadata.Files, name, artifact.Size, artifact.SHA256) {
+		return fmt.Errorf("%w: GitHub client asset differs from its manifest or release metadata", ErrInvalidArtifact)
+	}
+	return nil
+}
+
 func (c *GitHubReleaseCatalog) loadReleaseSnapshot(ctx context.Context) (githubRelease, []byte, []byte, error) {
 	if c == nil || c.client == nil || c.apiBaseURL == nil {
 		return githubRelease{}, nil, nil, ErrUnavailable
 	}
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	if time.Now().Before(c.cache.expiresAt) {
-		if c.cache.release.TagName == "" {
-			return githubRelease{}, nil, nil, ErrUnavailable
+	if !time.Now().Before(c.cache.expiresAt) {
+		snapshot, err := c.fetchReleaseSnapshot(ctx)
+		if err != nil {
+			// Negative cache hits must preserve integrity failures across platforms.
+			snapshot = githubReleaseSnapshot{expiresAt: time.Now().Add(time.Minute), err: err}
 		}
-		return c.cache.release, c.cache.manifest, c.cache.metadata, nil
+		c.cache = snapshot
 	}
-	// Limit retries for unavailable or ineligible upstream releases.
-	c.cache = githubReleaseSnapshot{expiresAt: time.Now().Add(time.Minute)}
+	return c.cache.release, c.cache.manifest, c.cache.metadata, c.cache.err
+}
+
+func (c *GitHubReleaseCatalog) fetchReleaseSnapshot(ctx context.Context) (githubReleaseSnapshot, error) {
 	release, err := c.fetchLatestRelease(ctx)
 	if err != nil {
-		return githubRelease{}, nil, nil, err
+		return githubReleaseSnapshot{}, err
 	}
 	manifestAsset, err := c.requireAsset(release, "artifact-manifest.json")
 	if err != nil {
-		return githubRelease{}, nil, nil, err
+		return githubReleaseSnapshot{}, err
 	}
 	metadataAsset, err := c.requireAsset(release, "github-release.json")
 	if err != nil {
-		return githubRelease{}, nil, nil, err
+		return githubReleaseSnapshot{}, err
 	}
 	manifest, err := c.fetchAsset(ctx, manifestAsset)
 	if err != nil {
-		return githubRelease{}, nil, nil, err
+		return githubReleaseSnapshot{}, err
 	}
 	metadata, err := c.fetchAsset(ctx, metadataAsset)
 	if err != nil {
-		return githubRelease{}, nil, nil, err
+		return githubReleaseSnapshot{}, err
 	}
-	c.cache = githubReleaseSnapshot{
+	return githubReleaseSnapshot{
 		expiresAt: time.Now().Add(githubReleaseCacheTTL),
 		release:   release,
-		manifest:  append([]byte(nil), manifest...),
-		metadata:  append([]byte(nil), metadata...),
-	}
-	return release, manifest, metadata, nil
+		manifest:  manifest,
+		metadata:  metadata,
+	}, nil
 }
 
 // FallbackCatalog prefers a suitable GitHub release, but keeps already
@@ -309,23 +358,7 @@ type FallbackCatalog struct {
 }
 
 func (c *FallbackCatalog) LatestWindowsStable(ctx context.Context, currentBuild int64) (Offer, error) {
-	if c == nil {
-		return Offer{}, ErrUnavailable
-	}
-	var primary Offer
-	var primaryErr error
-	if c.Primary != nil {
-		primary, primaryErr = c.Primary.LatestStable(ctx, "windows", "x64", currentBuild)
-	}
-	if primaryErr == nil && primary.Available && primary.Build > currentBuild {
-		return primary, nil
-	}
-	var legacy Offer
-	var legacyErr error
-	if c.Legacy != nil {
-		legacy, legacyErr = c.Legacy.LatestWindowsStable(ctx, currentBuild)
-	}
-	return chooseFallbackOffer(currentBuild, primaryErr, legacy, legacyErr)
+	return c.LatestStable(ctx, "windows", "x64", currentBuild)
 }
 
 func (c *FallbackCatalog) LatestStable(ctx context.Context, platform, architecture string, currentBuild int64) (Offer, error) {
@@ -336,6 +369,9 @@ func (c *FallbackCatalog) LatestStable(ctx context.Context, platform, architectu
 	var primaryErr error
 	if c.Primary != nil {
 		primary, primaryErr = c.Primary.LatestStable(ctx, platform, architecture, currentBuild)
+	}
+	if !canFallback(primaryErr) {
+		return Offer{}, primaryErr
 	}
 	if primaryErr == nil && primary.Available && primary.Build > currentBuild {
 		return primary, nil
@@ -350,7 +386,17 @@ func (c *FallbackCatalog) LatestStable(ctx context.Context, platform, architectu
 	return chooseFallbackOffer(currentBuild, primaryErr, legacy, legacyErr)
 }
 
+func canFallback(err error) bool {
+	return err == nil || (errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrInvalidArtifact))
+}
+
 func chooseFallbackOffer(currentBuild int64, primaryErr error, legacy Offer, legacyErr error) (Offer, error) {
+	if !canFallback(primaryErr) {
+		return Offer{}, primaryErr
+	}
+	if errors.Is(legacyErr, ErrInvalidArtifact) {
+		return Offer{}, legacyErr
+	}
 	if legacyErr == nil && legacy.Available && legacy.Build > currentBuild {
 		return legacy, nil
 	}
@@ -409,6 +455,9 @@ func (c *GitHubReleaseCatalog) requireAsset(release githubRelease, name string) 
 }
 
 func (c *GitHubReleaseCatalog) fetchAsset(ctx context.Context, asset githubAsset) ([]byte, error) {
+	if asset.Size < 1 || asset.Size > githubReleaseAssetMetadataLimit {
+		return nil, fmt.Errorf("%w: GitHub release metadata size is invalid", ErrInvalidArtifact)
+	}
 	endpoint := *c.apiBaseURL
 	endpoint.Path = "/repos/" + c.repository + "/releases/assets/" + strconv.FormatInt(asset.ID, 10)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
@@ -426,9 +475,12 @@ func (c *GitHubReleaseCatalog) fetchAsset(ctx context.Context, asset githubAsset
 	if response.StatusCode != http.StatusOK {
 		return nil, ErrUnavailable
 	}
-	body, err := readGitHubBounded(response.Body, githubReleaseAssetMetadataLimit)
-	if err != nil {
+	body, err := io.ReadAll(io.LimitReader(response.Body, asset.Size+1))
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, ErrUnavailable
+	}
+	if err != nil || int64(len(body)) != asset.Size {
+		return nil, fmt.Errorf("%w: GitHub release metadata size changed", ErrInvalidArtifact)
 	}
 	digest := sha256.Sum256(body)
 	if hex.EncodeToString(digest[:]) != normalizeGitHubDigest(asset.Digest) {
@@ -482,12 +534,17 @@ func githubAndroidArtifact(manifest githubArtifactManifest) (githubArtifactRecor
 }
 
 func metadataHasFile(files []githubReleaseMetadataFile, name string, size int64, digest string) bool {
+	found := false
 	for _, file := range files {
-		if file.Name == name && file.Size == size && strings.EqualFold(file.SHA256, digest) {
-			return true
+		if file.Name != name {
+			continue
 		}
+		if found || file.Size != size || !strings.EqualFold(file.SHA256, digest) {
+			return false
+		}
+		found = true
 	}
-	return false
+	return found
 }
 
 func decodeSingleJSON(body []byte, target any) error {
@@ -563,13 +620,4 @@ func mustDecodeSHA256(value string) [32]byte {
 
 func stringPointer(value string) *string {
 	return &value
-}
-
-func containsString(values []string, expected string) bool {
-	for _, value := range values {
-		if value == expected {
-			return true
-		}
-	}
-	return false
 }

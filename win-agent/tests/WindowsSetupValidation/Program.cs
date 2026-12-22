@@ -423,8 +423,8 @@ namespace TermLink.Setup.Validation
             var root = Path.Combine(temporaryRoot, "startup commands", "TermLink");
             var localData = Path.Combine(temporaryRoot, "startup local data");
             var commands = Installer.CreateStartupCommands(root, localData);
-            Assert(commands.Tray == "\"" + Path.Combine(root, "TermLink.exe") + "\"",
-                "The UI startup command changed unexpectedly.");
+            Assert(commands.Tray == "\"" + Path.Combine(root, "TermLink.exe") + "\" --start-hidden",
+                "The UI startup command must start hidden in the tray at sign-in.");
             Assert(commands.Agent.StartsWith(
                     "\"" + Path.Combine(root, "TermLink.Agent.exe") +
                         "\" --registry --control-pipe termlink-agent-control-v2-",

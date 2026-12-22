@@ -19,7 +19,9 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
 {
     private const long MaximumUpdateResultBytes = 64 * 1024;
     private const long MaximumUpdateResponseBytes = 256 * 1024;
-    private const long MaximumUpdateArtifactBytes = 2L * 1024 * 1024 * 1024;
+    private const long MaximumGitHubReleaseResponseBytes = 512 * 1024;
+    private const long MaximumGitHubMetadataBytes = 2 * 1024 * 1024;
+    internal const long MaximumUpdateArtifactBytes = 2L * 1024 * 1024 * 1024;
     private const string PublicAppShipBaseUrl = "https://appship.kget.cc:8910";
     private static readonly HttpClient UpdateClient = new(
         new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(30) };
@@ -166,18 +168,80 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
             download.AbsoluteUri, size.Value, sha256!, signer!);
     }
 
-    private async Task<UpdateCandidate> FetchUpdateAsync(CancellationToken cancellationToken)
+    private Task<UpdateCandidate> FetchUpdateAsync(CancellationToken cancellationToken) =>
+        FetchFromSourcesAsync(UpdateClient, Environment.GetEnvironmentVariable("TERMLINK_APPSHIP_BASE_URL"),
+            Metadata("TermLinkUpdateApplicationSlug", "termlink-win64"), Metadata("TermLinkUpdateChannel", "stable"),
+            CurrentBuild(), cancellationToken);
+
+    internal static async Task<UpdateCandidate> FetchFromSourcesAsync(HttpClient client, string? appShipOverride,
+        string slug, string channel, long currentBuild, CancellationToken cancellationToken)
     {
-        var endpoint = new Uri(HttpsUri(ConfiguredAppShipBaseUrl()),
-            $"api/v1/apps/{Metadata("TermLinkUpdateApplicationSlug", "termlink-win64")}/updates" +
-            $"?platform=windows&arch=x64&channel={Metadata("TermLinkUpdateChannel", "stable")}" +
-            $"&build={CurrentBuild()}");
-        using var response = await SendWithRedirectsAsync(endpoint, cancellationToken).ConfigureAwait(false);
+        if (appShipOverride is null && slug == "termlink-win64" && channel == "stable")
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            try
+            {
+                var candidate = await FetchGitHubAsync(client, currentBuild, timeout.Token).ConfigureAwait(false);
+                if (candidate != null) return candidate;
+            }
+            // Only discovery availability failures allow fallback. Validation and installation
+            // never retry through a different provider.
+            catch (HttpRequestException error) when (IsUnavailable(error)) { }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeout.IsCancellationRequested) { }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var baseUrl = HttpsUri(appShipOverride ?? PublicAppShipBaseUrl);
+        if (baseUrl.Query.Length != 0 || baseUrl.Fragment.Length != 0 || !baseUrl.IsWellFormedOriginalString() ||
+            baseUrl.GetLeftPart(UriPartial.Authority).Contains('@'))
+            throw new InvalidDataException("AppShip HTTPS URL 无效。");
+        var endpoint = new Uri(new Uri(baseUrl.AbsoluteUri.TrimEnd('/') + "/"),
+            $"api/v1/apps/{slug}/updates?platform=windows&arch=x64&channel={channel}&build={currentBuild}");
+        using var response = await SendWithRedirectsAsync(client, endpoint, UpdateSource.AppShip, cancellationToken)
+            .ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException($"更新服务返回 HTTP {(int)response.StatusCode}。");
         var json = Encoding.UTF8.GetString(await ReadBoundedAsync(
             response, MaximumUpdateResponseBytes, cancellationToken).ConfigureAwait(false));
-        return ParseAppShipUpdate(json, CurrentBuild());
+        return ParseAppShipUpdate(json, currentBuild);
+    }
+
+    private static bool IsUnavailable(HttpRequestException error)
+    {
+        if (error.GetBaseException() is InvalidDataException or CryptographicException) return false;
+        if (error.StatusCode is { } status)
+            return status is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout ||
+                (int)status >= 500;
+        return error.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or
+            HttpRequestError.ProxyTunnelError or HttpRequestError.ResponseEnded or HttpRequestError.Unknown;
+    }
+
+    private static async Task<UpdateCandidate?> FetchGitHubAsync(HttpClient client, long currentBuild, CancellationToken token)
+    {
+        using var response = await SendWithRedirectsAsync(client, GitHubReleaseDownloadPolicy.LatestRelease,
+            UpdateSource.GitHub, token, allowApi: true).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        var release = GitHubReleaseUpdateProtocol.ParseRelease(
+            await ReadBoundedAsync(response, MaximumGitHubReleaseResponseBytes, token).ConfigureAwait(false));
+        var manifest = GitHubReleaseUpdateProtocol.ParseManifest(release,
+            await ReadAssetAsync(GitHubReleaseUpdateProtocol.ManifestName).ConfigureAwait(false));
+        var metadata = await ReadAssetAsync(GitHubReleaseUpdateProtocol.MetadataName).ConfigureAwait(false);
+        return GitHubReleaseUpdateProtocol.ParseUpdate(manifest, metadata, currentBuild);
+
+        async Task<byte[]> ReadAssetAsync(string name)
+        {
+            var asset = release.Assets[name];
+            if (asset.Size > MaximumGitHubMetadataBytes)
+                throw new InvalidDataException("GitHub manifest exceeds the size limit.");
+            using var result = await SendWithRedirectsAsync(client, asset.Url, UpdateSource.GitHub, token)
+                .ConfigureAwait(false);
+            if (result.StatusCode == HttpStatusCode.NotFound)
+                throw new InvalidDataException("A declared GitHub manifest is missing.");
+            result.EnsureSuccessStatusCode();
+            return await ReadBoundedAsync(result, asset.Size, token).ConfigureAwait(false);
+        }
     }
 
     private async Task<string> DownloadAndVerifyUpdateAsync(
@@ -185,10 +249,17 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         IProgress<DesktopUpdateProgress>? progress,
         CancellationToken cancellationToken)
     {
+        var github = update.Source == UpdateSource.GitHub;
+        var filename = github
+            ? GitHubReleaseDownloadPolicy.SetupFileName(update.Status.VersionName!, update.Status.BuildNumber ?? 0)
+            : $"TermLink-Setup-{update.Status.VersionName}-{update.Status.BuildNumber}-x64.exe";
+        var initial = github
+            ? GitHubReleaseDownloadPolicy.ValidateSetupUrl(update.DownloadUrl!, update.Status.VersionName!,
+                update.Status.BuildNumber!.Value, filename, update.SignerSha1)
+            : HttpsUri(update.DownloadUrl);
         var root = Path.Combine(localApplicationData, "TermLink", "Updates");
         Directory.CreateDirectory(root);
-        var finalPath = Path.Combine(root,
-            $"TermLink-Setup-{update.Status.VersionName}-{update.Status.BuildNumber}-x64.exe");
+        var finalPath = Path.Combine(root, filename);
         var temporaryPath = Path.Combine(root, $".download-{Guid.NewGuid():N}.tmp");
         if (File.Exists(finalPath)) {
             progress?.Report(new DesktopUpdateProgress(update.SizeBytes, update.SizeBytes, true));
@@ -198,7 +269,7 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         try
         {
             progress?.Report(new DesktopUpdateProgress(0, update.SizeBytes));
-            using var response = await SendWithRedirectsAsync(HttpsUri(update.DownloadUrl), cancellationToken)
+            using var response = await SendWithRedirectsAsync(UpdateClient, initial, update.Source, cancellationToken)
                 .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength.HasValue &&
@@ -253,25 +324,40 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         WindowsUpdateSecurity.ValidateAuthenticode(path, WindowsUpdateSecurity.ResolveExpectedSignerThumbprint(installationRoot), update.SignerSha1, installationRoot);
     }
 
-    private static async Task<HttpResponseMessage> SendWithRedirectsAsync(Uri initial, CancellationToken token)
+    private static async Task<HttpResponseMessage> SendWithRedirectsAsync(
+        HttpClient client, Uri initial, UpdateSource source, CancellationToken token, bool allowApi = false)
     {
-        var current = initial;
+        var github = source == UpdateSource.GitHub;
+        var current = github ? GitHubReleaseDownloadPolicy.ValidateTarget(initial, allowApi) : initial;
         for (var redirects = 0; ; redirects++)
         {
-            var response = await UpdateClient.GetAsync(current, HttpCompletionOption.ResponseHeadersRead, token)
+            using var request = new HttpRequestMessage(HttpMethod.Get, current);
+            if (github)
+            {
+                request.Headers.UserAgent.ParseAdd("TermLink-Desktop");
+                if (string.Equals(current.Host, "api.github.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    request.Headers.Accept.ParseAdd("application/vnd.github+json");
+                    request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+                }
+            }
+            var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                 .ConfigureAwait(false);
             if (response.StatusCode is not (HttpStatusCode.Moved or HttpStatusCode.Redirect or
                 HttpStatusCode.RedirectMethod or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect))
                 return response;
-            try
+            using (response)
             {
-                if (redirects >= 3 || response.Headers.Location is null)
+                var location = response.Headers.Location;
+                if (github)
+                {
+                    current = GitHubReleaseDownloadPolicy.ResolveRedirect(current, location, redirects, allowApi);
+                    continue;
+                }
+                if (redirects >= 3 || location is null)
                     throw new HttpRequestException("更新请求重定向无效或过多。");
-                current = HttpsUri(response.Headers.Location.IsAbsoluteUri
-                    ? response.Headers.Location.AbsoluteUri
-                    : new Uri(current, response.Headers.Location).AbsoluteUri);
+                current = HttpsUri(new Uri(current, location).AbsoluteUri);
             }
-            finally { response.Dispose(); }
         }
     }
 
@@ -297,9 +383,6 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         var version = Assembly.GetEntryAssembly()?.GetName().Version;
         return version?.Revision >= 0 ? version.Revision : version?.Build ?? 0;
     }
-
-    private static string ConfiguredAppShipBaseUrl() =>
-        (Environment.GetEnvironmentVariable("TERMLINK_APPSHIP_BASE_URL") ?? PublicAppShipBaseUrl).TrimEnd('/') + "/";
 
     private static string Metadata(string key, string fallback) =>
         typeof(WindowsDesktopOperations).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
@@ -336,12 +419,17 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
     }
     private static bool IsHex(string? value, int length) => value?.Length == length && value.All(Uri.IsHexDigit);
 
+    internal enum UpdateSource { AppShip, GitHub }
+
     internal sealed record UpdateCandidate(
         DesktopUpdateStatus Status,
         string? DownloadUrl = null,
         long SizeBytes = 0,
         string Sha256 = "",
-        string SignerSha1 = "");
+        string SignerSha1 = "")
+    {
+        public UpdateSource Source { get; init; } = UpdateSource.AppShip;
+    }
 
     public ValueTask<string> OpenSessionDirectoryAsync(string directory, CancellationToken cancellationToken)
     {
@@ -358,9 +446,16 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         var url = agentId switch {
             "codex" => "https://developers.openai.com/codex/cli/",
             "claude" => "https://code.claude.com/docs/en/setup",
-            "gemini" => "https://geminicli.com/docs/get-started/installation/",
             "opencode" => "https://opencode.ai/docs/",
+            "grok" => "https://grok.com/",
             "zcode" => "https://zcode.z.ai/",
+            "agy" => "https://antigravity.google/docs/cli/reference",
+            "gemini" => "https://geminicli.com/docs/get-started/installation/",
+            "copilot" => "https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli",
+            "qwen" => "https://github.com/QwenLM/qwen-code",
+            "kimi" => "https://github.com/MoonshotAI/kimi-cli",
+            "cursor" => "https://cursor.com/docs/cli/overview",
+            "kiro" => "https://kiro.dev/docs/cli/",
             _ => throw new ArgumentException("Unsupported Agent.")
         };
         Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });

@@ -2329,7 +2329,7 @@ namespace TermLink.Setup
             if (string.IsNullOrWhiteSpace(localApplicationData))
                 throw new ArgumentException(SetupText.Pick("需要本地应用数据目录。", "Local application data is required."), nameof(localApplicationData));
             var root = Path.GetFullPath(installRoot);
-            var tray = Quote(Path.Combine(root, "TermLink.exe"));
+            var tray = Quote(Path.Combine(root, "TermLink.exe")) + " --start-hidden";
             var agent = Quote(Path.Combine(root, "TermLink.Agent.exe")) +
                 " --registry --control-pipe " + TermLinkControlPipe.DefaultName() +
                 " --buffer-root " + Quote(Path.Combine(

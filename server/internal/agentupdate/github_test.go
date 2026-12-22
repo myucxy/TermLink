@@ -203,3 +203,242 @@ func ExampleGitHubReleaseCatalog() {
 	fmt.Print(DefaultGitHubRepository)
 	// Output: myucxy/TermLink
 }
+
+type githubTestTransport func(*http.Request) *http.Response
+
+func (f githubTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r), nil
+}
+
+// Construct the release index, manifest and metadata separately so tests can
+// break just one binding without invalidating the enclosing JSON digest.
+type githubTestBundle struct {
+	release     githubRelease
+	manifest    githubArtifactManifest
+	metadata    githubReleaseMetadata
+	latestCalls int
+}
+
+func newGitHubTestBundle(withSetup bool) *githubTestBundle {
+	const revision = "0123456789abcdef0123456789abcdef01234567"
+	b := &githubTestBundle{
+		release:  githubRelease{TagName: "v0.3.19", PublishedAt: "2026-11-27T00:00:00Z"},
+		manifest: githubArtifactManifest{SchemaVersion: 1, Version: "0.3.19", BuildNumber: 149, ReleaseMode: "production", Source: revision},
+		metadata: githubReleaseMetadata{SchemaVersion: 1, Version: "0.3.19", BuildNumber: 149, Source: revision,
+			Signers: map[string]string{"android_signer_sha256": DefaultGitHubAndroidSignerSHA256}},
+	}
+	add := func(name, platform, kind, digest string) {
+		b.manifest.Artifacts = append(b.manifest.Artifacts, githubArtifactRecord{
+			Path: "artifacts/release/0.3.19-149/" + name, Size: 1234, SHA256: digest, Platform: platform, Type: kind, Version: "0.3.19"})
+		b.metadata.ArtifactTypes = append(b.metadata.ArtifactTypes, kind)
+		b.metadata.Files = append(b.metadata.Files, githubReleaseMetadataFile{Name: name, Size: 1234, SHA256: digest})
+		b.release.Assets = append(b.release.Assets, githubAsset{ID: int64(len(b.release.Assets) + 3), Name: name, State: "uploaded",
+			Size: 1234, Digest: "sha256:" + digest, BrowserDownloadURL: githubBrowserDownloadURL(DefaultGitHubRepository, b.release.TagName, name)})
+	}
+	add("TermLink-Android-0.3.19-149.apk", "android", "apk", strings.Repeat("ab", 32))
+	if withSetup {
+		add("TermLink-Setup-0.3.19.149-x64.exe", "windows-x64", "setup", strings.Repeat("cd", 32))
+		b.metadata.Signers["windows_signer_sha1"] = githubTestSigner
+	}
+	return b
+}
+
+func (b *githubTestBundle) catalog(t *testing.T, sizeDelta int64) *GitHubReleaseCatalog {
+	t.Helper()
+	encode := func(v any) []byte {
+		body, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	manifest := encode(b.manifest)
+	b.metadata.Files = append(b.metadata.Files, githubReleaseMetadataFile{Name: "artifact-manifest.json", Size: int64(len(manifest)), SHA256: sha256Hex(manifest)})
+	metadata := encode(b.metadata)
+	for id, name := range []string{"artifact-manifest.json", "github-release.json"} {
+		body := [][]byte{manifest, metadata}[id]
+		b.release.Assets = append(b.release.Assets, githubAsset{ID: int64(id + 1), Name: name, State: "uploaded",
+			Size: int64(len(body)), Digest: "sha256:" + sha256Hex(body), BrowserDownloadURL: githubBrowserDownloadURL(DefaultGitHubRepository, b.release.TagName, name)})
+	}
+	b.release.Assets[len(b.release.Assets)-1].Size += sizeDelta
+	index := encode(b.release)
+	c, err := NewGitHubReleaseCatalog(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.client.Transport = githubTestTransport(func(r *http.Request) *http.Response {
+		w := httptest.NewRecorder()
+		switch r.URL.Path {
+		case "/repos/myucxy/TermLink/releases/latest":
+			b.latestCalls++
+			_, _ = w.Write(index)
+		case "/repos/myucxy/TermLink/releases/assets/1":
+			_, _ = w.Write(manifest)
+		case "/repos/myucxy/TermLink/releases/assets/2":
+			_, _ = w.Write(metadata)
+		default:
+			t.Fatalf("unexpected GitHub path %q", r.URL.Path)
+		}
+		return w.Result()
+	})
+	return c
+}
+
+func TestGitHubClientCombinations(t *testing.T) {
+	for _, withSetup := range []bool{false, true} {
+		b := newGitHubTestBundle(withSetup)
+		b.metadata.Files = append(b.metadata.Files, githubReleaseMetadataFile{Name: "SHA256SUMS"})
+		b.release.Assets = append(b.release.Assets, githubAsset{Name: "TermLink-macOS.zip"})
+		c := b.catalog(t, 0)
+		win, err := c.LatestWindowsStable(t.Context(), 0)
+		if err != nil || (!withSetup && win != (Offer{})) || (withSetup && (!win.Available || win.ArtifactType != "exe")) {
+			t.Fatalf("withSetup=%v Windows: %+v %v", withSetup, win, err)
+		}
+		android, err := c.LatestStable(t.Context(), "android", "universal", 0)
+		if err != nil || !android.Available || android.ArtifactType != "apk" || android.Build != 149 ||
+			android.SignerFingerprint == nil || *android.SignerFingerprint != DefaultGitHubAndroidSignerSHA256 || b.latestCalls != 1 {
+			t.Fatalf("withSetup=%v Android: %+v %v, latest calls=%d", withSetup, android, err, b.latestCalls)
+		}
+		if !withSetup {
+			legacy := fakeCatalog{offer: Offer{Available: true, Build: 148}}
+			fallback := FallbackCatalog{Primary: c, Legacy: legacy}
+			if got, err := fallback.LatestWindowsStable(t.Context(), 147); err != nil || got.Build != 148 {
+				t.Fatalf("missing legacy Windows offer for APK-only release: %+v %v", got, err)
+			}
+			if got, err := fallback.LatestWindowsStable(t.Context(), 148); err != nil || got.Available {
+				t.Fatalf("APK-only fallback offered current Windows build: %+v %v", got, err)
+			}
+		}
+	}
+}
+
+func TestGitHubRejectsInconsistentClientArtifacts(t *testing.T) {
+	for name, change := range map[string]func(*githubTestBundle){
+		"APK digest mismatch":  func(b *githubTestBundle) { b.release.Assets[0].Digest = "sha256:" + strings.Repeat("ff", 32) },
+		"Setup size mismatch":  func(b *githubTestBundle) { b.release.Assets[1].Size++ },
+		"missing Setup asset":  func(b *githubTestBundle) { b.release.Assets = b.release.Assets[:1] },
+		"missing Setup file":   func(b *githubTestBundle) { b.metadata.Files = b.metadata.Files[:1] },
+		"missing Setup record": func(b *githubTestBundle) { b.manifest.Artifacts = b.manifest.Artifacts[:1] },
+		"missing Setup signer": func(b *githubTestBundle) { delete(b.metadata.Signers, "windows_signer_sha1") },
+		"undeclared Setup":     func(b *githubTestBundle) { b.metadata.ArtifactTypes = []string{"apk"} },
+		"stray Setup asset": func(b *githubTestBundle) {
+			b.metadata.ArtifactTypes = []string{"apk"}
+			b.manifest.Artifacts = b.manifest.Artifacts[:1]
+			b.metadata.Files = b.metadata.Files[:1]
+		},
+		"stray APK metadata": func(b *githubTestBundle) {
+			b.metadata.Files = append(b.metadata.Files, githubReleaseMetadataFile{Name: "other.apk"})
+		},
+		"stray Setup metadata": func(b *githubTestBundle) {
+			b.metadata.ArtifactTypes = []string{"apk"}
+			b.manifest.Artifacts = b.manifest.Artifacts[:1]
+			b.release.Assets = b.release.Assets[:1]
+		},
+		"duplicate manifest type": func(b *githubTestBundle) {
+			b.manifest.Artifacts[1] = b.manifest.Artifacts[0]
+		},
+		"unknown type":   func(b *githubTestBundle) { b.metadata.ArtifactTypes = []string{"apk", "zip"} },
+		"duplicate type": func(b *githubTestBundle) { b.metadata.ArtifactTypes = []string{"apk", "apk"} },
+		"duplicate file": func(b *githubTestBundle) { b.metadata.Files = append(b.metadata.Files, b.metadata.Files[0]) },
+		"conflicting file": func(b *githubTestBundle) {
+			dup := b.metadata.Files[1]
+			dup.Size++
+			b.metadata.Files = append(b.metadata.Files, dup)
+		},
+		"invalid APK signer": func(b *githubTestBundle) { delete(b.metadata.Signers, "android_signer_sha256") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newGitHubTestBundle(true)
+			change(b)
+			c := b.catalog(t, 0)
+			if _, err := c.LatestStable(t.Context(), "android", "universal", 0); !errors.Is(err, ErrInvalidArtifact) {
+				t.Fatalf("Android accepted invalid release: %v", err)
+			}
+			if _, err := c.LatestWindowsStable(t.Context(), 149); !errors.Is(err, ErrInvalidArtifact) {
+				t.Fatalf("current Windows build masked invalid release: %v", err)
+			}
+		})
+	}
+}
+
+func TestGitHubSizeMismatchStaysInvalidInNegativeCache(t *testing.T) {
+	for _, delta := range []int64{-1, 1} {
+		b := newGitHubTestBundle(true)
+		calls := 0
+		c := FallbackCatalog{Primary: b.catalog(t, delta), Legacy: fakeCatalog{offer: Offer{Available: true, Build: 150}, calls: &calls}}
+		if _, err := c.LatestWindowsStable(t.Context(), 0); !errors.Is(err, ErrInvalidArtifact) {
+			t.Fatalf("size delta %d: %v", delta, err)
+		}
+		if _, err := c.LatestStable(t.Context(), "android", "universal", 0); !errors.Is(err, ErrInvalidArtifact) || b.latestCalls != 1 || calls != 0 {
+			t.Fatalf("cached error=%v, GitHub calls=%d, legacy calls=%d", err, b.latestCalls, calls)
+		}
+	}
+}
+
+func TestGitHubOutageStaysUnavailableInNegativeCache(t *testing.T) {
+	c, err := NewGitHubReleaseCatalog(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	c.client.Transport = githubTestTransport(func(_ *http.Request) *http.Response {
+		calls++
+		w := httptest.NewRecorder()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return w.Result()
+	})
+	for range 2 {
+		if got, err := c.LatestWindowsStable(t.Context(), 0); !errors.Is(err, ErrUnavailable) || got.Available || calls != 1 {
+			t.Fatalf("outage offer=%+v err=%v calls=%d", got, err, calls)
+		}
+	}
+}
+
+func TestGitHubRedirectBudget(t *testing.T) {
+	for _, hops := range []int{3, 4} {
+		c, err := NewGitHubReleaseCatalog(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		c.client.Transport = githubTestTransport(func(r *http.Request) *http.Response {
+			calls++
+			w := httptest.NewRecorder()
+			if calls <= hops {
+				http.Redirect(w, r, "https://release-assets.githubusercontent.com/asset", http.StatusFound)
+			}
+			return w.Result()
+		})
+		resp, err := c.client.Get("https://api.github.com/release")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if calls != 4 || (hops == 3 && resp.StatusCode != http.StatusOK) || (hops == 4 && resp.StatusCode != http.StatusFound) {
+			t.Fatalf("hops=%d calls=%d status=%d", hops, calls, resp.StatusCode)
+		}
+	}
+}
+
+func TestFallbackCatalogOnlyFallsBackOnAbsenceOrOutage(t *testing.T) {
+	invalid := fmt.Errorf("manifest: %w", ErrInvalidArtifact)
+	legacy := Offer{Available: true, Build: 149}
+	for _, primaryErr := range []error{nil, fmt.Errorf("outage: %w", ErrUnavailable), invalid, context.Canceled} {
+		calls := 0
+		c := FallbackCatalog{Primary: fakePlatformCatalog{err: primaryErr}, Legacy: fakeCatalog{offer: legacy, calls: &calls}}
+		got, err := c.LatestStable(t.Context(), "windows", "x64", 148)
+		if primaryErr == nil || errors.Is(primaryErr, ErrUnavailable) {
+			if got != legacy || err != nil || calls != 1 {
+				t.Fatalf("fallback for %v: %+v %v calls=%d", primaryErr, got, err, calls)
+			}
+		} else if got.Available || !errors.Is(err, primaryErr) || calls != 0 {
+			t.Fatalf("unexpected fallback for %v: %+v %v calls=%d", primaryErr, got, err, calls)
+		}
+	}
+	if got, err := chooseFallbackOffer(148, invalid, legacy, nil); got.Available || !errors.Is(err, ErrInvalidArtifact) {
+		t.Fatalf("invalid primary masked by legacy offer: %+v %v", got, err)
+	}
+	if _, err := chooseFallbackOffer(148, ErrUnavailable, Offer{}, invalid); !errors.Is(err, ErrInvalidArtifact) {
+		t.Fatalf("legacy integrity error lost: %v", err)
+	}
+}

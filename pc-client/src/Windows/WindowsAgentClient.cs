@@ -300,7 +300,11 @@ public sealed class WindowsAgentClient : IAgentClient, IAsyncDisposable
         var response = await SendRequiredAsync(new RegistryRequest { Command = RegistryCommand.DetectAiAgents }, 30_000, cancellationToken).ConfigureAwait(false);
         var agents = System.Text.Json.JsonSerializer.Deserialize<AiAgentCapability[]>(response.Production?.AiAgentsJson ?? "[]");
         return (agents ?? Array.Empty<AiAgentCapability>()).Select(agent => agent with {
-            Protocol=agent.Id switch { "codex"=>"codex", "claude"=>"claude", "opencode" or "grok"=>"acp", "zcode"=>"zcode", _=>"" },
+            Protocol=!string.IsNullOrEmpty(agent.Protocol) ? agent.Protocol : agent.Id switch {
+                "codex"=>"codex", "claude"=>"claude", "zcode"=>"zcode",
+                "opencode" or "grok" or "agy" or "gemini" or "copilot" or "qwen" or "kimi" or "cursor" or "kiro"=>"acp",
+                _=>""
+            },
             ProtocolStatus=agent.Status=="available" ? "available" : agent.Status=="incompatible" ? "incompatible" : "not_checked",
             RemoteExecutionAvailable=agent.Strategy=="native" && agent.Status=="available",
         }).ToArray();

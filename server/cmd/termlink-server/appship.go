@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 
 	"github.com/termlink/termlink/server/internal/agentupdate"
@@ -9,9 +10,8 @@ import (
 )
 
 func newAppShipSources() (agentupdate.Catalog, webportal.PublicReleaseSource, error) {
-	// AppShip remains the legacy reader for already-installed clients. New
-	// remote Agent updates prefer the fixed GitHub Release catalog and fall back
-	// only when it has no suitable newer release.
+	// Keep AppShip for outages and platforms without a newer GitHub release.
+	// Integrity failures must stop both Agent updates and public downloads.
 	privateIPs := os.Getenv("TERMLINK_APPSHIP_ALLOWED_PRIVATE_IPS")
 	legacyCatalog, err := agentupdate.NewAppShipCatalogWithPlatformAnchors(
 		agentupdate.DefaultAppShipBaseURL, nil, privateIPs, os.Getenv("TERMLINK_APPSHIP_SIGNER_FINGERPRINT"),
@@ -44,9 +44,15 @@ func (s githubPublicReleases) Latest(ctx context.Context, target webportal.Publi
 		(target.Application == "termlink-android" && target.Platform == "android" && target.Architecture == "universal" && target.FileKind == "apk")) {
 		return webportal.PublicRelease{}, webportal.ErrPublicReleaseUnavailable
 	}
-	offer, err := s.github.LatestStable(ctx, target.Platform, target.Architecture, 148)
-	if err != nil || !offer.Available || offer.SignerFingerprint == nil {
+	offer, err := s.github.LatestStable(ctx, target.Platform, target.Architecture, 0)
+	if errors.Is(err, agentupdate.ErrInvalidArtifact) || (err != nil && !errors.Is(err, agentupdate.ErrUnavailable)) {
+		return webportal.PublicRelease{}, webportal.ErrPublicReleaseUnavailable
+	}
+	if err != nil || !offer.Available {
 		return s.legacy.Latest(ctx, target)
+	}
+	if offer.SignerFingerprint == nil || *offer.SignerFingerprint == "" {
+		return webportal.PublicRelease{}, webportal.ErrPublicReleaseUnavailable
 	}
 	return webportal.PublicRelease{
 		Target: target, Version: offer.Version, Build: offer.Build, ReleaseNotes: offer.ReleaseNotes, PublishedAt: offer.PublishedAt,

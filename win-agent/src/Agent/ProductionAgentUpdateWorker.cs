@@ -637,25 +637,29 @@ namespace TermLink.Agent
             string destination,
             CancellationToken token)
         {
-            var current = ValidateHttps(update.ArtifactUrl);
+            var current = ValidateDownload(update, out var github);
             HttpResponseMessage response = null;
             for (var redirects = 0; ; redirects++)
             {
-                response = await downloadClient.GetAsync(
-                    current,
+                using var request = new HttpRequestMessage(HttpMethod.Get, current);
+                if (github) request.Headers.UserAgent.ParseAdd("TermLink-Agent");
+                response = await downloadClient.SendAsync(
+                    request,
                     HttpCompletionOption.ResponseHeadersRead,
                     token).ConfigureAwait(false);
                 if (!IsRedirect(response.StatusCode)) break;
-                if (redirects >= 3 || response.Headers.Location == null)
+                using (response)
                 {
-                    response.Dispose();
-                    throw new HttpRequestException("The update download exceeded the HTTPS redirect limit.");
+                    var location = response.Headers.Location;
+                    if (github)
+                    {
+                        current = GitHubReleaseDownloadPolicy.ResolveRedirect(current, location, redirects);
+                        continue;
+                    }
+                    if (redirects >= 3 || location == null)
+                        throw new HttpRequestException("The update download exceeded the HTTPS redirect limit.");
+                    current = ValidateHttps(new Uri(current, location).AbsoluteUri);
                 }
-                var next = response.Headers.Location.IsAbsoluteUri
-                    ? response.Headers.Location
-                    : new Uri(current, response.Headers.Location);
-                response.Dispose();
-                current = ValidateHttps(next.AbsoluteUri);
             }
             using (response)
             {
@@ -810,6 +814,16 @@ namespace TermLink.Agent
                 launchedSupervisors.Remove(journalPath);
                 throw;
             }
+        }
+
+        internal static Uri ValidateDownload(ClaimedAgentUpdate update, out bool github)
+        {
+            var uri = ValidateHttps(update.ArtifactUrl);
+            github = GitHubReleaseDownloadPolicy.IsGitHubDownload(uri);
+            return github
+                ? GitHubReleaseDownloadPolicy.ValidateSetupUrl(update.ArtifactUrl, update.TargetVersion,
+                    update.TargetBuild, update.ArtifactFilename, update.ArtifactSignerFingerprint)
+                : uri;
         }
 
         private static Uri ValidateHttps(string value)

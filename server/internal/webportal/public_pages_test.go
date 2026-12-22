@@ -528,3 +528,31 @@ func newLoopbackTestAppShipSource(t *testing.T, server *httptest.Server, timeout
 	}
 	return source, origin
 }
+
+func TestPublicPagesRenderVerifiedGitHubDownloadIndependently(t *testing.T) {
+	const filename = "TermLink-Android-0.3.7-137.apk"
+	const download = "https://github.com/myucxy/TermLink/releases/download/v0.3.7/" + filename
+	portal := newTestPortal(t, &testOIDCFlow{})
+	portal.releaseSource = publicReleaseSourceFunc(func(_ context.Context, target PublicReleaseTarget) (PublicRelease, error) {
+		if target.Platform != "android" {
+			return PublicRelease{}, ErrPublicReleaseUnavailable
+		}
+		return PublicRelease{Target: target, Version: "0.3.7", Build: 137, PublishedAt: portal.now(),
+			ArtifactFilename: filename, DownloadURL: download, SHA256: strings.Repeat("ab", 32),
+			SizeBytes: 1024, SigningStatus: "verified", ReleaseNotes: "GitHub <fix>"}, nil
+	})
+	for _, page := range []string{"/downloads", "/releases"} {
+		response := performRequest(portal.Handler(), http.MethodGet, page, nil)
+		body := response.Body.String()
+		if response.Code != http.StatusOK || !strings.Contains(body, "Build 137") ||
+			strings.Count(body, "data-platform-card=") != 2 || !strings.Contains(body, "暂不可用") {
+			t.Fatalf("%s did not render the available and unavailable targets independently", page)
+		}
+		if page == "/downloads" && (strings.Count(body, `href="`+download+`"`) != 1 || strings.Contains(body, "下载 Windows")) {
+			t.Fatal("download links do not match the verified GitHub asset")
+		}
+		if page == "/releases" && (!strings.Contains(body, "GitHub &lt;fix&gt;") || strings.Contains(body, "直接读取自 AppShip")) {
+			t.Fatal("release notes must be escaped and correctly attributed")
+		}
+	}
+}

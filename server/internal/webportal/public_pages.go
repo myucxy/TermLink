@@ -34,7 +34,7 @@ const (
 
 var ErrPublicReleaseUnavailable = errors.New("public release is unavailable")
 
-// PublicReleaseTarget is one of the fixed public AppShip application targets.
+// PublicReleaseTarget is one of the fixed public client download targets.
 // Custom sources receive this value but must not broaden it to other apps or
 // channels.
 type PublicReleaseTarget struct {
@@ -45,8 +45,8 @@ type PublicReleaseTarget struct {
 	DisplayName  string
 }
 
-// PublicRelease is the small, validated subset of AppShip metadata that may be
-// rendered on an unauthenticated page.
+// PublicRelease is the validated subset of GitHub or legacy AppShip metadata
+// that may be rendered on an unauthenticated page.
 type PublicRelease struct {
 	Target                PublicReleaseTarget
 	Required              bool

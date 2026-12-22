@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/termlink/termlink/server/internal/agentupdate"
@@ -66,7 +68,7 @@ func TestPublicDownloadsUseGitHubForVerifiedNewerClient(t *testing.T) {
 	var fallbacks int
 	source := githubPublicReleases{
 		github: githubPortalCatalog(func(_ context.Context, platform, arch string, build int64) (agentupdate.Offer, error) {
-			if platform != "android" || arch != "universal" || build != 148 {
+			if platform != "android" || arch != "universal" || build != 0 {
 				t.Fatalf("unexpected GitHub target %s/%s build %d", platform, arch, build)
 			}
 			return agentupdate.Offer{Available: true, Version: "0.3.19", Build: 149, DownloadURL: githubURL, SignerFingerprint: &signer}, nil
@@ -86,5 +88,45 @@ func TestPublicDownloadsUseGitHubForVerifiedNewerClient(t *testing.T) {
 	got, err = source.Latest(context.Background(), target)
 	if err != nil || got.Build != 148 || fallbacks != 1 {
 		t.Fatalf("legacy download: %+v, %v", got, err)
+	}
+}
+
+func TestPublicDownloadsFailClosedOnInvalidRelease(t *testing.T) {
+	target := webportal.PublicReleaseTarget{Application: "termlink-win64", Platform: "windows", Architecture: "x64", FileKind: "exe"}
+	for _, tc := range []struct {
+		name         string
+		offer        agentupdate.Offer
+		err          error
+		wantFallback bool
+	}{
+		{"invalid", agentupdate.Offer{}, fmt.Errorf("manifest: %w", agentupdate.ErrInvalidArtifact), false},
+		{"missing signer", agentupdate.Offer{Available: true}, nil, false},
+		{"unclassified error", agentupdate.Offer{}, errors.New("unknown"), false},
+		{"APK only", agentupdate.Offer{}, nil, true},
+		{"outage", agentupdate.Offer{}, fmt.Errorf("upstream: %w", agentupdate.ErrUnavailable), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			source := githubPublicReleases{
+				github: githubPortalCatalog(func(_ context.Context, platform, arch string, build int64) (agentupdate.Offer, error) {
+					if platform != target.Platform || arch != target.Architecture || build != 0 {
+						t.Fatalf("unexpected target %s/%s build %d", platform, arch, build)
+					}
+					return tc.offer, tc.err
+				}),
+				legacy: legacyPortalCatalog(func(_ context.Context, got webportal.PublicReleaseTarget) (webportal.PublicRelease, error) {
+					calls++
+					return webportal.PublicRelease{Target: got, Build: 120}, nil
+				}),
+			}
+			got, err := source.Latest(t.Context(), target)
+			if tc.wantFallback {
+				if calls != 1 || err != nil || got.Target != target || got.Build != 120 {
+					t.Fatalf("legacy calls=%d release=%+v error=%v", calls, got, err)
+				}
+			} else if calls != 0 || !errors.Is(err, webportal.ErrPublicReleaseUnavailable) || got != (webportal.PublicRelease{}) {
+				t.Fatalf("invalid release not blocked: legacy calls=%d release=%+v error=%v", calls, got, err)
+			}
+		})
 	}
 }

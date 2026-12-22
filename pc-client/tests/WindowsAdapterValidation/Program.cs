@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using static TermLink.Platform.Windows.WindowsDesktopOperations;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -7,8 +9,9 @@ using TermLink.Pc.Contracts;
 using TermLink.Platform;
 using TermLink.Platform.Windows;
 
-if (args.Length != 1 || !File.Exists(args[0]))
-    throw new ArgumentException("Usage: WindowsAdapterValidation <TermLink.Agent.exe>");
+var updatesOnly = args is ["--updates-only"];
+if (!updatesOnly && (args.Length != 1 || !File.Exists(args[0])))
+    throw new ArgumentException("Usage: WindowsAdapterValidation <TermLink.Agent.exe> | --updates-only");
 Require(RegistryControlClient.MaximumTimeoutMilliseconds == 360_000,
     "The Windows adapter and Agent control timeout contract diverged.");
 
@@ -56,7 +59,7 @@ var appShipUpdate = WindowsDesktopOperations.ParseAppShipUpdate("""
       }
     }
     """, 100);
-Require(appShipUpdate.Status.Decision == DesktopUpdateDecision.Optional &&
+Require(appShipUpdate.Source == UpdateSource.AppShip && appShipUpdate.Status.Decision == DesktopUpdateDecision.Optional &&
         appShipUpdate.Status.BuildNumber == 101 && appShipUpdate.SizeBytes == 123 &&
         appShipUpdate.DownloadUrl == "https://appship.example/artifact/download",
     "The Avalonia Windows adapter did not retain the verified update contract.");
@@ -85,6 +88,9 @@ RequireThrows<InvalidDataException>(() => WindowsDesktopOperations.ParseAppShipU
     }
     """, 100),
     "The Avalonia Windows adapter accepted an unsafe update contract.");
+
+await ValidateGitHubUpdatesAsync();
+if (updatesOnly) return;
 
 var root = Path.Combine(Path.GetTempPath(), "TermLink-WindowsAdapter-" + Guid.NewGuid().ToString("N"));
 var localData = Path.Combine(root, "local-app-data");
@@ -292,4 +298,135 @@ static int? FindAgentProcessId(string executablePath)
         }
     }
     return null;
+}
+
+static async Task ValidateGitHubUpdatesAsync()
+{
+    var newer = await new GitHubUpdateFixture().FetchAsync();
+    Require(newer.Source == UpdateSource.GitHub && newer.Status.Decision == DesktopUpdateDecision.Optional &&
+        newer.Status is { BuildNumber: 139, VersionName: "0.3.9", ReleaseNotes: "fixture notes" } &&
+        newer.DownloadUrl!.EndsWith("/" + GitHubUpdateFixture.Setup, StringComparison.Ordinal) && newer.SizeBytes == 4 &&
+        newer.SignerSha1 == "91ae60bc06d866628b8eb2c62f32bde9dab56466", "Invalid GitHub update projection.");
+    foreach (var build in new[] { 139, 140 })
+    {
+        var fixture = new GitHubUpdateFixture();
+        fixture.Metadata.AsObject().Remove("artifact_types");
+        var current = await fixture.FetchAsync(current: build);
+        Require(current.Status.Decision == DesktopUpdateDecision.NoUpdate && current.DownloadUrl == null &&
+            current.Source == UpdateSource.GitHub && fixture.Requests.Count == 3, "A current release fell back to AppShip.");
+    }
+
+    var apk = new GitHubUpdateFixture(windows: false);
+    Require((await apk.FetchAsync()).Source == UpdateSource.AppShip && apk.Requests.Count == 4,
+        "An APK-only release did not fall back to AppShip.");
+    foreach (var status in new[] { HttpStatusCode.TooManyRequests, HttpStatusCode.Forbidden,
+        HttpStatusCode.ServiceUnavailable, HttpStatusCode.NotFound })
+    {
+        var outage = new GitHubUpdateFixture { Intercept = uri => uri.Host == "api.github.com" ? new(status) : null };
+        Require((await outage.FetchAsync()).Source == UpdateSource.AppShip && outage.Requests.Count == 2,
+            "GitHub unavailability did not permit fallback.");
+    }
+    var offline = new GitHubUpdateFixture { Intercept = uri =>
+        uri.Host == "api.github.com" ? throw new HttpRequestException("offline") : null };
+    Require((await offline.FetchAsync()).Source == UpdateSource.AppShip, "Network failure did not permit fallback.");
+
+    var tlsFailure = new GitHubUpdateFixture { Intercept = _ =>
+        throw new HttpRequestException(HttpRequestError.SecureConnectionError, "TLS failure") };
+    await RejectAsync<HttpRequestException>(tlsFailure);
+    var interrupted = new GitHubUpdateFixture();
+    using (var cancellation = new CancellationTokenSource())
+    {
+        cancellation.Cancel();
+        try
+        {
+            await interrupted.FetchAsync(token: cancellation.Token);
+            throw new InvalidOperationException("A cancelled update continued.");
+        }
+        catch (OperationCanceledException) { }
+        Require(interrupted.Requests.Count == 0, "A cancelled update made a request.");
+    }
+
+    var configured = new GitHubUpdateFixture();
+    await configured.FetchAsync(appShip: "https://custom.example:8910/base/");
+    Require(configured.Requests.Single().AbsoluteUri ==
+        "https://custom.example:8910/base/api/v1/apps/termlink-win64/updates?platform=windows&arch=x64&channel=stable&build=138",
+        "An explicit AppShip override contacted the wrong origin.");
+    foreach (var invalid in new[] { "", "not a URL", "http://example.org", "https://user@example.org/", "https://example.org/#x" })
+    {
+        var bad = new GitHubUpdateFixture();
+        await RejectAsync<InvalidDataException>(bad, invalid);
+        Require(bad.Requests.Count == 0, "An invalid override silently contacted the network.");
+    }
+    var preview = new GitHubUpdateFixture();
+    await preview.FetchAsync(channel: "preview");
+    await preview.FetchAsync(slug: "other-app");
+    Require(preview.Requests.Count == 2 && preview.Requests.All(uri => uri.Host == "appship.kget.cc"),
+        "An unofficial application/channel contacted GitHub.");
+
+    var signer = new GitHubUpdateFixture();
+    signer.Metadata["signers"]!["windows_signer_sha1"] = new string('0', 40);
+    await RejectAsync<CryptographicException>(signer);
+    var rejectedBeforeOutage = new GitHubUpdateFixture { Intercept = uri =>
+        uri.AbsolutePath.EndsWith("github-release.json", StringComparison.Ordinal)
+            ? throw new HttpRequestException("offline") : null };
+    rejectedBeforeOutage.Manifest["release_mode"] = "development";
+    await RejectAsync<InvalidDataException>(rejectedBeforeOutage);
+    Require(rejectedBeforeOutage.Requests.Count == 2, "A rejected manifest did not stop discovery.");
+    var missing = new GitHubUpdateFixture(windows: false);
+    missing.Metadata["artifact_types"]!.AsArray().Add("setup");
+    await RejectAsync<InvalidDataException>(missing);
+    foreach (Action<GitHubUpdateFixture> corrupt in new Action<GitHubUpdateFixture>[]
+    {
+        f => f.Manifest["release_mode"] = "development",
+        f => f.Metadata["schema_version"] = 2,
+        f => f.Metadata["release_mode"] = "preview",
+        f => f.Manifest["schema_version"] = 0,
+        f => f.Manifest["source_revision"] = "bad",
+        f => f.Manifest["build_number"] = 0,
+        f => f.Manifest["build_number"] = 65536,
+        f => f.EditRelease = r => r["target_commitish"] = new string('f', 40),
+        f => f.EditRelease = r => r["assets"]![1]!["size"] = 0,
+        f => f.EditRelease = r => r["assets"]![2]!["digest"] = "sha256:" + new string('a', 64),
+        f => f.EditRelease = r => r["assets"]![3]!["digest"] = "sha256:" + new string('a', 64),
+        f => f.Manifest["source_revision"] = new string('f', 40),
+        f => f.Metadata["build_number"] = 65536,
+        f => f.Manifest["version"] = "0.3.8",
+        f => f.Manifest["artifacts"]![1]!["path"] = "../" + GitHubUpdateFixture.Setup,
+        f => f.Manifest["artifacts"]![1]!["sha256"] = new string('b', 64),
+        f => f.Metadata["files"]![1]!["size"] = 42,
+        f => f.EditRelease = r => r["assets"]!.AsArray().RemoveAt(1),
+        f => f.EditRelease = r => r["assets"]![1]!["state"] = "new",
+        f => f.EditRelease = r => r["assets"]![1]!["digest"] = "sha256:invalid",
+        f => f.EditRelease = r => r["assets"]![1]!["browser_download_url"] = "https://other.example/setup.exe",
+        f => f.EditRelease = r => r["tag_name"] = "v0.3.9-beta",
+        f => f.EditRelease = r => r["draft"] = true,
+        f => f.EditRelease = r => r["prerelease"] = true,
+        f => f.Intercept = uri => uri.AbsolutePath.EndsWith(".json", StringComparison.Ordinal)
+            ? new HttpResponseMessage { Content = new StringContent("{}") } : null,
+        f => f.Intercept = uri => uri.Host == "github.com" ? new HttpResponseMessage(HttpStatusCode.NotFound) : null,
+        f => f.Intercept = uri => uri.Host == "github.com" ? new HttpResponseMessage(HttpStatusCode.Redirect)
+            { Headers = { Location = new Uri("https://api.github.com/asset") } } : null,
+        f => f.Intercept = _ => new HttpResponseMessage(HttpStatusCode.Redirect)
+            { Headers = { Location = new Uri("https://outside.example/") } },
+        f => f.Intercept = _ => new HttpResponseMessage(HttpStatusCode.Redirect)
+            { Headers = { Location = new Uri("https://github.com/loop") } }
+    })
+    {
+        var fixture = new GitHubUpdateFixture();
+        corrupt(fixture);
+        await RejectAsync<InvalidDataException>(fixture);
+    }
+    Console.WriteLine("PASS Windows release manifests, pinned Setup, fallback and AppShip override.");
+
+    static async Task RejectAsync<T>(GitHubUpdateFixture fixture, string? appShip = null) where T : Exception
+    {
+        try { await fixture.FetchAsync(appShip: appShip); }
+        catch (T)
+        {
+            Require(fixture.Requests.All(uri => uri.Host is "github.com" or "api.github.com"),
+                "An invalid GitHub release contacted a fallback host.");
+            return;
+        }
+        throw new InvalidOperationException("Unsafe update accepted, expected " + typeof(T).Name);
+    }
 }
