@@ -134,7 +134,20 @@ struct AIRefreshFence {
             guard owner == epoch else { artifactDownloads.retire(); throw CancellationError() }
         } catch { product.report(error) }
     }
+    private var draftSaveTask: Task<Void, Never>?
+    func updateDraft(_ sessionID: String, text: String) {
+        drafts[sessionID] = String(text.prefix(16000))
+        draftSaveTask?.cancel()
+        let snapshot = drafts
+        let storage = product.privateState
+        draftSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            try? storage.save(snapshot, name: "ai-drafts")
+        }
+    }
     func persist() {
+        draftSaveTask?.cancel()
         do {
             discardLegacyViews()
             try saveAttachments()
@@ -162,7 +175,16 @@ struct AIRefreshFence {
         // already bound to the original account and only these random IDs.
         Task { for id in ids { try? await cache.remove(id) } }
     }
-    func reset(){artifactDownloads.retire();epoch=UUID();runtimeAuthentications=[:];authenticationVersions=[:];authenticationReads=[:];catalogs=[:];conversations=[:];opened=[];uncertain=[:];selected=nil;drafts=[:];references=[:];attachments=[:];attachmentCache=nil;queued=[:];pinned=[];busy=[];unavailable=[];reading=[];preparingUploads=[];polling=false;externalLink=nil;directoryLocation=nil;exportURL=nil}
+    private var webStates: [String: JSONValue] = [:]
+    private func cleanupExportDirectory() {
+        guard let url = exportURL else { return }
+        let dir = url.deletingLastPathComponent()
+        let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL
+        if dir.standardizedFileURL.path.hasPrefix(tempRoot.path + "/") {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+    func reset(){cleanupExportDirectory();webStates=[:];artifactDownloads.retire();epoch=UUID();runtimeAuthentications=[:];authenticationVersions=[:];authenticationReads=[:];catalogs=[:];conversations=[:];opened=[];uncertain=[:];selected=nil;drafts=[:];references=[:];attachments=[:];attachmentCache=nil;queued=[:];pinned=[];busy=[];unavailable=[];reading=[];preparingUploads=[];polling=false;externalLink=nil;directoryLocation=nil;exportURL=nil}
     func markUnavailable(_ pc:UUID){runtimeAuthentications.removeValue(forKey:pc);authenticationVersions[pc,default:0] &+= 1;unavailable.insert(pc);conversations=conversations.filter{$0.value.pcID != pc}}
     func invalidate(){
         runtimeAuthentications=[:];authenticationVersions=[:];authenticationReads=[:]
@@ -180,15 +202,38 @@ struct AIRefreshFence {
             do{try await refresh(pc.id);if let selected,let current=conversations[selected],current.pcID==pc.id,!requiresHostUpgrade(pc.id,agent:current.raw["agentId"].string){try await refresh(pc.id,session:selected)}}catch is CancellationError{return}catch{if owner==epoch{unavailable.insert(pc.id)}}
         }
     }
-    func refresh(_ pc:UUID,session:String?=nil) async throws {
+    static func syncRequestBody(host:String,sessionID:String,current:AIConversation?,watch:Bool,selected:String?) -> [String:JSONValue] {
+        if let current {
+            let stream = current.raw["streamId"].string
+            let cursor = current.raw["cursor"].string.isEmpty ? "0" : current.raw["cursor"].string
+            if watch, current.capabilities["watch"].bool, selected == sessionID {
+                return ["action":.string("watch"),"hostId":.string(host),"sessionId":.string(sessionID),"streamId":.string(stream),"cursor":.string(cursor)]
+            }
+            if current.capabilities["changes"].bool {
+                return ["action":.string("changes"),"hostId":.string(host),"sessionId":.string(sessionID),"streamId":.string(stream),"cursor":.string(cursor)]
+            }
+        }
+        return ["action":.string("poll"),"hostId":.string(host),"sessionId":.string(sessionID)]
+    }
+    func renewControl(_ session:AIConversation) async {
+        guard let relay=product.relay,let host=catalogs[session.pcID]?["hostId"].string,!host.isEmpty,
+              session.canControl,session.capabilities["watch"].bool,selected==session.id else{return}
+        let owner=epoch
+        let body:JSONValue = .object(["action":.string("renew"),"hostId":.string(host),"sessionId":.string(session.id),"controlVersion":session.raw["controlVersion"]])
+        if let result = try? await relay.ai(pc:session.pcID,body:body), owner==epoch, result["hostId"].string==host,
+           !result["error"].string.isEmpty { product.report(ClientError.unavailable(result["error"].string)) }
+    }
+    func refresh(_ pc:UUID,session:String?=nil,watch:Bool=false) async throws {
         guard let relay=product.relay else{throw ClientError.readOnly};let owner=epoch,version=refreshFence.version(pc)
         if let session,session.hasPrefix("remote:") || conversations[session].map({requiresHostUpgrade(pc,agent:$0.raw["agentId"].string)})==true{throw ClientError.readOnly}
         let slot=pc.uuidString+":"+(session ?? "catalog");guard !reading.contains(slot) else{return};reading.insert(slot);defer{if owner==epoch{reading.remove(slot)}}
         var body:[String:JSONValue]=["action":.string("catalog")]
-        if let session,let host=catalogs[pc]?["hostId"].string,!host.isEmpty{body=["action":.string("poll"),"hostId":.string(host),"sessionId":.string(session)]}
+        if let session,let host=catalogs[pc]?["hostId"].string,!host.isEmpty{
+            body = Self.syncRequestBody(host: host, sessionID: session, current: conversations[session], watch: watch, selected: selected)
+        }
         let value=try await relay.ai(pc:pc,body:.object(body));guard owner==epoch,refreshFence.accepts(pc,version:version) else{throw CancellationError()};try check(value)
         if body["action"] == .string("catalog") {
-            guard UUID(uuidString:value["hostId"].string) != nil,value["agents"].array.count<=16,value["sessions"].array.count<=64 else{throw ClientError.invalidResponse("AI catalog")}
+            guard UUID(uuidString:value["hostId"].string) != nil,value["agents"].array.count<=32,value["sessions"].array.count<=64 else{throw ClientError.invalidResponse("AI catalog")}
             if let old=catalogs[pc],old["hostId"] != value["hostId"]{
                 runtimeAuthentications.removeValue(forKey:pc);authenticationVersions[pc,default:0] &+= 1
                 conversations=conversations.filter{$0.value.pcID != pc}
@@ -343,10 +388,18 @@ struct AIRefreshFence {
         guard case .array = result["nativeHistory"]["sessions"],result["nativeHistory"]["sessions"].array.count<=500 else{throw ClientError.invalidResponse("native history page")};return result["nativeHistory"]
     }
     func appendDraft(_ id:String,_ text:String) throws{let next=[drafts[id] ?? "",text].filter{!$0.isEmpty}.joined(separator:"\n\n");guard next.count<=16000 else{throw ClientError.limitExceeded};drafts[id]=next;persist()}
-    func webState(_ s:AIConversation)->JSONValue{do{return try product.privateState.load("ai-web:"+s.pcID.uuidString+":"+s.id,as:JSONValue.self) ?? .object([:])}catch{return .object([:])}}
+    func webState(_ s:AIConversation)->JSONValue{
+        let key = "ai-web:"+s.pcID.uuidString+":"+s.id
+        if let cached = webStates[key] { return cached }
+        let loaded = (try? product.privateState.load(key,as:JSONValue.self)) ?? .object([:])
+        webStates[key] = loaded
+        return loaded
+    }
     func saveWebState(_ s:AIConversation,_ state:JSONValue) throws{guard try state.data().count<=65536 else{throw ClientError.limitExceeded};var allowed=state.object.filter{["tail","anchor","expanded","questions"].contains($0.key)}
         let ids=Set(s.pending.map{$0["id"].string});allowed["questions"] = .object(state["questions"].object.filter{ids.contains($0.key)})
-        try product.privateState.save(JSONValue.object(allowed),name:"ai-web:"+s.pcID.uuidString+":"+s.id)}
+        let value = JSONValue.object(allowed), key = "ai-web:"+s.pcID.uuidString+":"+s.id
+        webStates[key] = value
+        try product.privateState.save(value,name:key)}
     func openDirectory(_ s:AIConversation,path:String){let parent=(path as NSString).deletingLastPathComponent;directoryLocation=(s.pcID,s.directory+"/"+parent)}
     func configure(_ s:AIConversation,model:String?=nil,provider:String?=nil,mode:String?=nil,effort:String?=nil,confirmed:String?=nil) async throws{
         guard let current=conversations[s.id],current.pcID==s.pcID,current.raw["controlVersion"]==s.raw["controlVersion"],current.raw["settingsVersion"]==s.raw["settingsVersion"],current.state=="idle",current.pending.isEmpty else{throw ClientError.readOnly}
@@ -401,6 +454,7 @@ struct AIRefreshFence {
         }
         guard owner==epoch else{throw CancellationError()}
         guard text.utf8.count<=16*1024*1024 else{throw ClientError.limitExceeded}
+        cleanupExportDirectory()
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true);try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         let target=root.appendingPathComponent("termlink-"+String(s.id.prefix(8))+".md");try Data(text.utf8).write(to:target,options:[.atomic,.completeFileProtection]);exportURL=target
     }

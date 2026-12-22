@@ -27,8 +27,8 @@
     {
       "path": "native/terminal-core/ios/TermLinkTerminalCore.xcframework/ios-arm64/TermLinkTerminalCore.framework/TermLinkTerminalCore",
       "platform": "ios",
-      "sha256": "b97d7d2a0f4ae2cd6d05a3b61b7d38185d5231cc5a6d6c8c2e9f98a29e6b5071",
-      "size": 20303016
+      "sha256": "03cbd396679579510aaadecd612ade480c1cb4c610e6d36b4fc45f24e5431541",
+      "size": 20303128
     },
     {
       "path": "native/terminal-core/ios/TermLinkTerminalCore.xcframework/ios-arm64_x86_64-simulator/TermLinkTerminalCore.framework/Headers/termlink_terminal.h",
@@ -51,12 +51,12 @@
     {
       "path": "native/terminal-core/ios/TermLinkTerminalCore.xcframework/ios-arm64_x86_64-simulator/TermLinkTerminalCore.framework/TermLinkTerminalCore",
       "platform": "ios",
-      "sha256": "972c1eb2bf247f0324022130da48c175f723005f8a284bba4ee89474c5c06e11",
-      "size": 40660600
+      "sha256": "bfda250a37add8a9a3f33b2c62475c96d868067a85b7a702889faa430d32c53e",
+      "size": 40660920
     }
   ],
   "repository": "git@github.com:myucxy/terminal-core.git",
-  "revision": "f51936441dea83fa2f9459386fb6c35b90102979",
+  "revision": "0d5b8d9fbdfc9c6cbb21588b729eefa916d9d221",
   "schema_version": 2,
   "source_dirty": false,
   "toolchain": "1.97.1"

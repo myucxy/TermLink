@@ -12,6 +12,10 @@ import Combine
     @Published private(set) var error: String?
     @Published private(set) var canInput = false
     @Published private(set) var controlNotice: String?
+    @Published private(set) var hostEnd: TerminalSessionEnd?
+    var canTerminate: Bool { !ended && !closed }
+    var hasTerminationRoute: Bool { attached && !closed }
+    var protocolDiagnostic: TerminalProtocolDiagnostic? { hostEnd?.diagnostic }
     private var controlRequest: Task<Void, Error>?
     private var automaticControl: Task<Void, Never>?
     private var controlGeneration = UUID()
@@ -19,7 +23,10 @@ import Combine
     private var ended = false
     let session:TerminalSession
     private let pc:PC,relay:RelayClient,api:APIClient,identity:DeviceIdentity,state:SecureState
-    private var core:TLTerminalBridge?,ack:UInt64=0,inputSequence:UInt64=0,localInputEpoch:UInt64=0
+    private var core:TLTerminalBridge?,ack:UInt64=0,appliedSequence:UInt64=0,localInputEpoch:UInt64=0
+    private var pendingAckTask:Task<Void,Never>?
+    private var lastDurableSave = Date.distantPast
+    private var extendedInput = false
     private var lease:UUID?,leaseVersion:UInt64=0,leaseExpiry=Date.distantPast
     private var leaseUsable = false
     private var renewal:Task<Void,Never>?,deadline:Task<Void,Never>?,resizeTask:Task<Void,Never>?,attachID=UUID(),attached=false,closed=false
@@ -52,11 +59,12 @@ import Combine
         var payload=ProtoMessage();payload.set(1,ack);payload.set(2,try identity.publicExchange);payload.set(4,attachID.bytes)
         // Advertise only implemented decoder contracts. Graphics/Unicode16 require their own native frame adapters.
         for c in ["terminal_attach_v1","terminal_state_2_21_v2","terminal_host_geometry_v1","terminal_host_theme_v1","terminal_host_resize_v1"]{payload.add(3,Data(c.utf8))}
-        _=try await relay.send(route:session.id,type:.subscribe,payload:payload)
         status="正在确认终端协议"
-        deadline=Task{[weak self] in do{try await Task.sleep(for:.seconds(15));guard let self,self.incarnation==owner,!self.attached else{return};self.invalidate("主机未及时确认终端协议，请重新打开会话。")}catch{}}
+        deadline=Task{[weak self] in do{try await Task.sleep(for:.seconds(15));guard let self,self.incarnation==owner,!self.attached,self.hostEnd == nil else{return};self.invalidate("主机未及时确认终端协议，可从菜单重新连接。")}catch{}}
+        do { _ = try await relay.send(route:session.id,type:.subscribe,payload:payload) }
+        catch { if owner == incarnation { deadline?.cancel() }; throw error }
     }
-    func invalidate(_ reason:String){cancelControlRequest();canInput=false;leaseUsable=false;lease=nil;attached=false;presentation.reset(core:core);historyDeadline?.cancel();bootstrap=[];snapshotID=nil;snapshotBytes=Data();renewal?.cancel();deadline?.cancel();resizeTask?.cancel();status="状态待确认";error=reason;incarnation=UUID()}
+    func invalidate(_ reason:String,preservingFrame:Bool=false){cancelControlRequest();pendingAckTask?.cancel();pendingAckTask=nil;appliedSequence=ack;canInput=false;leaseUsable=false;lease=nil;attached=false;if preservingFrame{presentation.end(core:core)}else{presentation.reset(core:core)};historyDeadline?.cancel();bootstrap=[];snapshotID=nil;snapshotBytes=Data();renewal?.cancel();deadline?.cancel();resizeTask?.cancel();status="状态待确认";error=reason;incarnation=UUID()}
     func close(){guard !closed else{return};let held=lease;closed=true;invalidate("会话视图已关闭。");relay.unbindSession(session.id);core=nil
         if let held{let api=api,id=session.id;Task{_=try? await api.request("/v1/sessions/\(id)/lease/\(held)",method:"DELETE",idempotency:UUID())}}
     }
@@ -198,18 +206,18 @@ import Combine
     }
     func releaseControl() async throws{cancelAutomaticControl();guard let id=lease else{return};canInput=false;leaseUsable=false;lease=nil;renewal?.cancel();status="只读";_=try await api.request("/v1/sessions/\(session.id)/lease/\(id)",method:"DELETE",idempotency:UUID());activity?.record("lease-released","释放了「\(title)」的控制权")}
     func text(_ text:String) async throws {
-        guard !text.isEmpty,text.utf8.count<=65536 else{throw ClientError.limitExceeded}
+        guard !text.isEmpty,text.utf8.count<=TerminalInputSize.maximumSourceBytes else{throw ClientError.limitExceeded}
         var data=Data()
         for scalar in text.unicodeScalars {
             let key:UInt32=scalar.value==10 || scalar.value==13 ? 2:1
             guard let encoded=try core?.encodeKey(key,scalar:key==1 ? scalar.value:0,modifiers:0,paste:nil) else{throw ClientError.readOnly};data.append(encoded)
         }
-        try await input(data,typedKind:4)
+        try await input(data)
     }
     func key(_ key:UInt32,modifiers:UInt32=0) async throws {
         guard let data=try core?.encodeKey(key,scalar:0,modifiers:modifiers,paste:nil) else{throw ClientError.readOnly}
         // RAW_BYTES preserves the core's negotiated input encoding, including application cursor modes.
-        try await input(data,typedKind:4)
+        try await input(data)
     }
     /// Custom dock shortcut: quick input goes through the text path, combinations through the
     /// core's key encoder with the stored canonical modifiers (mirrors Android dispatchTerminalCustomShortcut).
@@ -217,14 +225,16 @@ import Combine
         if shortcut.kind == .quickInput { try await text(shortcut.text) }
         else {
             guard let data=try core?.encodeKey(shortcut.key,scalar:shortcut.key==1 ? shortcut.scalar:0,modifiers:shortcut.modifiers,paste:nil) else{throw ClientError.readOnly}
-            try await input(data,typedKind:4)
+            try await input(data)
         }
     }
-    func paste(_ data:Data) async throws{guard data.count<=65536,let encoded=try core?.encodeKey(0,scalar:0,modifiers:0,paste:data) else{throw ClientError.limitExceeded};try await input(encoded,typedKind:4)}
-    private func input(_ data:Data,typedKind:UInt64,text:String="") async throws {
+    func paste(_ data:Data) async throws{guard data.count<=TerminalInputSize.maximumSourceBytes,let encoded=try core?.encodeKey(0,scalar:0,modifiers:0,paste:data) else{throw ClientError.limitExceeded};try await input(encoded)}
+    private func input(_ data:Data) async throws {
         guard canInput,!frozen,attached,let lease,Date()<leaseExpiry,relay.state == .connected else{throw ClientError.readOnly}
-        inputSequence+=1;var p=ProtoMessage();p.set(1,UUID().bytes);p.set(2,lease.bytes);p.set(3,leaseVersion);p.set(4,inputSequence);p.set(5,data);p.set(6,localInputEpoch)
-        var typed=ProtoMessage();typed.set(1,UInt64(1));typed.set(2,typedKind);if typedKind==1{typed.set(3,text)}else{typed.set(6,data)};p.set(7,typed.encoded())
+        try TerminalInputSize.validate(data, platform: pc.platform, extended: extendedInput)
+        let inputSequence = try relay.nextInputSequence(state: state)
+        var p=ProtoMessage();p.set(1,UUID().bytes);p.set(2,lease.bytes);p.set(3,leaseVersion);p.set(4,inputSequence);p.set(5,data);p.set(6,localInputEpoch)
+        var typed=ProtoMessage();typed.set(1,UInt64(1));typed.set(2,UInt64(4));typed.set(6,data);p.set(7,typed.encoded())
         _=try await relay.send(route:session.id,type:.input,payload:p)
     }
     /// Explicit window resize mirroring Android `requestWindowResize`: measured metrics apply a
@@ -257,28 +267,33 @@ import Combine
     }
     func terminate() async throws {
         let p=try await relay.request(route:session.id,type:.terminate,response:.terminateResponse,capability:"host_history_v1"){id in var p=ProtoMessage();p.set(1,id.bytes);p.set(2,"USER_FORCE_CLOSE");return p}
-        guard p.uint(2)==1,try p.text(3).isEmpty else{throw ClientError.unavailable("电脑尚未确认结束会话。")}
+        try TerminalSessionControl.validateTermination(p)
     }
     private func receive(_ event:RelayClient.Opened) async throws {
         guard !closed else{return};let p=event.payload
         if event.type == .attachResult {
-            guard p.bytes(1)==attachID.bytes,try p.text(3).isEmpty,try p.text(2)=="terminal_state_2_21_v2" else{invalidate("此会话需要尚未接入的 iOS 终端图形／Unicode16 核心能力。");return}
+            guard p.bytes(1)==attachID.bytes else{return}
+            let attachError = try p.text(3)
+            if attachError == "SESSION_NOT_FOUND" { invalidate("电脑已找不到这个会话。请在设备页刷新会话列表。"); return }
+            guard attachError.isEmpty,try p.text(2)=="terminal_state_2_21_v2" else{invalidate("此会话需要尚未接入的 iOS 终端图形／Unicode16 核心能力。");return}
+            extendedInput = p.values(4).contains { $0.wire == 2 && $0.data == TerminalInputSize.extendedCapability }
             deadline?.cancel();attached=true;status="只读";try await requestSnapshot();return
         }
         if event.type == .historyResponse {try await historyChunk(p);return}
-        if event.type == .leaseRevoked || event.type == .leaseDenied {cancelAutomaticControl();canInput=false;leaseUsable=false;lease=nil;status="只读";localInputEpoch=max(localInputEpoch,p.uint(5));if event.type == .leaseRevoked{activity?.record("lease-revoked","「\(title)」的控制权已被释放")};return}
+        if event.type == .leaseRevoked || event.type == .leaseDenied {cancelAutomaticControl();canInput=false;leaseUsable=false;lease=nil;if !ended{status="只读"};localInputEpoch=max(localInputEpoch,p.uint(5));if event.type == .leaseRevoked{activity?.record("lease-revoked","「\(title)」的控制权已被释放")};return}
         if event.type == .leaseGranted {return}
         guard attached else{return}
         guard [.output,.resizeApplied,.geometry,.hostTheme,.hostResize,.gap,.upsert,.removed,.theme,.started,.ended,.interrupted,.brokerOutput,.inputAccepted,.inputRejected].contains(event.type) else{return}
+        guard event.sequence>appliedSequence else{return}
+        if event.type == .ended || event.type == .interrupted { recordSessionEnd(event) }
         if snapshotID != nil {guard bootstrap.count<128 else{throw ClientError.limitExceeded};bootstrap.append(event);return}
-        guard event.sequence>ack else{return}
-        guard event.sequence==ack+1 else{canInput=false;status="恢复历史中";try await requestSnapshot();return}
+        guard event.sequence==appliedSequence+1 else{canInput=false;if !ended{status="恢复历史中"};try await requestSnapshot();return}
         do{
             switch event.type {
             case .output:try core?.applyData(p.bytes(1),kind:1,sequence:event.sequence,columns:0,rows:0)
             case .inputAccepted,.inputRejected:
                 guard let core else{throw ClientError.readOnly}
-                if let reason=try TerminalInputResult.apply(type:event.type,payload:p,sequence:event.sequence,to:core){
+                if let reason=try TerminalInputResult.apply(type:event.type,payload:p,sequence:event.sequence,to:core), !ended {
                     canInput=false;leaseUsable=false;lease=nil;renewal?.cancel();status="只读";error=reason
                 }
             case .resizeApplied:
@@ -288,17 +303,54 @@ import Combine
             case .hostTheme:try core?.applyData(p.bytes(1),kind:6,sequence:event.sequence,columns:0,rows:0)
             case .gap:canInput=false;try await requestSnapshot();return
             case .brokerOutput:invalidate("当前 iOS 终端未支持 Broker 图形捕获。");return
-            case .ended,.interrupted:ended=true;cancelAutomaticControl();canInput=false;leaseUsable=false;lease=nil;status="已结束";fallthrough
-            case .upsert,.removed,.theme,.started,.hostResize:try core?.applyData(Data(),kind:3,sequence:event.sequence,columns:0,rows:0)
+            case .ended,.interrupted,.upsert,.removed,.theme,.started,.hostResize:try core?.applyData(Data(),kind:3,sequence:event.sequence,columns:0,rows:0)
             default:return
             }
             guard let raw=try core?.renderFrame() else{throw ClientError.readOnly};let next=try TerminalFrame.decode(raw)
             guard next.nextSequence==event.sequence+1 else{throw ClientError.protocolViolation("applied sequence")}
-            // Never acknowledge bytes that the native core could not validate and apply.
-            // Persist the validated native snapshot before advancing the durable event acknowledgement.
-            guard let snapshot=try core?.exportSnapshot() else{throw ClientError.readOnly}
-            try state.save(PersistedTerminalSnapshot(version:1,ack:event.sequence,localInputEpoch:localInputEpoch,snapshot:snapshot),name:PersistedTerminalSnapshot.storageName(session.id));presentation.updateLive(next);ack=event.sequence;try await acknowledge()
-        }catch{invalidate("终端状态校验失败，已停止输入与 ACK。");throw error}
+            presentation.updateLive(next)
+            appliedSequence = event.sequence
+            // Coalesce snapshot export + encrypted save + ACK during high-rate output bursts,
+            // while strictly persisting the validated native snapshot BEFORE advancing ack.
+            let flushNow = event.type != .output || appliedSequence - ack >= 16 || Date().timeIntervalSince(lastDurableSave) >= 0.12
+            if flushNow {
+                try await flushDurableAck()
+            } else if pendingAckTask == nil {
+                let owner = incarnation
+                pendingAckTask = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: .milliseconds(120))
+                        guard let self, self.incarnation == owner, !self.closed else { return }
+                        self.pendingAckTask = nil
+                        try await self.flushDurableAck()
+                    } catch is CancellationError {} catch {
+                        if let self, self.incarnation == owner {
+                            self.invalidate("终端状态校验失败，已停止输入与 ACK。", preservingFrame: self.ended)
+                            if let hostEnd = self.hostEnd { self.status = hostEnd.status }
+                        }
+                    }
+                }
+            }
+        }catch{invalidate("终端状态校验失败，已停止输入与 ACK。",preservingFrame:ended);if let hostEnd{status=hostEnd.status};throw error}
+    }
+    private func flushDurableAck() async throws {
+        pendingAckTask?.cancel(); pendingAckTask = nil
+        guard appliedSequence > ack, let core else { return }
+        let snapshot = try core.exportSnapshot()
+        try state.save(PersistedTerminalSnapshot(version: 1, ack: appliedSequence, localInputEpoch: localInputEpoch, snapshot: snapshot), name: PersistedTerminalSnapshot.storageName(session.id))
+        lastDurableSave = Date()
+        ack = appliedSequence
+        try await acknowledge()
+    }
+    // The event has passed the Relay's peer/epoch/AEAD and stale-event fences.
+    func recordSessionEnd(_ event: RelayClient.Opened) {
+        guard !closed, event.route == session.id, event.type == .ended || event.type == .interrupted else { return }
+        ended = true
+        cancelAutomaticControl()
+        canInput = false; leaseUsable = false; lease = nil
+        renewal?.cancel(); resizeTask?.cancel()
+        let result = TerminalSessionEnd(event)
+        hostEnd = result; status = result.status; error = nil
     }
     private func acknowledge() async throws{var p=ProtoMessage();p.set(1,ack);_=try await relay.send(route:session.id,type:.ack,payload:p,acknowledgement:ack)
         if relay.capabilities.contains("flow_control_v1"){var flow=ProtoMessage();flow.set(1,ack);flow.set(2,UInt64(32));flow.set(3,UInt64(3*1024*1024));flow.set(6,UInt64(1));_=try await relay.send(route:session.id,type:.flow,payload:flow,acknowledgement:ack)}
@@ -311,7 +363,16 @@ import Combine
         endHistory(restoreInput:false)
         let id=UUID();snapshotID=id;snapshotObject=nil;snapshotBytes=Data();snapshotIndex=0;bootstrap=[]
         var p=ProtoMessage();p.set(1,id.bytes);p.set(2,UInt64(1));p.add(8,Data("terminal_state_2_21_v2".utf8));_=try await relay.send(route:session.id,type:.historyRequest,payload:p)
-        let owner=incarnation;deadline?.cancel();deadline=Task{[weak self] in do{try await Task.sleep(for:.seconds(90));guard let self,self.incarnation==owner,self.snapshotID==id else{return};self.invalidate("主机历史同步超时，请重新打开会话。")}catch{}}
+        let owner=incarnation;deadline?.cancel();deadline=Task{[weak self] in
+            do {
+                try await Task.sleep(for:.seconds(90))
+                guard let self,self.incarnation==owner,self.snapshotID==id else{return}
+                if let hostEnd=self.hostEnd {
+                    self.invalidate(hostEnd.status,preservingFrame:true)
+                    self.status=hostEnd.status;self.error=nil
+                } else { self.invalidate("主机历史同步超时，可从菜单重新连接。") }
+            } catch {}
+        }
     }
     private func historyChunk(_ p:ProtoMessage) async throws {
         guard let id=snapshotID,p.bytes(1)==id.bytes else{return}
@@ -338,7 +399,7 @@ import Combine
         try core?.importSnapshot(plain);guard let raw=try core?.renderFrame() else{throw ClientError.readOnly}
         let rendered=try TerminalFrame.decode(raw);guard rendered.nextSequence==container.uint(7)+1 else{throw ClientError.protocolViolation("snapshot sequence")}
         try state.save(PersistedTerminalSnapshot(version:1,ack:container.uint(7),localInputEpoch:container.uint(17),snapshot:plain),name:PersistedTerminalSnapshot.storageName(session.id))
-        presentation.updateLive(rendered);ack=container.uint(7);localInputEpoch=container.uint(17);snapshotID=nil;snapshotBytes=Data();deadline?.cancel();try await acknowledge();activity?.record("snapshot-restored","「\(title)」历史缺口已恢复，终端画面已重建")
+        lastDurableSave=Date();presentation.updateLive(rendered);ack=container.uint(7);appliedSequence=ack;localInputEpoch=container.uint(17);snapshotID=nil;snapshotBytes=Data();deadline?.cancel();try await acknowledge();activity?.record("snapshot-restored","「\(title)」历史缺口已恢复，终端画面已重建")
         let waiting=bootstrap;bootstrap=[];for event in waiting{try await receive(event)}
         startAutomaticControlIfReady()
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
 
-struct DeviceRecord: Identifiable, Sendable {
+struct DeviceRecord: Identifiable, Sendable, Equatable {
     let id: UUID, type: String, name: String, trust: String, exchangeKey: Data, keyEpoch: Int64
     init(_ value: JSONValue) throws {
         guard let id = UUID(uuidString: value["id"].string) else { throw ClientError.invalidResponse("device.id") }
@@ -10,7 +10,7 @@ struct DeviceRecord: Identifiable, Sendable {
         guard exchangeKey.count == 32 else { throw ClientError.invalidResponse("device key") }
     }
 }
-struct PC: Identifiable, Sendable {
+struct PC: Identifiable, Sendable, Equatable {
     let id: UUID, deviceID: UUID, name: String, version: String, online: Bool, routing: Bool, platform: String, capabilities: Set<String>, commands: [JSONValue]
     let keyEpoch: Int64
     var canBrowseFiles: Bool { online && routing && capabilities.contains("file_operations_v1") }
@@ -27,7 +27,7 @@ struct PC: Identifiable, Sendable {
         keyEpoch = value["key_epoch"].integer
     }
 }
-struct TerminalSession: Identifiable, Sendable {
+struct TerminalSession: Identifiable, Sendable, Equatable {
     let id: UUID, pcID: UUID
     var title: String, shell: String, lifecycle: String, columns: Int, rows: Int, lastSequence: UInt64
     var canOpen: Bool { lifecycle != "UNKNOWN" }

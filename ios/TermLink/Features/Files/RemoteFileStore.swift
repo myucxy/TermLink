@@ -13,18 +13,71 @@ import Combine
     @Published var error:String?
     @Published var nextOffset:Int64?
     @Published var parentPath:String?
-    private var jobs:[UUID:Task<Void,Never>]=[:]
+    private struct Job { let ticket: FileDownloadTicket; let task: Task<Void, Never> }
+    private var jobs: [UUID: Job] = [:], cancellations: [UUID: Job] = [:]
+    private var recovery: Task<Void, Never>?
+    private var authority = FileDownloadAuthority()
+    private let persistence = FileDownloadPersistence()
+    private var revision: UInt64 = 0, favoritesRevision: UInt64 = 0
+    private var restored = false
+    @Published private var verified = Set<UUID>()
+    @Published private(set) var activeDownloads = Set<UUID>()
     private var favorites:[String:[String]]=[:]
     private unowned let product:ProductStore
     private var epoch=UUID()
     lazy var cliCreation = CLICreationStore(product: product)
     init(product:ProductStore){self.product=product}
-    func restore(){do{downloads=try product.privateState.load("downloads",as:[DownloadRecord].self) ?? [];favorites=try product.privateState.load("directory-favorites",as:[String:[String]].self) ?? [:];for i in downloads.indices where !["COMPLETED","CANCELLED"].contains(downloads[i].status){downloads[i].status="RESUMING"}}catch{product.report(error)}}
-    private func save(){do{try product.privateState.save(downloads,name:"downloads");try product.privateState.save(favorites,name:"directory-favorites")}catch{product.report(error)}}
-    func reset(){epoch=UUID();cliCreation.reset();jobs.values.forEach{$0.cancel()};jobs=[:];entries=[];downloads=[];pcID=nil;path="";query="";busy=false;error=nil;favorites=[:]}
-    func pause(){jobs.values.forEach{$0.cancel()}}
+    func restore() async {
+        guard !restored else { return }; restored = true
+        let owner = epoch, generation = authority.generation, state = product.privateState
+        do {
+            let (saved, savedFavorites) = try await persistence.load(state, generation: generation)
+            guard owner == epoch else { return }
+            var ids = Set(downloads.map(\.id))
+            downloads += saved.filter { ids.insert($0.id).inserted }.map { record in
+                var next = record
+                if !["COMPLETED", "CANCELLED"].contains(next.status) { next.status = "RESUMING"; next.error = "等待重新确认下载结果。" }
+                return next
+            }
+            if favorites.isEmpty { favorites = savedFavorites }
+            // Completed history stays usable offline; only near-finished tasks query the server.
+            recovery = Task { [weak self] in
+                for item in saved where item.status != "CANCELLED" {
+                    guard let self, self.epoch == owner, !Task.isCancelled else { return }
+                    guard let current = self.downloads.first(where: { $0.id == item.id }), self.jobs[item.id] == nil,
+                          current.status != "CANCELLED" else { continue }
+                    if current.status == "COMPLETED" {
+                        if let task = self.verifyCompleted(current) { await task.value }
+                    } else if FileDownloadRecovery.shouldRecoverAutomatically(item), let api = self.product.api, let identity = self.product.identity {
+                        let receiver = FileTransferReceiver(api: api, identity: identity, record: current)
+                        if let task = self.start(current, receiver: receiver, recoveryOnly: true) { await task.value }
+                    }
+                }
+            }
+        } catch is CancellationError {} catch { if owner == epoch { product.report(error) } }
+    }
+    private func saveDownloads() async throws {
+        revision &+= 1
+        try await persistence.save(downloads, state: product.privateState, generation: authority.generation, revision: revision)
+    }
+    func reset() {
+        epoch = UUID(); authority.reset(); restored = false; verified = []; revision = 0; favoritesRevision = 0
+        cliCreation.reset(); recovery?.cancel(); recovery = nil
+        jobs.values.forEach { $0.task.cancel() }; cancellations.values.forEach { $0.task.cancel() }
+        jobs = [:]; cancellations = [:]; activeDownloads = []; entries = []; downloads = []
+        pcID = nil; path = ""; query = ""; busy = false; error = nil; favorites = [:]
+    }
+    func pause() { recovery?.cancel(); jobs.values.forEach { $0.task.cancel() } }
     var currentFavorites:[String]{guard let pcID else{return []};return favorites[pcID.uuidString] ?? []}
-    func toggleFavorite(){guard let pcID,!path.isEmpty else{return};var a=currentFavorites;if a.contains(path){a.removeAll{$0==path}}else{a.insert(path,at:0)};favorites[pcID.uuidString]=Array(a.prefix(128));save()}
+    func toggleFavorite() {
+        guard let pcID, !path.isEmpty else { return }
+        var values = currentFavorites
+        if values.contains(path) { values.removeAll { $0 == path } } else { values.insert(path, at: 0) }
+        favorites[pcID.uuidString] = Array(values.prefix(128)); favoritesRevision &+= 1
+        let snapshot = favorites, state = product.privateState, generation = authority.generation, version = favoritesRevision, owner = epoch
+        Task { do { try await persistence.saveFavorites(snapshot, state: state, generation: generation, revision: version) }
+            catch is CancellationError {} catch { if owner == epoch { product.report(error) } } }
+    }
     func list(pc:UUID,path:String,offset:Int64=0) async {
         guard !busy else{return};let owner=epoch;busy=true;defer{if owner==epoch{busy=false}};error=nil
         do{
@@ -98,148 +151,308 @@ import Combine
         guard let id=UUID(uuidString:created["file_operation"]["id"].string) else{throw ClientError.invalidResponse("download ID")}
         let name=entry.name.replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"\\",with:"_")+(entry.directory ? ".zip":"")
         let record=DownloadRecord(id:UUID(),pcID:pc.id,operationID:id,path:entry.id,filename:name,directoryZIP:entry.directory,expectedBytes:0,received:0,status:"PREPARING",digest:Data())
-        downloads.append(record);save();start(record,pc:pc,device:device,api:api,identity:identity)
+        try FileTransferDescriptor.validateIdentity(created, record: record, requester: identity.id)
+        downloads.append(record); try await saveDownloads()
+        guard owner == epoch else { throw CancellationError() }
+        _ = start(record, receiver: FileTransferReceiver(api: api, identity: identity, pc: pc, device: device, record: record))
     }
-    func retry(_ id:UUID){guard let record=downloads.first(where:{$0.id==id}),let pc=product.pcs.first(where:{$0.id==record.pcID}),let device=product.devices.first(where:{$0.id==pc.deviceID}),let api=product.api,let identity=product.identity else{return};start(record,pc:pc,device:device,api:api,identity:identity)}
-    private func start(_ record:DownloadRecord,pc:PC,device:DeviceRecord,api:APIClient,identity:DeviceIdentity){guard jobs[record.id]==nil else{return};let owner=epoch;jobs[record.id]=Task{[weak self] in guard let self else{return};defer{if self.epoch==owner{self.jobs.removeValue(forKey:record.id)}};do{
-        let receiver=FileTransferReceiver(api:api,identity:identity,pc:pc,device:device,record:record)
-        try await receiver.receive{value in if self.epoch==owner{self.update(value)}}
-        guard self.epoch==owner else{throw CancellationError()}
-        let latest=try await api.request("/v1/pcs/\(pc.id)/file-operations/\(record.operationID)")
-        _=try await self.wait(pc:pc.id,id:record.operationID,initial:latest)
-        guard self.epoch==owner,var done=self.downloads.first(where:{$0.id==record.id}) else{throw CancellationError()}
-        done.status="COMPLETED";done.error=nil;self.update(done)
-    }catch is CancellationError{if self.epoch==owner{self.setError(record.id,"已暂停，可重试。",status:"RESUMING")}}catch{if self.epoch==owner{self.setError(record.id,error.localizedDescription,status:"FAILED")}}}}
-    private func update(_ value:DownloadRecord){if let i=downloads.firstIndex(where:{$0.id==value.id}){downloads[i]=value;save()}}
-    private func setError(_ id:UUID,_ text:String,status:String){if let i=downloads.firstIndex(where:{$0.id==id}){downloads[i].error=text;downloads[i].status=status;save()}}
-    func cancel(_ id:UUID){jobs[id]?.cancel();guard let r=downloads.first(where:{$0.id==id}),let api=product.api else{return};let owner=epoch;Task{do{_=try await api.request("/v1/pcs/\(r.pcID)/file-operations/\(r.operationID)",method:"DELETE",idempotency:UUID());guard owner==epoch else{return};setError(id,"已取消",status:"CANCELLED")}catch{if owner==epoch{product.report(error)}}}}
-    func removeRecord(_ id:UUID){guard jobs[id]==nil,let record=downloads.first(where:{$0.id==id}) else{return}
-        do{let url=try FileTransferReceiver.cacheURL(record);if FileManager.default.fileExists(atPath:url.path){try FileManager.default.removeItem(at:url)};downloads.removeAll{$0.id==id};save()}catch{product.report(error)}
+    func retry(_ id: UUID) {
+        guard !activeDownloads.contains(id), let record = downloads.first(where: { $0.id == id }), record.status != "CANCELLED" else { return }
+        if record.status == "COMPLETED" { _ = verifyCompleted(record); return }
+        guard let pc = product.pcs.first(where: { $0.id == record.pcID }), let device = product.devices.first(where: { $0.id == pc.deviceID }),
+              let api = product.api, let identity = product.identity else { return }
+        _ = start(record, receiver: FileTransferReceiver(api: api, identity: identity, pc: pc, device: device, record: record))
     }
-    func localFile(_ r:DownloadRecord) throws -> URL {try FileTransferReceiver.cacheURL(r)}
+    @discardableResult private func verifyCompleted(_ record: DownloadRecord) -> Task<Void, Never>? {
+        guard record.status == "COMPLETED", jobs[record.id] == nil, cancellations[record.id] == nil else { return nil }
+        let ticket = authority.begin(record.id); activeDownloads.insert(record.id); verified.remove(record.id)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.jobs[record.id]?.ticket == ticket { self.jobs.removeValue(forKey: record.id) }
+                if self.authority.generation == ticket.generation, self.jobs[record.id] == nil { self.activeDownloads.remove(record.id) }
+            }
+            do {
+                let completed = try await FileDownloadRecovery.confirmedLocally(record, url: FileDownloadDestination.url(record))
+                try Task.checkCancellation(); try await self.update(completed, ticket: ticket)
+            } catch {
+                guard self.authority.contains(ticket) else { return }
+                var saved = record
+                saved.error = error is CancellationError ? "本机校验已暂停，可重新校验。" : "本机文件未通过校验，暂不能导出。可重新校验或移除记录。"
+                do { try await self.update(saved, ticket: ticket) } catch is CancellationError {} catch { self.product.report(error) }
+            }
+        }
+        jobs[record.id] = .init(ticket: ticket, task: task)
+        return task
+    }
+    @discardableResult private func start(_ record: DownloadRecord, receiver: FileTransferReceiver, recoveryOnly: Bool = false) -> Task<Void, Never>? {
+        guard jobs[record.id] == nil, cancellations[record.id] == nil else { return nil }
+        let ticket = authority.begin(record.id); activeDownloads.insert(record.id); verified.remove(record.id)
+        var started = record; started.status = recoveryOnly ? "VERIFYING" : "PREPARING"; started.error = nil
+        if let index = downloads.firstIndex(where: { $0.id == record.id }) { downloads[index] = started }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.jobs[record.id]?.ticket == ticket { self.jobs.removeValue(forKey: record.id) }
+                if self.authority.generation == ticket.generation, self.jobs[record.id] == nil, self.cancellations[record.id] == nil { self.activeDownloads.remove(record.id) }
+            }
+            do {
+                try await self.update(started, ticket: ticket)
+                let completed: DownloadRecord?
+                if recoveryOnly { completed = try await receiver.restoreCompleted() }
+                else { completed = try await receiver.receive { [weak self] value in
+                    guard let self else { throw CancellationError() }; try await self.update(value, ticket: ticket)
+                } }
+                try Task.checkCancellation()
+                guard self.authority.contains(ticket) else { return }
+                if let completed { try await self.update(completed, ticket: ticket) }
+                else {
+                    var current = await receiver.snapshot; current.status = "RESUMING"; current.error = "已暂停，可查询并续传。"
+                    try await self.update(current, ticket: ticket)
+                }
+            } catch {
+                guard self.authority.contains(ticket) else { return }
+                var current = await receiver.snapshot
+                current.status = error is CancellationError || Task.isCancelled ? "RESUMING" : "FAILED"
+                current.error = current.status == "RESUMING" ? "已暂停，可查询并续传。" : error.localizedDescription
+                do { try await self.update(current, ticket: ticket) } catch is CancellationError {} catch { self.product.report(error) }
+            }
+        }
+        jobs[record.id] = .init(ticket: ticket, task: task)
+        return task
+    }
+    private func update(_ value: DownloadRecord, ticket: FileDownloadTicket) async throws {
+        guard authority.contains(ticket), let index = downloads.firstIndex(where: { $0.id == value.id }) else { throw CancellationError() }
+        downloads[index] = value
+        try await saveDownloads()
+        guard authority.contains(ticket) else { throw CancellationError() }
+        if value.status == "COMPLETED", value.error == nil { verified.insert(value.id) }
+    }
+    func cancel(_ id: UUID) {
+        guard cancellations[id] == nil, let record = downloads.first(where: { $0.id == id }), !["COMPLETED", "CANCELLED"].contains(record.status),
+              let api = product.api, let identity = product.identity else { return }
+        let previous = jobs[id]?.task
+        previous?.cancel(); verified.remove(id)
+        let ticket = authority.begin(id); activeDownloads.insert(id)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.cancellations[id]?.ticket == ticket { self.cancellations.removeValue(forKey: id) }
+                if self.authority.generation == ticket.generation, self.jobs[id] == nil, self.cancellations[id] == nil { self.activeDownloads.remove(id) }
+            }
+            do {
+                var cancelling = record; cancelling.status = "CANCELLING"; cancelling.error = nil
+                try await self.update(cancelling, ticket: ticket)
+                await previous?.value
+                try Task.checkCancellation()
+                let result: JSONValue
+                do { result = try await api.request("/v1/pcs/\(record.pcID)/file-operations/\(record.operationID)", method: "DELETE", idempotency: UUID()) }
+                catch let error as APIError where error.status == 409 {
+                    let receiver = FileTransferReceiver(api: api, identity: identity, record: record)
+                    guard let completed = try await receiver.restoreCompleted() else { throw error }
+                    try await self.update(completed, ticket: ticket); return
+                }
+                try FileTransferDescriptor.validateIdentity(result, record: record, requester: identity.id)
+                guard result["file_operation"]["status"].string == "CANCELLED" else { throw ClientError.unavailable("取消结果尚未确认，请重新查询。") }
+                var cancelled = record; cancelled.status = "CANCELLED"; cancelled.error = nil
+                try await self.update(cancelled, ticket: ticket)
+            } catch {
+                guard self.authority.contains(ticket) else { return }
+                var failed = self.downloads.first(where: { $0.id == id }) ?? record
+                failed.status = "RESUMING"; failed.error = "取消结果尚未确认，请重新查询。"
+                do { try await self.update(failed, ticket: ticket) } catch is CancellationError {} catch { self.product.report(error) }
+            }
+        }
+        cancellations[id] = .init(ticket: ticket, task: task)
+    }
+    func removeRecord(_ id: UUID) {
+        guard !activeDownloads.contains(id), let record = downloads.first(where: { $0.id == id }) else { return }
+        let ticket = authority.begin(id); activeDownloads.insert(id); verified.remove(id)
+        Task {
+            defer { if authority.contains(ticket) { activeDownloads.remove(id) } }
+            do {
+                try await FileDownloadDestination.remove(record)
+                guard authority.contains(ticket) else { return }
+                downloads.removeAll { $0.id == id }
+                try await saveDownloads()
+                guard authority.contains(ticket) else { return }
+                authority.retire(id); activeDownloads.remove(id)
+            } catch { if authority.contains(ticket) { product.report(error) } }
+        }
+    }
+    func canExport(_ record: DownloadRecord) -> Bool {
+        verified.contains(record.id) && record.status == "COMPLETED" && downloads.contains {
+            $0.id == record.id && $0.status == "COMPLETED" && $0.digest == record.digest && $0.expectedBytes == record.expectedBytes
+        }
+    }
+    func localFile(_ record: DownloadRecord) throws -> URL {
+        guard canExport(record) else { throw ClientError.unavailable("请先重新确认并校验本机下载。") }
+        return try FileDownloadDestination.url(record)
+    }
 }
 
-@MainActor final class FileTransferReceiver {
-    let api:APIClient,identity:DeviceIdentity,pc:PC,device:DeviceRecord
-    var record:DownloadRecord
-    init(api:APIClient,identity:DeviceIdentity,pc:PC,device:DeviceRecord,record:DownloadRecord){self.api=api;self.identity=identity;self.pc=pc;self.device=device;self.record=record}
-    static func cacheURL(_ r:DownloadRecord) throws -> URL {
-        let root=try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true).appendingPathComponent("Downloads",isDirectory:true)
-        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
-        var location=root;var values=URLResourceValues();values.isExcludedFromBackup=true;try location.setResourceValues(values)
-        let directory=root.appendingPathComponent(r.id.uuidString,isDirectory:true);try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
-        let filename=r.filename;guard !filename.isEmpty,filename != ".",filename != "..",!filename.contains("/"),!filename.contains("\\"),!filename.contains("\0") else{throw ClientError.invalidResponse("download filename")}
-        return directory.appendingPathComponent(filename)
+actor FileTransferReceiver {
+    let api: APIClient, identity: DeviceIdentity
+    let pc: PC?, device: DeviceRecord?
+    private var record: DownloadRecord
+    var snapshot: DownloadRecord { record }
+    init(api: APIClient, identity: DeviceIdentity, pc: PC? = nil, device: DeviceRecord? = nil, record: DownloadRecord) {
+        self.api = api; self.identity = identity; self.pc = pc; self.device = device; self.record = record
     }
-    private func receive(_ socket:URLSessionWebSocketTask) async throws->URLSessionWebSocketTask.Message {
-        try await withTaskCancellationHandler(operation:{
-            try await withThrowingTaskGroup(of:URLSessionWebSocketTask.Message.self){group in
-                group.addTask{try await socket.receive()}
-                group.addTask{try await Task.sleep(for:.seconds(30));socket.cancel(with:.goingAway,reason:nil);throw ClientError.unavailable("文件传输超时，可重新查询并续传。")}
-                defer{group.cancelAll()};return try await group.next()!
+    nonisolated static func cacheURL(_ record: DownloadRecord) throws -> URL { try FileDownloadDestination.url(record) }
+    private func receive(_ socket: URLSessionWebSocketTask) async throws -> URLSessionWebSocketTask.Message {
+        try await withTaskCancellationHandler(operation: {
+            try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
+                group.addTask { try await socket.receive() }
+                group.addTask { try await Task.sleep(for: .seconds(30)); socket.cancel(with: .goingAway, reason: nil); throw ClientError.unavailable("文件传输超时，可重新查询并续传。") }
+                defer { group.cancelAll() }; return try await group.next()!
             }
-        },onCancel:{socket.cancel(with:.goingAway,reason:nil)})
+        }, onCancel: { socket.cancel(with: .goingAway, reason: nil) })
     }
-    private func waitUntilPrepared() async throws -> FileTransferDescriptor {
+    func restoreCompleted() async throws -> DownloadRecord? {
+        try Task.checkCancellation()
+        let response = try await api.request("/v1/pcs/\(record.pcID)/file-operations/\(record.operationID)")
+        return try await FileDownloadRecovery.completed(response, record: record, requester: identity.id, url: Self.cacheURL(record))
+    }
+    private func waitUntilPrepared() async throws -> FileTransferDescriptor? {
         for _ in 0..<120 {
             try Task.checkCancellation()
-            let value=try await api.request("/v1/pcs/\(pc.id)/file-operations/\(record.operationID)")
-            if let descriptor=try FileTransferDescriptor.prepared(value,record:record,requester:identity.id) { return descriptor }
-            try await Task.sleep(for:.milliseconds(500))
+            let value = try await api.request("/v1/pcs/\(record.pcID)/file-operations/\(record.operationID)")
+            if value["file_operation"]["status"].string == "SUCCEEDED" {
+                guard let completed = try await FileDownloadRecovery.completed(value, record: record, requester: identity.id, url: Self.cacheURL(record)) else { throw ClientError.protocolViolation("file completion") }
+                record = completed; return nil
+            }
+            if let descriptor = try FileTransferDescriptor.prepared(value, record: record, requester: identity.id) { return descriptor }
+            try await Task.sleep(for: .milliseconds(500))
         }
         throw ClientError.unavailable("电脑仍在准备文件，可重新查询并续传。")
     }
-    func receive(progress:(DownloadRecord)->Void) async throws {
-        // A ZIP can be PROCESSING while the host is still preparing it. The
-        // server only authorizes its file socket after publishing REALTIME_V2.
-        let descriptor=try await waitUntilPrepared()
-        record.expectedBytes=descriptor.size;record.digest=descriptor.digest;progress(record)
-        let id=record.operationID,keyID=Data("file-transfer-v2:\(id.uuidString.replacingOccurrences(of:"-",with:"").lowercased()):\(pc.keyEpoch)".utf8)
-        let pair=try SessionCrypto.pairwise(identity:identity,peer:device.exchangeKey,pc:device.id,mobile:identity.id,epoch:pc.keyEpoch)
-        func transferKey(_ direction:UInt8)->SymmetricKey{SessionCrypto.derive(pair,info:Data("TERMLINK-FILE-TRANSFER-KEY-V2\0".utf8)+id.bytes+Data([direction]) + Data.bigEndian(UInt64(pc.keyEpoch))+keyID)}
-        let signed=try await api.signedRequest(path:"/v1/file-transfers",method:"GET")
-        let request=try MobileRelayProtocol.webSocketRequest(signed,channel:.files)
-        let delegate=NoRedirectDelegate(),session=URLSession(configuration:.ephemeral,delegate:delegate,delegateQueue:nil)
-        let socket=session.webSocketTask(with:request);socket.maximumMessageSize=1_048_575;socket.resume();defer{socket.cancel(with:.goingAway,reason:nil);session.invalidateAndCancel()}
-        let hello=JSONValue.object(["role":.string("android"),"transfer_id":.string(id.uuidString.lowercased()),"protocol_versions":.array([.number(2)]),"capabilities":.array([.string("e2ee"),.string("resume_offset_v2")])])
-        try await socket.send(.string(String(decoding:try hello.data(),as:UTF8.self)))
-        guard case .string(let welcome)=try await receive(socket),try JSONValue.decode(Data(welcome.utf8))["protocol_version"].integer==2 else{throw ClientError.protocolViolation("file welcome")}
-        let path=try Self.cacheURL(record);if !FileManager.default.fileExists(atPath:path.path){FileManager.default.createFile(atPath:path.path,contents:nil,attributes:[.protectionKey:FileProtectionType.complete])}
-        let file=try FileHandle(forUpdating:path);defer{try? file.close()}
-        var committed=try file.seekToEnd(),incoming:UInt64=0,outgoing:UInt64=UInt64(Date().timeIntervalSince1970*1000)*1024
-        var offered=false
-        func send(_ type:UInt64,_ body:ProtoMessage) async throws {
-            outgoing+=1;let payload=try FileTransferWire.payload(type:type,body:body);var m=ProtoMessage();m.set(1,UInt64(2));m.set(2,id.bytes);m.set(3,identity.id.bytes);m.set(4,pc.deviceID.bytes);m.set(5,type);m.set(6,outgoing);m.set(7,UInt64(pc.keyEpoch));m.set(8,keyID);m.set(9,try SessionCrypto.random(12));m.set(10,try SessionCrypto.seal(payload.encoded(),key:transferKey(2),nonce:m.bytes(9),aad:m.encoded()));try await socket.send(.data(m.encoded()))
+    func receive(progress: @MainActor @Sendable (DownloadRecord) async throws -> Void) async throws -> DownloadRecord {
+        do {
+            record.status = "PREPARING"; record.error = nil
+            guard let descriptor = try await waitUntilPrepared() else { return record }
+            record.expectedBytes = descriptor.size; record.digest = descriptor.digest
+            try await progress(record)
+            try await receivePrepared(descriptor, progress: progress)
+            for _ in 0..<120 {
+                try Task.checkCancellation()
+                let value = try await api.request("/v1/pcs/\(record.pcID)/file-operations/\(record.operationID)")
+                try FileTransferDescriptor.validateIdentity(value, record: record, requester: identity.id)
+                if value["file_operation"]["status"].string == "SUCCEEDED" {
+                    _ = try FileTransferDescriptor.completed(value, record: record, requester: identity.id)
+                    record.status = "COMPLETED"; record.error = nil; return record
+                }
+                _ = try FileTransferDescriptor.prepared(value, record: record, requester: identity.id)
+                try await Task.sleep(for: .milliseconds(500))
+            }
+            throw ClientError.unavailable("文件操作结果待确认。")
+        } catch {
+            let failure = error
+            try Task.checkCancellation()
+            // The complete ACK may have reached the host before a disconnect.
+            if let completed = try? await restoreCompleted() { record = completed; return completed }
+            throw failure
+        }
+    }
+    private func receivePrepared(_ descriptor: FileTransferDescriptor, progress: @MainActor @Sendable (DownloadRecord) async throws -> Void) async throws {
+        guard let pc, let device, pc.id == record.pcID else { throw ClientError.readOnly }
+        let file = try FileDownloadDestination(url: FileDownloadDestination.url(record, create: true), create: true)
+        guard file.committed <= descriptor.size else { throw ClientError.protocolViolation("file length") }
+        let id = record.operationID, keyID = Data("file-transfer-v2:\(id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()):\(pc.keyEpoch)".utf8)
+        let pair = try SessionCrypto.pairwise(identity: identity, peer: device.exchangeKey, pc: device.id, mobile: identity.id, epoch: pc.keyEpoch)
+        func transferKey(_ direction: UInt8) -> SymmetricKey { SessionCrypto.derive(pair, info: Data("TERMLINK-FILE-TRANSFER-KEY-V2\0".utf8) + id.bytes + Data([direction]) + Data.bigEndian(UInt64(pc.keyEpoch)) + keyID) }
+        let receiveKey = transferKey(1), sendKey = transferKey(2)
+        let signed = try await api.signedRequest(path: "/v1/file-transfers", method: "GET")
+        let request = try MobileRelayProtocol.webSocketRequest(signed, channel: .files)
+        let delegate = NoRedirectDelegate(), session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let socket = session.webSocketTask(with: request); socket.maximumMessageSize = 1_048_575; socket.resume()
+        defer { socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel() }
+        let hello = JSONValue.object(["role": .string("android"), "transfer_id": .string(id.uuidString.lowercased()), "protocol_versions": .array([.number(2)]), "capabilities": .array([.string("e2ee"), .string("resume_offset_v2")])])
+        try await socket.send(.string(String(decoding: try hello.data(), as: UTF8.self)))
+        guard case .string(let welcome) = try await receive(socket), try JSONValue.decode(Data(welcome.utf8))["protocol_version"].integer == 2 else { throw ClientError.protocolViolation("file welcome") }
+        var incoming: UInt64 = 0, outgoing = UInt64(Date().timeIntervalSince1970 * 1000) * 1024
+        var offered = false, updates = FileDownloadProgress()
+        func send(_ type: UInt64, _ body: ProtoMessage) async throws {
+            try Task.checkCancellation()
+            outgoing += 1; let payload = try FileTransferWire.payload(type: type, body: body)
+            var message = ProtoMessage(); message.set(1, UInt64(2)); message.set(2, id.bytes); message.set(3, identity.id.bytes); message.set(4, pc.deviceID.bytes)
+            message.set(5, type); message.set(6, outgoing); message.set(7, UInt64(pc.keyEpoch)); message.set(8, keyID); message.set(9, try SessionCrypto.random(12))
+            message.set(10, try SessionCrypto.seal(payload.encoded(), key: sendKey, nonce: message.bytes(9), aad: message.encoded()))
+            try await socket.send(.data(message.encoded()))
         }
         while !Task.isCancelled {
-            guard case .data(let data)=try await receive(socket) else{throw ClientError.protocolViolation("file frame")}
-            let m=try ProtoMessage(data);try m.validateSingular(Set(1...10))
-            guard m.uint(1)==2,m.bytes(2)==id.bytes,m.bytes(3)==pc.deviceID.bytes,m.bytes(4)==identity.id.bytes,m.uint(6)>incoming,m.uint(7)==UInt64(pc.keyEpoch),m.bytes(8)==keyID else{throw ClientError.protocolViolation("file route")};incoming=m.uint(6)
-            let payload=try ProtoMessage(SessionCrypto.open(m.bytes(10),key:transferKey(1),nonce:m.bytes(9),aad:m.encoded(excluding:[10])))
-            let type=m.uint(5);guard (1...8).contains(type) else{throw ClientError.protocolViolation("file type")};let body=try ProtoMessage(payload.bytes(Int(type)))
+            guard case .data(let data) = try await receive(socket) else { throw ClientError.protocolViolation("file frame") }
+            let message = try ProtoMessage(data); try message.validateSingular(Set(1...10))
+            guard message.uint(1) == 2, message.bytes(2) == id.bytes, message.bytes(3) == pc.deviceID.bytes, message.bytes(4) == identity.id.bytes,
+                  message.uint(6) > incoming, message.uint(7) == UInt64(pc.keyEpoch), message.bytes(8) == keyID else { throw ClientError.protocolViolation("file route") }
+            incoming = message.uint(6)
+            let payload = try ProtoMessage(SessionCrypto.open(message.bytes(10), key: receiveKey, nonce: message.bytes(9), aad: message.encoded(excluding: [10])))
+            let type = message.uint(5); guard (1...8).contains(type) else { throw ClientError.protocolViolation("file type") }
+            let body = try ProtoMessage(payload.bytes(Int(type)))
             switch type {
             case 1:
-                let name=try body.text(1);guard name==descriptor.filename,body.uint(2)==descriptor.size,body.bytes(3)==descriptor.digest,body.uint(5)==256*1024,body.uint(4)==(record.directoryZIP ? 1:0),committed<=body.uint(2) else{throw ClientError.protocolViolation("file offer")}
-                if !record.digest.isEmpty{guard record.digest==body.bytes(3),record.expectedBytes==body.uint(2) else{throw ClientError.protocolViolation("resume content changed")}}
-                record.expectedBytes=body.uint(2);record.digest=body.bytes(3);record.received=committed;record.status="DOWNLOADING";progress(record);offered=true
-                var response=ProtoMessage();response.set(1,committed);try await send(2,response)
+                guard try body.text(1) == descriptor.filename, body.uint(2) == descriptor.size, body.bytes(3) == descriptor.digest,
+                      body.uint(5) == 256 * 1024, body.uint(4) == (record.directoryZIP ? 1 : 0), file.committed <= body.uint(2), !offered else { throw ClientError.protocolViolation("file offer") }
+                record.received = file.committed; record.status = "DOWNLOADING"; record.error = nil; offered = true
+                _ = updates.shouldPublish(record); try await progress(record)
+                var response = ProtoMessage(); response.set(1, file.committed); try await send(2, response)
             case 3:
-                let chunk=body.bytes(2);guard offered,body.uint(1)==committed,!chunk.isEmpty,chunk.count<=256*1024,UInt64(chunk.count)<=record.expectedBytes-committed else{throw ClientError.protocolViolation("file chunk")}
-                try file.write(contentsOf:chunk);try file.synchronize();committed+=UInt64(chunk.count);record.received=committed;progress(record)
-                var ack=ProtoMessage();ack.set(1,committed);try await send(4,ack)
+                guard offered else { throw ClientError.protocolViolation("file chunk") }
+                record.received = try file.append(body.bytes(2), offset: body.uint(1), expected: record.expectedBytes)
+                if updates.shouldPublish(record) { try await progress(record) }
+                var ack = ProtoMessage(); ack.set(1, file.committed); try await send(4, ack)
             case 5:
-                guard offered,committed==record.expectedBytes,body.uint(1)==committed,body.bytes(2)==record.digest else{throw ClientError.protocolViolation("file completion")}
-                record.status="VERIFYING";progress(record)
-                guard try await FileDigest.sha256(path,size:committed,limit:5<<30)==record.digest else{throw ClientError.protocolViolation("file SHA-256")}
-                var ack=ProtoMessage();ack.set(1,committed);ack.set(2,record.digest);try await send(6,ack);return
-            case 7,8:throw ClientError.unavailable("电脑停止了文件传输。")
-            default:throw ClientError.protocolViolation("file message type")
+                guard offered, file.committed == record.expectedBytes, body.uint(1) == file.committed, body.bytes(2) == record.digest else { throw ClientError.protocolViolation("file completion") }
+                record.status = "VERIFYING"; try await progress(record)
+                try file.verify(size: record.expectedBytes, digest: record.digest)
+                var ack = ProtoMessage(); ack.set(1, file.committed); ack.set(2, record.digest); try await send(6, ack); return
+            case 7, 8: throw ClientError.unavailable("电脑停止了文件传输。")
+            default: throw ClientError.protocolViolation("file message type")
             }
         }
         throw CancellationError()
     }
 }
 
-/// Protobuf oneof presence is meaningful even when a nested message contains
-/// only default values (in particular Resume { committed_offset: 0 }).
+/// Presence matters for a Resume message whose committed offset is zero.
 enum FileTransferWire {
     static func payload(type: UInt64, body: ProtoMessage) throws -> ProtoMessage {
         guard (1...8).contains(type) else { throw ClientError.protocolViolation("file type") }
-        var payload = ProtoMessage()
-        payload.add(Int(type), body.encoded())
-        return payload
+        var payload = ProtoMessage(); payload.add(Int(type), body.encoded()); return payload
     }
 }
 
 struct FileTransferDescriptor {
     let filename: String, size: UInt64, digest: Data
+    static func validateIdentity(_ response: JSONValue, record: DownloadRecord, requester: UUID) throws {
+        let value = response["file_operation"]
+        guard value["id"].string.lowercased() == record.operationID.uuidString.lowercased(),
+              value["pc_id"].string.lowercased() == record.pcID.uuidString.lowercased(),
+              value["requester_device_id"].string.lowercased() == requester.uuidString.lowercased(),
+              value["operation"].string == "DOWNLOAD", value["path"].string == record.path else { throw ClientError.protocolViolation("file operation identity") }
+    }
     static func prepared(_ response: JSONValue, record: DownloadRecord, requester: UUID) throws -> Self? {
-        let value=response["file_operation"],transfer=response["transfer"]
-        guard value["id"].string.lowercased()==record.operationID.uuidString.lowercased(),
-              value["pc_id"].string.lowercased()==record.pcID.uuidString.lowercased(),
-              value["requester_device_id"].string.lowercased()==requester.uuidString.lowercased(),
-              value["operation"].string=="DOWNLOAD",value["path"].string==record.path else {
-            throw ClientError.protocolViolation("file operation identity")
-        }
-        guard ["PENDING","PROCESSING"].contains(value["status"].string) else {
-            throw ClientError.unavailable("文件任务已结束，不能重新连接传输。")
-        }
-        if transfer == .null { return nil }
-        guard value["status"].string=="PROCESSING",transfer["protocol"].string=="REALTIME_V2",
-              transfer["transfer_id"].string.lowercased()==record.operationID.uuidString.lowercased(),
-              case .number(let size)=transfer["size_bytes"],size.isFinite,size>=0,size<=Double(5<<30),size.rounded(.towardZero)==size,
-              transfer["directory_zip"] == .bool(record.directoryZIP),
-              let digest=try? Data(base64URL:transfer["sha256"].string),digest.count==32 else {
-            throw ClientError.protocolViolation("file transfer descriptor")
-        }
-        let filename=transfer["filename"].string
-        guard !filename.isEmpty,filename.utf8.count<=1024,filename != ".",filename != "..",
-              !filename.contains("/"),!filename.contains("\\"),!filename.contains("\0") else {
-            throw ClientError.protocolViolation("file transfer filename")
-        }
-        if !record.digest.isEmpty {
-            guard record.digest==digest,record.expectedBytes==UInt64(size) else { throw ClientError.protocolViolation("resume content changed") }
-        }
-        return .init(filename:filename,size:UInt64(size),digest:digest)
+        try validateIdentity(response, record: record, requester: requester)
+        let status = response["file_operation"]["status"].string
+        guard ["PENDING", "PROCESSING"].contains(status) else { throw ClientError.unavailable("文件任务已结束，不能重新连接传输。") }
+        if response["transfer"] == .null { return nil }
+        guard status == "PROCESSING" else { throw ClientError.protocolViolation("file transfer descriptor") }
+        return try decode(response["transfer"], record: record)
+    }
+    static func completed(_ response: JSONValue, record: DownloadRecord, requester: UUID) throws -> Self {
+        try validateIdentity(response, record: record, requester: requester)
+        guard response["file_operation"]["status"].string == "SUCCEEDED", record.digest.count == 32, record.expectedBytes <= 5 << 30 else { throw ClientError.protocolViolation("saved file completion") }
+        // The HTTP contract permits a terminal operation without a transfer descriptor.
+        if response.object["transfer"] == nil { return .init(filename: record.filename, size: record.expectedBytes, digest: record.digest) }
+        return try decode(response["transfer"], record: record)
+    }
+    private static func decode(_ transfer: JSONValue, record: DownloadRecord) throws -> Self {
+        guard transfer["protocol"].string == "REALTIME_V2", transfer["transfer_id"].string.lowercased() == record.operationID.uuidString.lowercased(),
+              case .number(let size) = transfer["size_bytes"], size.isFinite, size >= 0, size <= Double(5 << 30), size.rounded(.towardZero) == size,
+              transfer["directory_zip"] == .bool(record.directoryZIP), let digest = try? Data(base64URL: transfer["sha256"].string), digest.count == 32 else { throw ClientError.protocolViolation("file transfer descriptor") }
+        let filename = transfer["filename"].string
+        guard !filename.isEmpty, filename.utf8.count <= 1024, filename != ".", filename != "..", !filename.contains("/"), !filename.contains("\\"), !filename.contains("\0") else { throw ClientError.protocolViolation("file transfer filename") }
+        if !record.digest.isEmpty { guard record.digest == digest, record.expectedBytes == UInt64(size) else { throw ClientError.protocolViolation("resume content changed") } }
+        return .init(filename: filename, size: UInt64(size), digest: digest)
     }
 }

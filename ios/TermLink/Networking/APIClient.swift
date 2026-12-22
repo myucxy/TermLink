@@ -9,6 +9,59 @@ struct APIError: LocalizedError, Sendable {
 final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
+private final class BoundedDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let maximum: Int
+    private var buffer = Data()
+    private var response: HTTPURLResponse?
+    private var overflow = false
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+    init(maximum: Int) { self.maximum = maximum }
+    func run(on session: URLSession, request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let task = session.dataTask(with: request)
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock(); self.continuation = cont; lock.unlock()
+                task.delegate = self
+                task.resume()
+            }
+        }, onCancel: { task.cancel() })
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            finish(.failure(ClientError.invalidResponse("HTTP"))); completionHandler(.cancel); return
+        }
+        if http.expectedContentLength > Int64(maximum) {
+            lock.lock(); overflow = true; lock.unlock()
+            completionHandler(.cancel); return
+        }
+        lock.lock(); self.response = http
+        if http.expectedContentLength > 0 && http.expectedContentLength <= Int64(maximum) { buffer.reserveCapacity(Int(http.expectedContentLength)) }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        let tooLarge = buffer.count + data.count > maximum
+        if tooLarge { overflow = true } else { buffer.append(data) }
+        lock.unlock()
+        if tooLarge { dataTask.cancel() }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let didOverflow = overflow, resp = response, data = buffer
+        lock.unlock()
+        if didOverflow { finish(.failure(ClientError.limitExceeded)); return }
+        if let error { finish(.failure(error)); return }
+        guard let resp else { finish(.failure(ClientError.invalidResponse("HTTP"))); return }
+        finish(.success((data, resp)))
+    }
+    private func finish(_ result: Result<(Data, HTTPURLResponse), Error>) {
+        lock.lock(); let cont = continuation; continuation = nil; lock.unlock()
+        cont?.resume(with: result)
+    }
+}
 actor APIClient {
     let root: URL
     let identity: DeviceIdentity
@@ -20,6 +73,17 @@ actor APIClient {
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }()
     init(root: URL, identity: DeviceIdentity, tokens: TokenStore) { self.root = root; self.identity = identity; self.tokens = tokens }
+    func close() { session.invalidateAndCancel() }
+    static func boundedData(for request: URLRequest, maximum: Int, on session: URLSession? = nil) async throws -> (Data, HTTPURLResponse) {
+        if let session {
+            return try await BoundedDataDelegate(maximum: maximum).run(on: session, request: request)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil; config.urlCache = nil; config.timeoutIntervalForRequest = 30
+        let owned = URLSession(configuration: config)
+        defer { owned.invalidateAndCancel() }
+        return try await BoundedDataDelegate(maximum: maximum).run(on: owned, request: request)
+    }
     static func origin(_ value: String) throws -> URL {
         guard var c = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)), c.scheme == "https", c.host != nil,
               c.user == nil, c.password == nil, c.query == nil, c.fragment == nil, c.path.isEmpty || c.path == "/" else { throw ClientError.invalidURL }
@@ -27,11 +91,8 @@ actor APIClient {
     }
     static func publicJSON(_ url: URL) async throws -> JSONValue {
         guard url.scheme == "https", url.user == nil, url.password == nil else { throw ClientError.invalidURL }
-        let delegate = NoRedirectDelegate(), session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(from: url)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw ClientError.unavailable("无法读取客户端配置。") }
-        var data = Data(); for try await byte in bytes { guard data.count < 65536 else { throw ClientError.limitExceeded }; data.append(byte) }
+        let (data, http) = try await boundedData(for: URLRequest(url: url), maximum: 65536)
+        guard http.statusCode == 200 else { throw ClientError.unavailable("无法读取客户端配置。") }
         return try .decode(data, maximum: 65536)
     }
     func signedRequest(path: String, method: String, body: Data = Data(), idempotency: UUID? = nil, proof: Bool = true, token: String? = nil) async throws -> URLRequest {
@@ -60,9 +121,7 @@ actor APIClient {
         for attempt in 0..<2 {
             let token = try await tokens.accessToken()
             let request = try await signedRequest(path: path, method: method, body: data, idempotency: idempotency, proof: proof, token: token)
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw ClientError.invalidResponse("HTTP") }
-            var raw = Data(); for try await byte in bytes { guard raw.count < 1_048_576 else { throw ClientError.limitExceeded }; raw.append(byte) }
+            let (raw, http) = try await Self.boundedData(for: request, maximum: 1_048_575, on: session)
             if http.statusCode == 401 && attempt == 0 { try await tokens.refresh(rejected: token); continue }
             let value = raw.isEmpty ? JSONValue.null : (try? JSONValue.decode(raw)) ?? .null
             guard (200..<300).contains(http.statusCode) else { throw APIError(status: http.statusCode, code: value["error"]["code"].string.isEmpty ? "HTTP_\(http.statusCode)" : value["error"]["code"].string, traceID: value["error"]["trace_id"].string) }

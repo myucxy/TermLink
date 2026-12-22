@@ -364,8 +364,7 @@ import XCTest
             guard rejected else { throw Failure.rejected }
             terminal.endHistory()
             guard !terminal.frozen, terminal.canInput else { throw Failure.rejected }
-            try await terminal.releaseControl()
-            record("passed", "Frozen native history blocked input, returned to live frame and released the lease.")
+            record("passed", "Frozen native history blocked input and returned to the live frame while retaining control.")
             stage = "foreground_reconnect"
             product.background()
             guard product.relay?.state == .disconnected else { throw Failure.rejected }
@@ -373,7 +372,14 @@ import XCTest
             guard product.relay?.state == .connected, let reopened = product.terminals[id] else { throw Failure.rejected }
             try await wait(seconds: 90) { reopened.isSynchronized || reopened.error != nil }
             guard reopened.isSynchronized, reopened.error == nil else { throw Failure.rejected }
-            record("passed", "Background disconnect and foreground reconnect reopened the same host session with a fresh snapshot.")
+            try await reopened.requestControl()
+            let suffix = String(UUID().uuidString.prefix(8))
+            let resumedMarker = "TL_RESUMED_" + suffix
+            try await reopened.text("printf 'TL_RESUMED_%s\\n' '\(suffix)'\n")
+            try await wait { reopened.frame?.cells.map(\.text).joined().contains(resumedMarker) == true || reopened.error != nil }
+            guard reopened.error == nil, reopened.canInput else { throw Failure.rejected }
+            try await reopened.releaseControl()
+            record("passed", "Foreground reconnect reopened the session, applied new input after prior input and released control.")
             stage = "same_connection_reopen"
             product.closeView(id)
             await product.open(session)

@@ -110,6 +110,53 @@ func aiArtifactLocation(session: AIConversation, value: String) throws -> AIArti
 }
 
 
+/// Sends changed messages only; host revisions and native state remain authoritative.
+struct AIWebUpdates {
+    private var previous: [JSONValue] = []
+    private var initialized = false
+    private var lastID = ""
+    private var lastStream = ""
+
+    mutating func reset() {
+        initialized = false
+        previous = []
+        lastID = ""
+        lastStream = ""
+    }
+
+    mutating func encode(session: AIConversation, sessionObject: [String: JSONValue], uiState: JSONValue) -> JSONValue {
+        let stream = session.raw["streamId"].string
+        if lastID != session.id || lastStream != stream {
+            initialized = false
+            previous = []
+            lastID = session.id
+            lastStream = stream
+        }
+        let normalized = session.messages.map { message -> JSONValue in
+            var result = message.object
+            for key in ["kind", "text", "title", "summary", "status"] { result[key] = .string(message[key].string) }
+            result["fullLength"] = .number(Double(message["fullLength"].integer))
+            return .object(result)
+        }
+        let oldByID = Dictionary(previous.map { ($0["id"].string, $0) }, uniquingKeysWith: { _, latest in latest })
+        let changed = initialized ? normalized.filter { oldByID[$0["id"].string] != $0 } : normalized
+        let previousOrder = previous.map { $0["id"].string }
+        let currentOrder = normalized.map { $0["id"].string }
+        var payload: [String: JSONValue] = [
+            "session": .object(sessionObject),
+            "messages": .array(changed),
+            "reset": .bool(!initialized),
+            "uiState": uiState,
+        ]
+        if !initialized || previousOrder != currentOrder {
+            payload["order"] = .array(normalized.map { $0["id"] })
+        }
+        previous = normalized
+        initialized = true
+        return .object(payload)
+    }
+}
+
 struct AIWebConversation:UIViewRepresentable {
     @ObservedObject var workspace:AIWorkspace
     let session:AIConversation
@@ -135,10 +182,11 @@ struct AIWebConversation:UIViewRepresentable {
         let workspace:AIWorkspace
         var current:AIConversation
         private var ready=false,dark=true,scale=1.0,retired=false,generation=UUID()
-        private var tasks:[String:Task<Void,Never>]=[:],lastID="",lastStream=""
+        private var tasks:[String:Task<Void,Never>]=[:],updates=AIWebUpdates()
+        private var lastPushedPayload: Data?
         init(workspace:AIWorkspace,session:AIConversation){self.workspace=workspace;self.current=session}
-        func retire(){retired=true;generation=UUID();tasks.values.forEach{$0.cancel()};tasks=[:]}
-        func update(session:AIConversation,dark:Bool,scale:Double){if current.id != session.id || current.pcID != session.pcID{generation=UUID();tasks.values.forEach{$0.cancel()};tasks=[:]};current=session;self.dark=dark;self.scale=scale;publish()}
+        func retire(){retired=true;generation=UUID();tasks.values.forEach{$0.cancel()};tasks=[:];lastPushedPayload=nil}
+        func update(session:AIConversation,dark:Bool,scale:Double){if current.id != session.id || current.pcID != session.pcID{generation=UUID();tasks.values.forEach{$0.cancel()};tasks=[:];lastPushedPayload=nil};current=session;self.dark=dark;self.scale=scale;publish()}
         private func publish(){guard ready,!retired,let web else{return};var value=current.raw.object
             value["agent"] = .string(current.agent)
             for key in ["phase","diff","error"]{value[key] = .string(current.raw[key].string)}
@@ -148,9 +196,10 @@ struct AIWebConversation:UIViewRepresentable {
             value["dark"] = .bool(dark);value["fontScale"] = .number(min(2,max(0.85,scale)));value["language"] = .string(Locale.current.language.languageCode?.identifier ?? "zh")
             let c=current.capabilities;for k in ["artifacts","search","diffRead","agentFeatures","historyActions","pathStyle","hostPlatform"]{value[k]=c[k]}
             if let raw=try? JSONValue.decode(Data(value["plan"]?.string.utf8 ?? "".utf8)){value["plan"]=raw}else if value["plan"]?.array.isEmpty != false{value["plan"] = .array([])}
-            let messages=current.messages.map{message->JSONValue in var result=message.object;for key in ["kind","text","title","summary","status"]{result[key] = .string(message[key].string)};result["fullLength"] = .number(Double(message["fullLength"].integer));return .object(result)}
-            let payload=JSONValue.object(["session":.object(value),"messages":.array(messages),"order":.array(current.messages.map{$0["id"]}),"reset":.bool(lastID != current.id || lastStream != current.raw["streamId"].string),"uiState":workspace.webState(current)])
-            guard let json=try? payload.data() else{return};lastID=current.id;lastStream=current.raw["streamId"].string
+            let payload=updates.encode(session:current,sessionObject:value,uiState:workspace.webState(current))
+            guard let json=try? payload.data() else{return}
+            if json == lastPushedPayload { return }
+            lastPushedPayload = json
             web.evaluateJavaScript("window.termlinkUpdate && window.termlinkUpdate(\(String(decoding:json,as:UTF8.self)))",completionHandler:nil)
         }
         func userContentController(_ userContentController:WKUserContentController,didReceive message:WKScriptMessage){
@@ -171,7 +220,7 @@ struct AIWebConversation:UIViewRepresentable {
         private func perform(_ request:JSONValue,session:AIConversation) async throws -> JSONValue {
             let action=request["action"].string,text=request["text"].string
             switch action {
-            case "ready":ready=true;return .bool(true)
+            case "ready":ready=true;lastPushedPayload=nil;updates.reset();return .bool(true)
             case "back-state":return .bool(true)
             case "ui-state":try workspace.saveWebState(session,request["state"]);return .bool(true)
             case "copy":guard text.utf8.count<=1_048_577 else{throw ClientError.limitExceeded};UIPasteboard.general.string=text;return .bool(true)
@@ -203,7 +252,7 @@ struct AIWebConversation:UIViewRepresentable {
             let preview=navigationAction.targetFrame?.isMainFrame==false && ["about","blob"].contains(url.scheme)
             decisionHandler(bundled || preview ? .allow:.cancel)
         }
-        func webViewWebContentProcessDidTerminate(_ webView:WKWebView){ready=false;lastID="";webView.load(URLRequest(url:Self.index))}
+        func webViewWebContentProcessDidTerminate(_ webView:WKWebView){ready=false;lastPushedPayload=nil;updates.reset();webView.load(URLRequest(url:Self.index))}
     }
 }
 

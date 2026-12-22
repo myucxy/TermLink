@@ -80,11 +80,8 @@ actor TokenStore {
         var request = URLRequest(url: endpoint); request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data((form.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8)
-        let delegate = NoRedirectDelegate(), session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (bytes,response) = try await session.bytes(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ClientError.authentication }
-        var data = Data(); for try await b in bytes { guard data.count < 65536 else { throw ClientError.limitExceeded }; data.append(b) }
+        let (data, http) = try await APIClient.boundedData(for: request, maximum: 65535)
+        guard http.statusCode == 200 else { throw ClientError.authentication }
         let result = try JSONValue.decode(data), access = try result.required("access_token")
         guard result["token_type"].string.lowercased() == "bearer", result["expires_in"].integer > 0 else { throw ClientError.authentication }
         let refresh = result["refresh_token"].string.isEmpty ? oldRefresh : result["refresh_token"].string

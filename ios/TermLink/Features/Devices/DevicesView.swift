@@ -28,7 +28,26 @@ struct DevicesView:View {
             AgentVersionRow(updates:product.updates,pc:pc,onUpdate:{updatePC=pc})
             AgentUpdateCard(updates:product.updates,pc:pc)
             HStack{Button("CLI",systemImage:"terminal"){createPC=pc}.disabled(!pc.canCreateTerminal);Button("AI",systemImage:"sparkles"){product.tab = .ai;Task{await product.ai.refreshAll()}};Button("文件",systemImage:"folder"){filesPC=pc}.disabled(!pc.canBrowseFiles)}.buttonStyle(.bordered).disabled(!pc.online || !pc.routing)
-            ForEach(product.sessions.filter{$0.pcID==pc.id}){s in HStack{Button{Task{await product.open(s)}}label:{Label(s.title.isEmpty ? s.shell:s.title,systemImage:"terminal").frame(maxWidth:.infinity,alignment:.leading)}.disabled(product.catalogErrors[pc.id] != nil || !pc.online);Text(s.lifecycle).font(.caption2).foregroundStyle(.secondary)}.padding(.vertical,4).contextMenu{Button("结束电脑上的会话",role:.destructive){ending=s}}}
+            ForEach(product.sessions.filter{$0.pcID==pc.id}) { session in
+                let isEnding = product.terminatingSessions.contains(session.id)
+                let isUnavailable = product.catalogErrors[pc.id] != nil || !pc.online || !pc.routing
+                HStack {
+                    Button { Task { await product.open(session) } } label: {
+                        Label(session.title.isEmpty ? session.shell : session.title, systemImage:"terminal")
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                    }.disabled(isEnding || isUnavailable)
+                    Text(isEnding ? "正在结束…" : localizedSessionLifecycle(session.lifecycle))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(isEnding ? .orange : sessionLifecycleColor(session.lifecycle))
+                        .padding(.horizontal,7).padding(.vertical,2)
+                        .background((isEnding ? Color.orange : sessionLifecycleColor(session.lifecycle)).opacity(0.14), in: Capsule())
+                }.padding(.vertical,4).contextMenu {
+                    if session.lifecycle == "RUNNING" {
+                        Button("结束电脑上的会话", role:.destructive) { ending = session }
+                            .disabled(isEnding || isUnavailable)
+                    }
+                }
+            }
             if product.catalogErrors[pc.id] != nil{HStack{Text("状态待确认").font(.caption);Spacer();Button("重新确认"){Task{await product.refreshCatalogs()}}}}
         }.padding(14).background(.background,in:RoundedRectangle(cornerRadius:12)).overlay{RoundedRectangle(cornerRadius:12).stroke(.secondary.opacity(0.25))}}
     }.padding()}.navigationTitle("你的终端").navigationBarTitleDisplayMode(.inline).refreshable{do{try await product.refresh();await product.refreshCatalogs()}catch{product.report(error)}}
@@ -44,6 +63,22 @@ struct DevicesView:View {
     .sheet(isPresented:$showActivity){NavigationStack{ActivityView()}}
     .confirmationDialog("结束电脑上的终端进程？",isPresented:Binding(get:{ending != nil},set:{if !$0{ending=nil}})){Button("结束 SessionHost 与 Shell",role:.destructive){guard let session=ending else{return};ending=nil;Task{do{try await product.terminate(session)}catch{product.report(error)}}}}}
 }
+private func localizedSessionLifecycle(_ value: String) -> String {
+    switch value {
+    case "RUNNING": return "运行中"
+    case "EXITED": return "已结束"
+    case "INTERRUPTED": return "已中断"
+    default: return value
+    }
+}
+private func sessionLifecycleColor(_ value: String) -> Color {
+    switch value {
+    case "RUNNING": return .green
+    case "INTERRUPTED": return .orange
+    default: return .secondary
+    }
+}
+
 struct CreateTerminalView: View {
     let pc: PC
     @EnvironmentObject private var product: ProductStore

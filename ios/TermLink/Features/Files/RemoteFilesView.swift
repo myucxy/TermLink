@@ -97,8 +97,45 @@ struct RemoteFilesView: View {
         Task { do { try await store.download(entry, pc: pc) } catch { product.report(error) } }
     }
 }
-struct DownloadsView:View {
-    @ObservedObject var store:RemoteFileStore
+struct DownloadsView: View {
+    @ObservedObject var store: RemoteFileStore
     @Environment(\.dismiss) private var dismiss
-    var body:some View{List{ForEach(store.downloads){record in VStack(alignment:.leading,spacing:7){Text(record.filename).font(.headline);Text(record.status).font(.caption);if record.expectedBytes>0{ProgressView(value:Double(record.received),total:Double(record.expectedBytes))};if let error=record.error{Text(error).font(.caption).foregroundStyle(.orange)};HStack{if record.status=="COMPLETED",let url=try? store.localFile(record){ShareLink(item:url){Label("导出到文件",systemImage:"square.and.arrow.up")}}else{Button("重试"){store.retry(record.id)};Button("取消"){store.cancel(record.id)}};Button("移除记录",role:.destructive){store.removeRecord(record.id)}}}}}.navigationTitle("下载").toolbar{Button("关闭"){dismiss()}}}
+    var body: some View {
+        List {
+            ForEach(store.downloads) { record in
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(record.filename).font(.headline)
+                    Text(record.status == "COMPLETED" && !store.canExport(record) ? "已完成 · 等待本机校验" : status(record.status)).font(.caption)
+                    if record.expectedBytes > 0 { ProgressView(value: Double(record.received), total: Double(record.expectedBytes)) }
+                    if let error = record.error { Text(error).font(.caption).foregroundStyle(.orange) }
+                    HStack {
+                        if store.canExport(record), let url = try? store.localFile(record) {
+                            ShareLink(item: url) { Label("导出到文件", systemImage: "square.and.arrow.up") }
+                        } else if record.status == "COMPLETED" {
+                            Button("重新校验") { store.retry(record.id) }.disabled(store.activeDownloads.contains(record.id))
+                        } else if record.status != "CANCELLED" {
+                            Button("查询并续传") { store.retry(record.id) }.disabled(store.activeDownloads.contains(record.id))
+                            Button("取消") { store.cancel(record.id) }.disabled(record.status == "CANCELLING")
+                        }
+                        Button("移除记录", role: .destructive) { store.removeRecord(record.id) }.disabled(store.activeDownloads.contains(record.id))
+                    }
+                }
+            }
+        }
+        .navigationTitle("下载")
+        .toolbar { Button("关闭") { dismiss() } }
+    }
+    private func status(_ value: String) -> String {
+        switch value {
+        case "PREPARING": "准备下载"
+        case "DOWNLOADING": "正在下载"
+        case "VERIFYING": "正在核对任务与本机文件"
+        case "RESUMING": "等待查询或续传"
+        case "CANCELLING": "正在确认取消结果"
+        case "CANCELLED": "已取消"
+        case "COMPLETED": "已完成并通过校验"
+        case "FAILED": "下载未完成"
+        default: "状态待确认"
+        }
+    }
 }

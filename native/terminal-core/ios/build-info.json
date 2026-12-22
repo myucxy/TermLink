@@ -1,7 +1,7 @@
 {
   "cargo": "/Users/myucxy/Library/Developer/TermLink/Env/Rust/1.97.1/toolchain/bin/cargo",
   "driver": {
-    "path": "/Volumes/work/\u4ee3\u7801/AIObject/TermLink/terminal-core/scripts/build_ios.py",
+    "path": "/Users/myucxy/Library/Caches/termlink-ios-core-mode1034-20261114-ie8hwhw3/core-source/scripts/build_ios.py",
     "sha256": "eaaf04a55acd233f804677d1a951f5c53b49cfb12f5d403798e0fa81201592a2"
   },
   "host_tests": "passed",
@@ -23,15 +23,15 @@
       "-lm"
     ]
   },
-  "revision": "f51936441dea83fa2f9459386fb6c35b90102979",
+  "revision": "0d5b8d9fbdfc9c6cbb21588b729eefa916d9d221",
   "rustc": "/Users/myucxy/Library/Developer/TermLink/Env/Rust/1.97.1/toolchain/bin/rustc",
   "sdk_roots": {
-    "iphoneos": "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk",
-    "iphonesimulator": "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator27.1.sdk"
+    "iphoneos": "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.2.sdk",
+    "iphonesimulator": "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator27.2.sdk"
   },
   "source_dirty": false,
-  "source_fingerprint_sha256": "460ca904e00c0053221c2ce2aeda8892f90d5473324a84a6c71d8dfe2ce082ef",
-  "source_root": "/Users/myucxy/Library/Caches/termlink-core-build-alo5p0ru/terminal-core",
+  "source_fingerprint_sha256": "fbe4c5c80ee829cfb9712a562037302a044b9da0642d84927442f20d54fa5dc0",
+  "source_root": "/Users/myucxy/Library/Caches/termlink-ios-core-mode1034-20261114-ie8hwhw3/core-source",
   "source_status_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "targets": [
     "aarch64-apple-ios",
@@ -39,5 +39,5 @@
     "x86_64-apple-ios"
   ],
   "toolchain": "1.97.1",
-  "xcode": "Xcode 27.1\nBuild version 27A9275"
+  "xcode": "Xcode 27.2\nBuild version 27B52"
 }

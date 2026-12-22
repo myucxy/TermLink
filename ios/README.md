@@ -26,11 +26,11 @@
 
 已导入 `native/terminal-core/ios/TermLinkTerminalCore.xcframework`，包含设备 arm64 与模拟器 arm64 / x86_64 切片，提供 `<TermLinkTerminalCore/termlink_terminal.h>` 模块。Xcode 工程的 Frameworks 阶段正式链接该框架并按目标自动选择切片，无需命令行覆盖 framework 搜索路径或链接参数。
 
-应用只消费独立核心仓库构建的二进制及随产物提供的公开头文件，不将 Rust、JNI、CMake 或核心构建逻辑复制回应用仓库。iOS 使用根目录的**独立** `terminal-core.ios.lock.json`（schema 2），固定 core `f51936441dea83fa2f9459386fb6c35b90102979`、clean 源码和 Rust 1.97.1。原 `terminal-core.lock.json` 与 Windows / Android 五库保留原 revision `1c907c51b3c6652b23a7d7216ff1bb13d3410a69` 及原有字节，两个锁不能互相替代或混写来源。
+应用只消费独立核心仓库构建的二进制及随产物提供的公开头文件，不将 Rust、JNI、CMake 或核心构建逻辑复制回应用仓库。iOS 使用根目录的**独立** `terminal-core.ios.lock.json`（schema 2），当前固定 clean core `0d5b8d9fbdfc9c6cbb21588b729eefa916d9d221` 和 Rust 1.97.1。原 `terminal-core.lock.json` 与 Windows / Android 五库保留原 revision `1c907c51b3c6652b23a7d7216ff1bb13d3410a69` 及原有字节，两个锁不能互相替代或混写来源。
 
 所有 Debug / Release 构建都通过 macOS SDK 执行 `scripts/verify_native.swift`：拒绝缺失或脏来源、错误 revision 格式、非 iOS 条目、重复／不规范路径、符号链接、文件遗漏或篡改，并核对切片平台、架构、iOS 17.0 和头文件／模块结构。不会回退原五库锁。随应用打包 core GPL、Unicode、legacy charset 和 Rust 依赖许可；许可展示不替代分发时匹配 revision 的完整对应源码交付。
 
-独立锁、产物导入及构建说明见 [iOS 原生依赖接入](../docs/development/IOS_NATIVE_CORE.md)。
+2026-10-25 的原生核心测试记录对应当时的 `f519364`，详见 [PARITY.md](PARITY.md)。独立锁、产物导入及构建说明见 [iOS 原生依赖接入](../docs/development/IOS_NATIVE_CORE.md)。
 
 当前应用协商的终端 profile 仍是 legacy `terminal_state_2_21_v2` / Render V4。历史 capture／viewport／anchor 和 Shell 状态桥接已实现；图形／Unicode16 profile、Render V5 UI、Broker 捕获、host effects／OSC9;4 进度、触摸鼠标／滚轮侧设置和完整硬件键鼠语义仍待迁移。核心支持某项能力不代表应用已完成对应协商、解码或 UI，不能只改能力声明或把 VT 内容当普通文本来绕过。
 

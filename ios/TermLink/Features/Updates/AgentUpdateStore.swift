@@ -11,10 +11,11 @@ import Combine
     private unowned let product:ProductStore
     private var epoch=UUID()
     private var checked:[UUID:Date]=[:]
+    private var activeChecked:[UUID:Date]=[:]
     init(product:ProductStore){self.product=product}
     func restore(){do{retained=try product.privateState.load("agent-updates",as:[UUID:String].self) ?? [:];hidden=try product.privateState.load("hidden-update-errors",as:Set<UUID>.self) ?? []}catch{product.report(error)}}
     private func save(){do{try product.privateState.save(retained,name:"agent-updates");try product.privateState.save(hidden,name:"hidden-update-errors")}catch{product.report(error)}}
-    func reset(){epoch=UUID();jobs.values.forEach{$0.cancel()};jobs=[:];retained=[:];tasks=[:];errors=[:];offers=[:];checked=[:];selected=nil;hidden=[]}
+    func reset(){epoch=UUID();jobs.values.forEach{$0.cancel()};jobs=[:];retained=[:];tasks=[:];errors=[:];offers=[:];checked=[:];activeChecked=[:];selected=nil;hidden=[]}
     func minimize(){selected=nil}
     func pause(){selected=nil;jobs.values.forEach{$0.cancel()}}
     func visibleError(_ pc:UUID)->String?{hidden.contains(pc) ? nil:errors[pc]}
@@ -54,7 +55,10 @@ import Combine
                 checked[pc.id]=Date();_=try? await eligibility(pc.id);guard owner==epoch else{return}
             }
             if let id=retained[pc.id],tasks[pc.id]?.terminal != true{jobs[pc.id]=Task{[weak self] in guard let self else{return};defer{if self.epoch==owner{self.jobs.removeValue(forKey:pc.id)}};do{try await self.watch(pc.id,id:id)}catch is CancellationError{}catch{if self.epoch==owner{self.errors[pc.id]=error.localizedDescription}}}}
-            else if retained[pc.id]==nil {do{let active=try await api.request("/v1/pcs/\(pc.id)/agent-updates/active");guard owner==epoch else{return};if active["agent_update"] != .null{try accept(active["agent_update"],pc:pc.id)}}catch{}}
+            else if retained[pc.id]==nil, Date().timeIntervalSince(activeChecked[pc.id] ?? .distantPast) >= 60 {
+                activeChecked[pc.id] = Date()
+                do{let active=try await api.request("/v1/pcs/\(pc.id)/agent-updates/active");guard owner==epoch else{return};if active["agent_update"] != .null{try accept(active["agent_update"],pc:pc.id)}}catch{}
+            }
         }
     }
     func dismiss(_ pc:UUID){if tasks[pc]?.terminal==true{tasks.removeValue(forKey:pc);retained.removeValue(forKey:pc)}else{hidden.insert(pc)};errors.removeValue(forKey:pc);if selected==pc{selected=nil};save()}

@@ -21,7 +21,9 @@ def geometry(node):
     if node.tag == "path":
         fill = attribute(node, "fillColor", "#000000")
         rule = "evenodd" if attribute(node, "fillType") == "evenOdd" else "nonzero"
-        return f'<path fill={quoteattr(fill)} fill-rule="{rule}" d={quoteattr(attribute(node, "pathData"))}/>'
+        alpha = attribute(node, "fillAlpha")
+        opacity = f' fill-opacity={quoteattr(alpha)}' if alpha else ""
+        return f'<path fill={quoteattr(fill)}{opacity} fill-rule="{rule}" d={quoteattr(attribute(node, "pathData"))}/>'
     if node.tag == "group":
         x, y = attribute(node, "translateX", "0"), attribute(node, "translateY", "0")
         sx, sy = attribute(node, "scaleX", "1"), attribute(node, "scaleY", "1")
@@ -32,7 +34,9 @@ def geometry(node):
 def sync():
     TARGET.mkdir(parents=True, exist_ok=True)
     (TARGET / "Contents.json").write_text(json.dumps({"info": {"author": "xcode", "version": 1}}, indent=2) + "\n", encoding="utf-8")
-    for brand in ["openai", "claude", "opencode", "grok", "zcode"]:
+    brands = ["openai", "claude", "opencode", "grok", "zcode", "agy", "gemini", "copilot", "qwen", "kimi", "cursor", "kiro"]
+    template_brands = {"openai", "opencode", "grok", "agy", "gemini", "copilot", "qwen", "kimi", "cursor", "kiro"}
+    for brand in brands:
         name = "ai_agent_" + brand
         directory = TARGET / (name + ".imageset")
         directory.mkdir(exist_ok=True)
@@ -46,7 +50,7 @@ def sync():
             svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 {width} {height}">' + "".join(map(geometry, vector)) + "</svg>\n"
             (directory / filename).write_text(svg, encoding="utf-8")
         properties = {"preserves-vector-representation": True} if extension == "svg" else {}
-        if brand in ["openai", "opencode", "grok"]:
+        if brand in template_brands:
             properties["template-rendering-intent"] = "template"
         contents = {"images": [{"filename": filename, "idiom": "universal"}], "info": {"author": "xcode", "version": 1}, "properties": properties}
         (directory / "Contents.json").write_text(json.dumps(contents, indent=2) + "\n", encoding="utf-8")

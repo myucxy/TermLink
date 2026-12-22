@@ -9,21 +9,118 @@ struct AIPage:View {
     @EnvironmentObject var product:ProductStore
     @State private var create=false
     @State private var history=false
-    var body:some View{Group{if let id=workspace.selected,let session=workspace.conversations[id],!workspace.unavailable.contains(session.pcID),!workspace.requiresHostUpgrade(session.pcID,agent:session.raw["agentId"].string){AIConversationView(workspace:workspace,session:session)}else{List{
-        ForEach(product.pcs.filter{$0.capabilities.contains("ai_agent_v1")}){pc in Section(pc.name){
-            ForEach(workspace.conversations.values.filter{$0.pcID==pc.id && (!workspace.attentionOnly || !$0.pending.isEmpty) && (workspace.search.isEmpty || ($0.title+$0.directory+$0.agent).localizedCaseInsensitiveContains(workspace.search))}.sorted{a,b in let ap=workspace.pinned.contains(a.id),bp=workspace.pinned.contains(b.id);return ap != bp ? ap:a.title<b.title}){session in
-                Button{workspace.open(session)}label:{HStack{AgentIcon(agent:session.raw["agentId"].string);VStack(alignment:.leading){Text(session.title);Text(session.agent+" · "+session.state).font(.caption).foregroundStyle(.secondary)};Spacer();if !session.pending.isEmpty{Image(systemName:"exclamationmark.bubble").foregroundStyle(.orange)}}}.disabled(workspace.unavailable.contains(pc.id) || workspace.requiresHostUpgrade(pc.id,agent:session.raw["agentId"].string))
+    @State private var collapsedGroups:Set<String>=[]
+    private var activeSession:AIConversation? {
+        guard let id=workspace.selected,let session=workspace.conversations[id],
+              !workspace.unavailable.contains(session.pcID),
+              !workspace.requiresHostUpgrade(session.pcID,agent:session.raw["agentId"].string) else { return nil }
+        return session
+    }
+    var body:some View{GeometryReader{geometry in
+        if geometry.size.width>=850 {
+            HStack(spacing:0){
+                sessionList(split:true).frame(width:320)
+                Divider()
+                if let session=activeSession {
+                    AIConversationView(workspace:workspace,session:session,showBackButton:false)
+                } else {
+                    ContentUnavailableView("选择一个 AI 对话",systemImage:"sparkles",description:Text("从左侧列表选择会话，或点击“新建”开始对话。"))
+                }
             }
-            if workspace.requiresHostUpgrade(pc.id){
-                Label{Text("请升级电脑端以使用 ZCode 原生会话。").font(.caption).foregroundStyle(.secondary)}icon:{AgentIcon(agent:"zcode")}
+        } else {
+            if let session=activeSession {
+                AIConversationView(workspace:workspace,session:session,showBackButton:true)
+            } else {
+                sessionList(split:false)
             }
-        }}
-        if workspace.catalogs.isEmpty{ContentUnavailableView("开始一段 AI 对话",systemImage:"sparkles",description:Text("从在线电脑中选择已检测的 AI Agent。"))}
-    }.searchable(text:$workspace.search).refreshable{await workspace.refreshAll()}.toolbar{Button(workspace.attentionOnly ? "全部":"待处理",systemImage:"exclamationmark.bubble"){workspace.attentionOnly.toggle()};Button("历史",systemImage:"clock"){history=true};Button("新建",systemImage:"plus"){create=true}}}}
+        }
+    }
     .navigationTitle("AI").navigationBarTitleDisplayMode(.inline).task{await workspace.refreshAll()}
     .sheet(isPresented:$create){NavigationStack{AICreateView(workspace:workspace)}}
     .sheet(isPresented:$history){NavigationStack{AINativeHistoryView(workspace:workspace)}}
     .aiArtifactDownloads(workspace:workspace)}
+
+    private func sessionList(split:Bool)->some View{
+        List{
+            ForEach(product.pcs.filter{$0.capabilities.contains("ai_agent_v1")}){pc in
+                let pcSessions = workspace.conversations.values.filter{
+                    $0.pcID==pc.id && (!workspace.attentionOnly || !$0.pending.isEmpty) &&
+                    (workspace.search.isEmpty || ($0.title+$0.directory+$0.agent).localizedCaseInsensitiveContains(workspace.search))
+                }.sorted{a,b in let ap=workspace.pinned.contains(a.id),bp=workspace.pinned.contains(b.id);return ap != bp ? ap:a.title<b.title}
+                let grouped = Dictionary(grouping: pcSessions, by: { s in
+                    let raw = s.raw["agentId"].string.lowercased()
+                    return raw.isEmpty ? s.agent.lowercased() : raw
+                })
+                let agentKeys = grouped.keys.sorted()
+                Section(pc.name){
+                    ForEach(agentKeys, id:\.self){agentKey in
+                        let items = grouped[agentKey] ?? []
+                        let groupKey = "\(pc.id.uuidString):\(agentKey)"
+                        let groupName = items.first?.agent ?? agentKey
+                        DisclosureGroup(
+                            isExpanded: Binding(
+                                get: { !collapsedGroups.contains(groupKey) },
+                                set: { expanded in if expanded { collapsedGroups.remove(groupKey) } else { collapsedGroups.insert(groupKey) } }
+                            )
+                        ){
+                            ForEach(items){session in
+                                Button{workspace.open(session)}label:{
+                                    HStack{
+                                        VStack(alignment:.leading,spacing:2){
+                                            Text(session.title).lineLimit(1)
+                                            Text(aiLocalizedSessionState(session.state)).font(.caption).foregroundStyle(aiSessionStateColor(session.state))
+                                        }
+                                        Spacer()
+                                        if !session.pending.isEmpty{Image(systemName:"exclamationmark.bubble").foregroundStyle(.orange)}
+                                    }
+                                }
+                                .listRowBackground(split && workspace.selected == session.id ? Color.accentColor.opacity(0.14) : Color.clear)
+                                .disabled(workspace.unavailable.contains(pc.id) || workspace.requiresHostUpgrade(pc.id,agent:session.raw["agentId"].string))
+                            }
+                        } label: {
+                            HStack(spacing:8){
+                                AgentIcon(agent:agentKey)
+                                Text(groupName).font(.subheadline.weight(.medium))
+                                Spacer()
+                                Text("\(items.count)").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if workspace.requiresHostUpgrade(pc.id){
+                        Label{Text("请升级电脑端以使用 ZCode 原生会话。").font(.caption).foregroundStyle(.secondary)}icon:{AgentIcon(agent:"zcode")}
+                    }
+                }
+            }
+            if workspace.catalogs.isEmpty{ContentUnavailableView("开始一段 AI 对话",systemImage:"sparkles",description:Text("从在线电脑中选择已检测的 AI Agent。"))}
+        }
+        .searchable(text:$workspace.search)
+        .refreshable{await workspace.refreshAll()}
+        .toolbar{
+            Button(workspace.attentionOnly ? "全部":"待处理",systemImage:"exclamationmark.bubble"){workspace.attentionOnly.toggle()}
+            Button("历史",systemImage:"clock"){history=true}
+            Button("新建",systemImage:"plus"){create=true}
+        }
+    }
+}
+
+private func aiLocalizedSessionState(_ state:String)->String {
+    switch state {
+    case "starting": return "启动中"
+    case "idle": return "就绪"
+    case "running": return "生成中"
+    case "exited": return "已结束"
+    case "interrupted": return "已中断"
+    case "suspended": return "可恢复"
+    default: return state
+    }
+}
+private func aiSessionStateColor(_ state:String)->Color {
+    switch state {
+    case "running": return .accentColor
+    case "idle": return .green
+    case "interrupted": return .orange
+    default: return .secondary
+    }
 }
 struct AgentIcon:View {
     let agent:String
@@ -33,6 +130,7 @@ struct AgentIcon:View {
 struct AIConversationView:View {
     @ObservedObject var workspace:AIWorkspace
     let session:AIConversation
+    var showBackButton:Bool = true
     @EnvironmentObject var product:ProductStore
     @State private var showFiles=false
     @State private var showModels=false
@@ -46,7 +144,14 @@ struct AIConversationView:View {
     @State private var photo:PhotosPickerItem?
     @State private var pendingMode:JSONValue?
     private var blocked:Bool{!session.canControl || workspace.busy.contains(session.pcID) || workspace.uncertain[session.pcID] != nil}
-    var body:some View{VStack(spacing:0){HStack{Button{workspace.selected=nil}label:{Image(systemName:"arrow.left").frame(width:36,height:36)};VStack(alignment:.leading,spacing:1){Text(session.title).font(.subheadline).lineLimit(1);Text(session.agent+" · "+(product.pcs.first{$0.id==session.pcID}?.name ?? "电脑")+" · "+session.directory).font(.caption2).foregroundStyle(.secondary).lineLimit(1)};Spacer();Menu{
+    private var isUnavailable:Bool{workspace.unavailable.contains(session.pcID)}
+    var body:some View{VStack(spacing:0){HStack(spacing:4){
+        if showBackButton {
+            Button{workspace.selected=nil}label:{Image(systemName:"arrow.left").font(.system(size:16,weight:.medium)).frame(minWidth:44,minHeight:44).contentShape(Rectangle())}.accessibilityLabel("返回对话列表")
+        }
+        VStack(alignment:.leading,spacing:1){Text(session.title).font(.subheadline).lineLimit(1);Text(session.agent+" · "+(product.pcs.first{$0.id==session.pcID}?.name ?? "电脑")+" · "+session.directory).font(.caption2).foregroundStyle(.secondary).lineLimit(1)}.padding(.leading,showBackButton ? 0 : 8)
+        Spacer()
+        Menu{
         Button("重新确认连接"){Task{do{try await workspace.refresh(session.pcID,session:session.id);_=try await workspace.mutate(pc:session.pcID,action:"control",session:session)}catch{product.report(error)}}}
         if session.capabilities["resume"].bool{Button("恢复会话"){action("resume")}}
         if session.capabilities["fork"].bool{Button("分叉会话"){action("fork")}.disabled(blocked || session.state != "idle" || !session.pending.isEmpty)}
@@ -55,7 +160,7 @@ struct AIConversationView:View {
         Button(workspace.pinned.contains(session.id) ? "取消置顶":"置顶"){workspace.togglePin(session.id)}
         if ["exited","interrupted","suspended"].contains(session.state),session.capabilities["history"].bool{Button("删除电脑历史",role:.destructive){confirmForget=true}.disabled(workspace.busy.contains(session.pcID) || workspace.uncertain[session.pcID] != nil)}
         Button("关闭视图"){workspace.closeView(session.id)};Button("结束对话",role:.destructive){confirmEnd=true}.disabled(blocked)
-    }label:{Image(systemName:"cloud.fill").foregroundStyle(.secondary).frame(width:36,height:36)}}.padding(.horizontal,4)
+    }label:{Image(systemName:isUnavailable ? "cloud.slash":"cloud.fill").font(.system(size:16)).foregroundStyle(isUnavailable ? .orange : .secondary).frame(minWidth:44,minHeight:44).contentShape(Rectangle())}.accessibilityLabel("会话菜单")}.padding(.horizontal,4)
         Divider();AIWebConversation(workspace:workspace,session:session)
         if workspace.uncertain[session.pcID] != nil{HStack{Text("请求结果待确认").font(.caption);Button("查询结果"){Task{do{try await workspace.retryUncertain(session.pcID)}catch{product.report(error)}}}}}
         VStack(spacing:0){
@@ -67,11 +172,29 @@ struct AIConversationView:View {
                     retry:{Task{do{try await workspace.retryUpload(session,id:item.id)}catch{product.report(error)}}},
                     remove:{Task{do{try await workspace.removeAttachment(session,id:item.id)}catch{product.report(error)}}})
             }}}
-            TextEditor(text:Binding(get:{workspace.drafts[session.id] ?? ""},set:{workspace.drafts[session.id]=String($0.prefix(16000));workspace.persist()})).frame(minHeight:44,maxHeight:100).padding(.horizontal,6).scrollContentBackground(.hidden).disabled(blocked).accessibilityLabel("输入消息")
-            HStack(spacing:4){Menu{if session.capabilities["attachments"].bool{Button("文件"){showFiles=true};Button("照片"){showPhotos=true};if UIImagePickerController.isSourceTypeAvailable(.camera){Button("拍摄照片"){Task{if await AVCaptureDevice.requestAccess(for:.video){showCamera=true}else{product.report(ClientError.unavailable("未获得相机权限，可在系统设置中允许访问。"))}}}};Button("电脑文件"){showComputerFiles=true}};if session.state=="running"{Button("加入待发队列"){do{try workspace.enqueue(session)}catch{product.report(error)}};if session.capabilities["steer"].bool{Button("补充当前任务"){action("steer",extra:["text":.string(workspace.drafts[session.id] ?? "")])}}}}label:{Image(systemName:"plus").frame(width:32,height:36)}.disabled(blocked)
-                Menu{ForEach(session.capabilities["configuration"]["permissionModes"].array,id:\.self){mode in Button(mode["label"].string.isEmpty ? mode["id"].string:mode["label"].string){if mode["requiresConfirmation"] != .bool(false),mode["id"] != session.raw["permissionMode"]{pendingMode=mode}else{configure(mode)}}}}label:{Text(session.raw["permissionMode"].string.isEmpty ? "授权方式":session.raw["permissionMode"].string).font(.caption);Image(systemName:"chevron.down").font(.caption2)}.disabled(blocked || session.state != "idle" || !session.pending.isEmpty || !session.capabilities["configuration"]["permissionSwitch"].bool)
-                Spacer();Button{showModels=true}label:{Text(session.raw["modelId"].string.isEmpty ? "默认模型":session.raw["modelId"].string).font(.caption).lineLimit(1);Image(systemName:"chevron.down").font(.caption2)}
-                Button{Task{do{if session.state=="running"{_=try await workspace.mutate(pc:session.pcID,action:"interrupt",session:session)}else{try await workspace.send(session)}}catch{product.report(error)}}}label:{Image(systemName:session.state=="running" ? "stop.fill":"paperplane.fill").frame(width:40,height:40)}.disabled(blocked)
+            ZStack(alignment:.topLeading){
+                TextEditor(text:Binding(get:{workspace.drafts[session.id] ?? ""},set:{workspace.updateDraft(session.id, text: $0)})).frame(minHeight:40,maxHeight:100).padding(.horizontal,6).scrollContentBackground(.hidden).disabled(blocked).accessibilityLabel("输入消息")
+                if (workspace.drafts[session.id] ?? "").isEmpty {
+                    Text(session.canControl ? "输入消息…" : "请在云朵菜单重新确认连接")
+                        .font(.body).foregroundStyle(.secondary.opacity(0.75))
+                        .padding(.horizontal,11).padding(.top,8)
+                        .allowsHitTesting(false)
+                }
+            }
+            HStack(spacing:2){
+                Menu{if session.capabilities["attachments"].bool{Button("文件"){showFiles=true};Button("照片"){showPhotos=true};if UIImagePickerController.isSourceTypeAvailable(.camera){Button("拍摄照片"){Task{if await AVCaptureDevice.requestAccess(for:.video){showCamera=true}else{product.report(ClientError.unavailable("未获得相机权限，可在系统设置中允许访问。"))}}}};Button("电脑文件"){showComputerFiles=true}};if session.state=="running"{Button("加入待发队列"){do{try workspace.enqueue(session)}catch{product.report(error)}};if session.capabilities["steer"].bool{Button("补充当前任务"){action("steer",extra:["text":.string(workspace.drafts[session.id] ?? "")])}}}}label:{Image(systemName:"plus").font(.system(size:17,weight:.regular)).foregroundStyle(.secondary).frame(minWidth:40,minHeight:40).contentShape(Rectangle())}.disabled(blocked).accessibilityLabel("添加附件或引用")
+                Menu{ForEach(session.capabilities["configuration"]["permissionModes"].array,id:\.self){mode in Button(mode["label"].string.isEmpty ? mode["id"].string:mode["label"].string){if mode["requiresConfirmation"] != .bool(false),mode["id"] != session.raw["permissionMode"]{pendingMode=mode}else{configure(mode)}}}}label:{HStack(spacing:3){Text(session.raw["permissionMode"].string.isEmpty ? "授权方式":session.raw["permissionMode"].string).font(.caption).lineLimit(1);Image(systemName:"chevron.down").font(.system(size:9))}.foregroundStyle(.secondary).padding(.horizontal,6).frame(minHeight:36).contentShape(Rectangle())}.disabled(blocked || session.state != "idle" || !session.pending.isEmpty || !session.capabilities["configuration"]["permissionSwitch"].bool)
+                Spacer()
+                Button{showModels=true}label:{HStack(spacing:3){Text(session.raw["modelId"].string.isEmpty ? "默认模型":session.raw["modelId"].string).font(.caption).lineLimit(1);Image(systemName:"chevron.down").font(.system(size:9))}.foregroundStyle(.secondary).padding(.horizontal,6).frame(minHeight:36).contentShape(Rectangle())}
+                Button{Task{do{if session.state=="running"{_=try await workspace.mutate(pc:session.pcID,action:"interrupt",session:session)}else{try await workspace.send(session)}}catch{product.report(error)}}}label:{
+                    Image(systemName:session.state=="running" ? "stop.fill":"arrow.up")
+                        .font(.system(size:13,weight:.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width:30,height:30)
+                        .background(blocked ? Color.secondary.opacity(0.35) : (session.state=="running" ? Color.red : Color.accentColor), in: Circle())
+                        .frame(minWidth:40,minHeight:40)
+                        .contentShape(Rectangle())
+                }.disabled(blocked).accessibilityLabel(session.state=="running" ? "停止生成" : "发送消息")
             }.padding(.horizontal,4)
         }.background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:12)).overlay{RoundedRectangle(cornerRadius:12).stroke(.secondary.opacity(0.3))}.padding(.horizontal,8).padding(.vertical,4)
     }.fileImporter(isPresented:$showFiles,allowedContentTypes:[.data],allowsMultipleSelection:false){result in Task{do{guard let url=try result.get().first else{return};try await workspace.upload(session,url:url)}catch{product.report(error)}}}
@@ -87,7 +210,39 @@ struct AIConversationView:View {
     .confirmationDialog("结束电脑上的 AI 对话？",isPresented:$confirmEnd){Button("结束对话",role:.destructive){action("end")}}
     .confirmationDialog("删除电脑上的这段 AI 历史？",isPresented:$confirmForget){Button("删除历史",role:.destructive){Task{do{try await workspace.forget(session)}catch{product.report(error)}}}}message:{Text("此操作会删除 TermLink 在电脑上保留的该会话记录。")}
     .alert("重命名对话",isPresented:$rename){TextField("名称",text:$title);Button("取消",role:.cancel){};Button("保存"){action("rename",extra:["text":.string(String(title.prefix(80)))])}}
-    .task(id:session.id){while !Task.isCancelled{do{try await Task.sleep(for:.seconds(1));try await workspace.refresh(session.pcID,session:session.id)}catch is CancellationError{return}catch{workspace.markUnavailable(session.pcID);return}}}}
+    .task(id:session.id){
+        let renewer = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(45))
+                guard !Task.isCancelled, let latest = workspace.conversations[session.id] else { continue }
+                await workspace.renewControl(latest)
+            }
+        }
+        defer { renewer.cancel() }
+        var consecutiveFailures = 0
+        while !Task.isCancelled{
+            do{
+                let live = workspace.conversations[session.id] ?? session
+                if live.capabilities["watch"].bool {
+                    try await workspace.refresh(live.pcID, session: live.id, watch: true)
+                    consecutiveFailures = 0
+                    try await Task.sleep(for: .milliseconds(150))
+                } else {
+                    try await Task.sleep(for: .seconds(1))
+                    try await workspace.refresh(live.pcID, session: live.id)
+                    consecutiveFailures = 0
+                }
+            }catch is CancellationError{return}
+            catch{
+                consecutiveFailures += 1
+                if consecutiveFailures >= 3 {
+                    workspace.markUnavailable(session.pcID)
+                    return
+                }
+                try? await Task.sleep(for: .seconds(min(4, consecutiveFailures)))
+            }
+        }
+    }}
     private func configure(_ mode:JSONValue,confirmed:Bool=false){Task{do{try await workspace.configure(session,mode:mode["id"].string,confirmed:confirmed ? mode["id"].string:nil)}catch{product.report(error)}}}
     private func uploadLocalPhoto(_ result:Result<URL,Error>) async{do{let url=try result.get();defer{try? FileManager.default.removeItem(at:url)};try await workspace.upload(session,url:url)}catch ClientError.cancelled{}catch{product.report(error)}}
     private func action(_ action:String,extra:[String:JSONValue]=[:]){Task{do{_=try await workspace.mutate(pc:session.pcID,action:action,session:session,extra:extra)}catch{product.report(error)}}}
@@ -176,7 +331,8 @@ struct AICreateView:View {
             if let pc,workspace.uncertain[pc] != nil{Button("查询上次创建结果"){Task{do{try await workspace.retryUncertain(pc);dismiss()}catch{product.report(error)}}}}
             Button("创建对话"){guard let pc else{return};Task{do{
                 guard computers.contains(where:{$0.id==pc}) else{throw ClientError.readOnly}
-                var options:[String:JSONValue]=["directoryMode":.string(managed ? "managed":"custom"),"permissionMode":.string(mode),"modelId":.string(model),"providerId":.string(provider),"reasoningEffort":.string(effort)]
+                let selectedMode = mode.isEmpty ? (configuration["permissionModes"].array.first?["id"].string ?? "ask") : mode
+                var options:[String:JSONValue]=["directoryMode":.string(managed ? "managed":"custom"),"permissionMode":.string(selectedMode.isEmpty ? "ask" : selectedMode),"modelId":.string(model),"providerId":.string(provider),"reasoningEffort":.string(effort)]
                 if !confirmed.isEmpty{options["confirmedPermissionMode"] = .string(confirmed)}
                 try await workspace.create(pc:pc,agent:agent,directory:managed ? "":directory,options:options);onCreated?();dismiss()
             }catch{product.report(error)}}}.disabled(pc==nil || !computers.contains(where:{$0.id==pc}) || agent.isEmpty || (!managed && directory.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) || pc.map{workspace.busy.contains($0) || workspace.uncertain[$0] != nil}==true)
@@ -215,6 +371,17 @@ struct AINativeHistoryView:View {
     @State private var cursor=""
     @State private var loading=false
     private var agents:[JSONValue]{workspace.catalogs[pc ?? UUID()]?["agents"].array.filter{$0["nativeHistory"].bool && AgentBrand.available($0)} ?? []}
-    var body:some View{Form{Picker("电脑",selection:$pc){ForEach(product.pcs.filter{$0.online}){p in Text(p.name).tag(Optional(p.id))}};Picker("Agent",selection:$agent){ForEach(agents,id:\.self){a in Text(a["name"].string).tag(a["id"].string)}};Text("读取已选电脑与 Agent 的本机历史。继续对话会创建 TermLink 可管理的会话。").font(.caption).foregroundStyle(.secondary);Button("获取电脑历史"){load(next:false)}.disabled(loading || agent.isEmpty);ForEach(entries,id:\.self){entry in Button(entry["title"].string){guard let pc else{return};Task{do{let r=try await workspace.mutate(pc:pc,action:"import-native",extra:["agentId":.string(agent),"requestId":entry["nativeId"]]);if let s=workspace.conversations[r["session"]["id"].string]{workspace.open(s);dismiss()}}catch{product.report(error)}}}};if !cursor.isEmpty{Button("加载更多"){load(next:true)}.disabled(loading)}}.navigationTitle("电脑 AI 历史").toolbar{Button("关闭"){dismiss()}}.onAppear{pc=product.pcs.first{$0.online}?.id;agent=agents.first?["id"].string ?? ""}.onChange(of:pc){_,_ in agent=agents.first?["id"].string ?? "";entries=[];cursor=""}.onChange(of:agent){_,_ in entries=[];cursor=""}}
+    var body:some View{Form{Picker("电脑",selection:$pc){ForEach(product.pcs.filter{$0.online}){p in Text(p.name).tag(Optional(p.id))}};Picker("Agent",selection:$agent){ForEach(agents,id:\.self){a in Text(a["name"].string).tag(a["id"].string)}};Text("读取已选电脑与 Agent 的本机历史。继续对话会创建 TermLink 可管理的会话。").font(.caption).foregroundStyle(.secondary);Button("获取电脑历史"){load(next:false)}.disabled(loading || agent.isEmpty);ForEach(entries,id:\.self){entry in Button{guard let pc else{return};Task{do{let r=try await workspace.mutate(pc:pc,action:"import-native",extra:["agentId":.string(agent),"requestId":entry["nativeId"]]);if let s=workspace.conversations[r["session"]["id"].string]{workspace.open(s);dismiss()}}catch{product.report(error)}}}label:{HStack(spacing:10){AgentIcon(agent:agent);VStack(alignment:.leading,spacing:2){Text(entry["title"].string.isEmpty ? "未命名对话" : entry["title"].string).foregroundStyle(.primary).lineLimit(2);let subtitle=historySubtitle(entry);if !subtitle.isEmpty{Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)}}}}};if !cursor.isEmpty{Button("加载更多"){load(next:true)}.disabled(loading)}}.navigationTitle("电脑 AI 历史").toolbar{Button("关闭"){dismiss()}}.onAppear{pc=product.pcs.first{$0.online}?.id;agent=agents.first?["id"].string ?? ""}.onChange(of:pc){_,_ in agent=agents.first?["id"].string ?? "";entries=[];cursor=""}.onChange(of:agent){_,_ in entries=[];cursor=""}}
+    private func historySubtitle(_ entry:JSONValue)->String{
+        var parts:[String]=[]
+        let updated=entry["updatedAtMs"].integer
+        if updated>0{
+            let date=Date(timeIntervalSince1970:Double(updated)/1000.0)
+            parts.append(date.formatted(date:.abbreviated,time:.shortened))
+        }
+        let dir=entry["directory"].string
+        if !dir.isEmpty{parts.append(dir)}
+        return parts.joined(separator:" · ")
+    }
     private func load(next:Bool){guard let pc else{return};let requested=agent;loading=true;Task{defer{loading=false};do{let page=try await workspace.nativeHistory(pc:pc,agent:requested,cursor:next ? cursor:"");guard self.pc==pc,agent==requested,page["sessions"].array.count<=500 else{return};entries=next ? entries+page["sessions"].array:page["sessions"].array;cursor=page["nextCursor"].string}catch{product.report(error)}}}
 }

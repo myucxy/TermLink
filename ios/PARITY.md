@@ -1,8 +1,8 @@
 # Android → iOS 功能对齐记录
 
-核对日期：2026-10-25。应用开发起点为 `19d8e3c`；当前改动尚未提交。iOS 独立锁固定 clean core `f519364` / Rust 1.97.1，Windows / Android 原锁和五库继续保留 `1c907c5` 的来源与字节。以下“已实现”不代表已通过真实电脑／手机联测，当前仍按 Relay Only 开发。
+2026-10-25 的验收批次以 `19d8e3c` 为应用开发起点，原生核心为 `f519364`。iOS 独立锁当前固定 clean core `0d5b8d9fbdfc9c6cbb21588b729eefa916d9d221` / Rust 1.97.1，Windows / Android 原锁和五库继续保留 `1c907c5` 的来源与字节。以下“已实现”不代表已通过真实电脑／手机联测，当前仍按 Relay Only 开发。
 
-原生核心已正式导入 `native/terminal-core/ios/TermLinkTerminalCore.xcframework`，通过根目录独立 `terminal-core.ios.lock.json` 校验。Xcode 工程的 Frameworks 阶段正式链接，自动选取设备 arm64 或模拟器 arm64/x86_64 切片；所有 Debug／Release 构建均使用 macOS SDK 执行 Swift 校验器。[iOS 原生依赖接入](../docs/development/IOS_NATIVE_CORE.md)说明独立锁与导入方式；独立 core 的构建流程、837 项 Rust 测试和 C／Objective-C／Swift 模块及原生 smoke 记录见 [core iOS 构建说明](../../terminal-core/docs/IOS_BUILD.md)。没有将原五库锁改写为 iOS revision。
+原生核心已正式导入 `native/terminal-core/ios/TermLinkTerminalCore.xcframework`，通过根目录独立 `terminal-core.ios.lock.json` 校验。Xcode 工程的 Frameworks 阶段正式链接，自动选取设备 arm64 或模拟器 arm64/x86_64 切片；所有 Debug／Release 构建均使用 macOS SDK 执行 Swift 校验器。[iOS 原生依赖接入](../docs/development/IOS_NATIVE_CORE.md)说明独立锁与导入方式；独立 core 的构建流程、`f519364` 批次的 837 项 Rust 测试和 C／Objective-C／Swift 模块及原生 smoke 记录见 [core iOS 构建说明](../../terminal-core/docs/IOS_BUILD.md)。没有将原五库锁改写为 iOS revision。
 
 ## 本轮已继续开发
 

@@ -6,11 +6,15 @@ import Combine
 @MainActor final class RelayClient: ObservableObject {
     enum State: Equatable { case disconnected, connecting, connected, failed(String) }
     struct Peer { let pcID: UUID, deviceID: UUID, key: Data, epoch: Int64 }
-    struct Opened { let route: UUID, type: WireType, sequence: UInt64, payload: ProtoMessage, generation: UUID }
+    struct Opened { let route: UUID, type: WireType, sequence: UInt64, payload: ProtoMessage, generation: UUID; var recipientSealed = false }
     @Published private(set) var state: State = .disconnected
     private(set) var capabilities = Set<String>()
     private var peers: [UUID:Peer] = [:]
     private var sequences: [UUID:UInt64] = [:]
+    private var terminalInputSequence = TerminalInputSequence()
+    func nextInputSequence(state: SecureState) throws -> UInt64 {
+        try terminalInputSequence.next(state: state, device: identity.id)
+    }
     private var handlers: [UUID:(Opened) async throws -> Void] = [:]
     private struct Pending {
         let route: UUID, response: WireType, sequence: UInt64, generation: UUID
@@ -25,7 +29,18 @@ import Combine
     private let api: APIClient, identity: DeviceIdentity
     private let delegate = NoRedirectDelegate()
     private lazy var session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+    private struct SessionKeyCacheKey: Hashable { let route: UUID; let deviceID: UUID; let epoch: Int64; let direction: UInt8 }
+    private var sessionKeys: [SessionKeyCacheKey: SymmetricKey] = [:]
     init(api: APIClient, identity: DeviceIdentity) { self.api = api; self.identity = identity }
+    func closeSession() { disconnect(); session.invalidateAndCancel() }
+    private func cachedSessionKey(route: UUID, peer: Peer, direction: UInt8, keyID: Data) throws -> SymmetricKey {
+        let cacheKey = SessionKeyCacheKey(route: route, deviceID: peer.deviceID, epoch: peer.epoch, direction: direction)
+        if let existing = sessionKeys[cacheKey] { return existing }
+        let pair = try SessionCrypto.pairwise(identity: identity, peer: peer.key, pc: peer.deviceID, mobile: identity.id, epoch: peer.epoch)
+        let key = SessionCrypto.session(pair, id: route, direction: direction, keyID: keyID)
+        sessionKeys[cacheKey] = key
+        return key
+    }
     func bind(pc: PC, device: DeviceRecord) throws {
         guard pc.deviceID == device.id, device.trust == "TRUSTED", pc.keyEpoch > 0, device.exchangeKey.count == 32 else { throw ClientError.readOnly }
         if let old = peers[pc.id], old.deviceID != device.id || old.key != device.exchangeKey || old.epoch != pc.keyEpoch {
@@ -80,11 +95,21 @@ import Combine
                     try await Task.sleep(for:.seconds(15));guard let self,self.generation == owner else { return }
                     if self.probe != nil{guard Date().timeIntervalSince(self.probeSent)<30 else{throw ClientError.unavailable("Relay 未回应状态确认。")}}
                     else{let id=UUID().uuidString.lowercased();self.probe=id;self.probeSent=Date();try await task.send(.string("{\"type\":\"ping\",\"probe_id\":\"\(id)\"}"))}
-                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        task.sendPing { error in
-                            if let error { continuation.resume(throwing: error) }
-                            else { continuation.resume() }
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        group.addTask {
+                            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                                task.sendPing { error in
+                                    if let error { continuation.resume(throwing: error) }
+                                    else { continuation.resume() }
+                                }
+                            }
                         }
+                        group.addTask {
+                            try await Task.sleep(for: .seconds(15))
+                            throw ClientError.unavailable("Relay 心跳超时。")
+                        }
+                        defer { group.cancelAll() }
+                        try await group.next()
                     }
                 }
                 catch { if self?.generation == owner { self?.fail(ClientError.unavailable("Relay 心跳中断。")) }; return }
@@ -93,7 +118,7 @@ import Combine
     }
     func disconnect() {
         generation = UUID(); receiveTask?.cancel(); pingTask?.cancel(); socket?.cancel(with:.goingAway,reason:nil); socket = nil
-        capabilities = []; state = .disconnected;probe=nil
+        capabilities = []; state = .disconnected; probe = nil; sessionKeys.removeAll()
         let values = pending; pending.removeAll(); for item in values.values { item.timeout.cancel(); item.continuation.resume(throwing:CancellationError()) }
     }
     private func fail(_ error: Error) { disconnect(); state = .failed(error.localizedDescription) }
@@ -104,8 +129,7 @@ import Combine
     func send(route: UUID, type: WireType, payload: ProtoMessage, acknowledgement: UInt64 = 0, sequence: UInt64? = nil) async throws -> UInt64 {
         guard state == .connected, let socket, let peer = peers[route] else { throw ClientError.unavailable("设备连接尚未确认。") }
         let seq = try sequence ?? next(route), keyID = Data(String(format:"epoch-%08lld",peer.epoch).utf8)
-        let pair = try SessionCrypto.pairwise(identity:identity,peer:peer.key,pc:peer.deviceID,mobile:identity.id,epoch:peer.epoch)
-        let key = SessionCrypto.session(pair,id:route,direction:2,keyID:keyID)
+        let key = try cachedSessionKey(route: route, peer: peer, direction: 2, keyID: keyID)
         let envelope = try SessionCrypto.envelope(id:route,sender:identity.id,recipient:peer.deviceID,type:type,sequence:seq,ack:acknowledgement,keyID:keyID,key:key,payload:payload.encoded())
         let data = envelope.encoded(); guard data.count < 1_048_576 else { throw ClientError.limitExceeded }
         try await socket.send(.data(data)); return seq
@@ -115,14 +139,14 @@ import Combine
         let id = UUID(), seq = try next(route), payload = try body(id), owner = generation
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
-                let timer = Task { [weak self] in do { try await Task.sleep(for:timeout); self?.complete(id,.failure(ClientError.unavailable("请求结果待确认，请重新查询。"))) } catch {} }
+                let timer = Task { [weak self] in do { try await Task.sleep(for:timeout); self?.complete(id,.failure(ClientError.requestUnconfirmed)) } catch {} }
                 pending[id] = .init(route:route,response:response,sequence:seq,generation:owner,continuation:continuation,timeout:timer)
                 Task { do { _ = try await self.send(route:route,type:type,payload:payload,sequence:seq) } catch { self.complete(id,.failure(error)) } }
             }
         }, onCancel: { Task { @MainActor in self.complete(id,.failure(CancellationError())) } })
     }
     private func complete(_ id: UUID, _ result: Result<ProtoMessage,Error>) { guard let item = pending.removeValue(forKey:id) else { return }; item.timeout.cancel(); item.continuation.resume(with:result) }
-    private func receive(_ message: URLSessionWebSocketTask.Message, owner: UUID) async throws {
+    func receive(_ message: URLSessionWebSocketTask.Message, owner: UUID) async throws {
         if case .string(let text)=message{
             let value=try JSONValue.decode(Data(text.utf8),maximum:65536)
             if value.object.count==2,value["type"].string=="pong",value["probe_id"].string==probe{probe=nil};return
@@ -134,19 +158,20 @@ import Combine
         guard m.uint(1)==1, m.uint(5)==1, m.uint(6)>0, m.uint(6)<=UInt64(Int64.max), m.bytes(4)==peer.deviceID.bytes, m.bytes(12).isEmpty || m.bytes(12)==identity.id.bytes,
               m.bytes(9)==Data(String(format:"epoch-%08lld",peer.epoch).utf8), m.bytes(10).count==12,
               let type=WireType(rawValue:m.uint(2)) else { throw ClientError.protocolViolation("encrypted route") }
-        let pair = try SessionCrypto.pairwise(identity:identity,peer:peer.key,pc:peer.deviceID,mobile:identity.id,epoch:peer.epoch)
-        let key = SessionCrypto.session(pair,id:route,direction:1,keyID:m.bytes(9))
+        let key = try cachedSessionKey(route: route, peer: peer, direction: 1, keyID: m.bytes(9))
         let plain = try SessionCrypto.open(m.bytes(11),key:key,nonce:m.bytes(10),aad:m.encoded(excluding:[11]))
         let payload = try ProtoMessage(plain)
         if [.aiResponse,.catalogResponse,.cleanupResponse,.terminateResponse,.resizeResponse,.attachResult].contains(type), let id = try? UUID(bytes:payload.bytes(1)), let item=pending[id] {
             guard item.route==route,item.response==type,item.sequence==m.uint(6),item.generation==owner else { return }
             complete(id,.success(payload)); return
         }
-        try await handlers[route]?(.init(route:route,type:type,sequence:m.uint(6),payload:payload,generation:owner))
+        try await handlers[route]?(.init(route:route,type:type,sequence:m.uint(6),payload:payload,generation:owner,recipientSealed:m.bytes(12)==identity.id.bytes))
     }
     func ai(pc: UUID, body: JSONValue) async throws -> JSONValue {
         let raw = try body.data(); guard raw.count <= 48*1024 else { throw ClientError.limitExceeded }
-        let response = try await request(route:pc,type:.aiRequest,response:.aiResponse,capability:"ai_agent_v1",timeout:["import-native","resume"].contains(body["action"].string) ? .seconds(120):.seconds(40)) { id in
+        let action = body["action"].string
+        let timeout: Duration = ["import-native","resume"].contains(action) ? .seconds(120) : (action == "watch" ? .seconds(65) : .seconds(40))
+        let response = try await request(route:pc,type:.aiRequest,response:.aiResponse,capability:"ai_agent_v1",timeout:timeout) { id in
             var p=ProtoMessage();p.set(1,id.bytes);p.set(2,raw);return p
         }
         return try .decode(response.bytes(2),maximum:900*1024)

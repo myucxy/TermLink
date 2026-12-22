@@ -14,6 +14,18 @@ struct KeychainStore {
         guard status == errSecSuccess, let data = item as? Data else { throw ClientError.unavailable("钥匙串暂不可用。") }
         return data
     }
+    /// The download writer and UI can both initialize the same account's encryption key.
+    func readOrInsert(_ account: String, make: () -> Data) throws -> Data {
+        if let existing = try read(account) { return existing }
+        let data = make()
+        let item: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+            kSecAttrAccount as String: account, kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let status = SecItemAdd(item as CFDictionary, nil)
+        if status == errSecSuccess { return data }
+        if status == errSecDuplicateItem, let existing = try read(account) { return existing }
+        throw ClientError.unavailable("无法安全初始化本机状态密钥。")
+    }
     func write(_ data: Data, account: String) throws {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
         let attributes: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
@@ -45,17 +57,29 @@ struct DeviceIdentity: Codable, Sendable {
     }
 }
 
+private final class SecureStateKeyCache: @unchecked Sendable {
+    static let shared = SecureStateKeyCache()
+    private let lock = NSLock()
+    private var keys: [String: SymmetricKey] = [:]
+    func key(for account: String) throws -> SymmetricKey {
+        lock.lock()
+        if let cached = keys[account] { lock.unlock(); return cached }
+        lock.unlock()
+        let data = try KeychainStore().readOrInsert(account) { SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) } }
+        guard data.count == 32 else { throw ClientError.authentication }
+        let sym = SymmetricKey(data: data)
+        lock.lock(); keys[account] = sym; lock.unlock()
+        return sym
+    }
+    func clear() { lock.lock(); keys.removeAll(); lock.unlock() }
+}
+
 struct SecureState {
     let scope: String
+    static func clearKeyCache() { SecureStateKeyCache.shared.clear() }
     private var account: String { "state:" + Data(SHA256.hash(data: Data(scope.utf8))).hex }
     private var key: SymmetricKey {
-        get throws {
-            let store = KeychainStore()
-            if let data = try store.read(account) { guard data.count == 32 else { throw ClientError.authentication }; return SymmetricKey(data: data) }
-            let key = SymmetricKey(size: .bits256)
-            try store.write(key.withUnsafeBytes { Data($0) }, account: account)
-            return key
-        }
+        get throws { try SecureStateKeyCache.shared.key(for: account) }
     }
     private var directory: URL { get throws {
         let d = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent("PrivateState", isDirectory: true)

@@ -8,7 +8,7 @@ final class FileTransferReadinessTests: XCTestCase {
         .init(id:UUID(),pcID:UUID(),operationID:UUID(),path:"/fixture/folder",filename:"folder.zip",directoryZIP:zip,expectedBytes:0,received:0,status:"PREPARING",digest:Data())
     }
     private func operation(_ record:DownloadRecord,status:String="PROCESSING",ready:Bool=true)->JSONValue {
-        var values:[String:JSONValue]=["id":.string(record.operationID.uuidString),"pc_id":.string(record.pcID.uuidString),
+        let values:[String:JSONValue]=["id":.string(record.operationID.uuidString),"pc_id":.string(record.pcID.uuidString),
             "requester_device_id":.string(requester.uuidString),"operation":.string("DOWNLOAD"),"path":.string(record.path),"status":.string(status)]
         var response:[String:JSONValue] = ["file_operation":.object(values)]
         if ready { response["transfer"] = .object(["protocol":.string("REALTIME_V2"),"transfer_id":.string(record.operationID.uuidString),"filename":.string("folder.zip"),"size_bytes":.number(0),
@@ -20,6 +20,16 @@ final class FileTransferReadinessTests: XCTestCase {
         for status in ["PENDING","PROCESSING"] { XCTAssertNil(try FileTransferDescriptor.prepared(operation(r,status:status,ready:false),record:r,requester:requester)) }
         let prepared=try XCTUnwrap(FileTransferDescriptor.prepared(operation(r),record:r,requester:requester))
         XCTAssertEqual(prepared.size,0);XCTAssertEqual(prepared.digest.count,32);XCTAssertEqual(prepared.filename,"folder.zip")
+    }
+    func testSucceededDescriptorRequiresOriginalSavedProof() throws {
+        var record = record()
+        let value = operation(record, status: "SUCCEEDED")
+        XCTAssertThrowsError(try FileTransferDescriptor.completed(value, record: record, requester: requester))
+        record.digest = Data(repeating: 7, count: 32)
+        let descriptor = try FileTransferDescriptor.completed(value, record: record, requester: requester)
+        XCTAssertEqual(descriptor.size, 0)
+        let legacy = try FileTransferDescriptor.completed(operation(record, status: "SUCCEEDED", ready: false), record: record, requester: requester)
+        XCTAssertEqual(legacy.digest, record.digest)
     }
     func testTerminalStatusNeverStartsOrRetriesAFileSocket() {
         let r=record()

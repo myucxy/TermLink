@@ -42,7 +42,7 @@ enum JSONValue: Codable, Hashable, Sendable {
 }
 
 enum ClientError: LocalizedError, Equatable {
-    case invalidResponse(String), invalidURL, limitExceeded, authentication, unavailable(String), protocolViolation(String), readOnly, cancelled
+    case invalidResponse(String), invalidURL, limitExceeded, authentication, unavailable(String), protocolViolation(String), readOnly, cancelled, requestUnconfirmed
     var errorDescription: String? {
         switch self {
         case .invalidResponse(let f): return "响应字段无效：\(f)"
@@ -53,6 +53,7 @@ enum ClientError: LocalizedError, Equatable {
         case .protocolViolation(let s): return "协议校验失败：\(s)"
         case .readOnly: return "当前会话为只读或状态尚未确认。"
         case .cancelled: return "操作已取消。"
+        case .requestUnconfirmed: return "请求结果待确认，请重新查询。"
         }
     }
 }

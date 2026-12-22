@@ -9,6 +9,13 @@ enum AgentBrand {
         case "opencode", "open code", "open-code": "ai_agent_opencode"
         case "grok", "grok build", "grok-build": "ai_agent_grok"
         case "zcode": "ai_agent_zcode"
+        case "agy", "antigravity", "antigravity cli", "antigravity-cli": "ai_agent_agy"
+        case "gemini", "gemini cli", "gemini-cli": "ai_agent_gemini"
+        case "copilot", "github copilot", "github-copilot", "copilot cli", "copilot-cli": "ai_agent_copilot"
+        case "qwen", "qwen code", "qwen-code": "ai_agent_qwen"
+        case "kimi", "kimi cli", "kimi-cli", "kimi code", "kimi-code": "ai_agent_kimi"
+        case "cursor", "cursor agent", "cursor-agent": "ai_agent_cursor"
+        case "kiro", "kiro cli", "kiro-cli": "ai_agent_kiro"
         default: nil
         }
     }

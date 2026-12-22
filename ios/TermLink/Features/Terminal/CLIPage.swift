@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
+import UIKit
 
 struct CLIPage:View {
     @EnvironmentObject var product:ProductStore
@@ -30,7 +31,7 @@ struct CLIPage:View {
         .accessibilityAddTraits(product.selectedCLI==terminal.session.id ? .isSelected:[])
         .contextMenu{Button("关闭视图"){product.closeView(terminal.session.id)}}
     }}
-    @ViewBuilder private var detail:some View{if let id=product.selectedCLI,let t=product.terminals[id]{TerminalDetailView(controller:t,fontSize:fontSize)}else{ContentUnavailableView("打开 CLI 会话",systemImage:"terminal",description:Text("从设备页面选择电脑上的会话。"))}}
+    @ViewBuilder private var detail:some View{if let id=product.selectedCLI,let t=product.terminals[id]{TerminalDetailView(controller:t,fontSize:fontSize).id(t.session.id)}else{ContentUnavailableView("打开 CLI 会话",systemImage:"terminal",description:Text("从设备页面选择电脑上的会话。"))}}
 }
 struct TerminalDetailView:View {
     @ObservedObject var controller:TerminalController
@@ -42,6 +43,7 @@ struct TerminalDetailView:View {
     @State private var paste = ""
     @State private var resizeBusy = false
     @State private var resizeFeedback: String?
+    @State private var showProtocolDiagnostic = false
     @State private var shellCommands: TerminalShellState?
     @State private var directoryPath: String?
     private var terminalPlatform: String { product.pcs.first(where: { $0.id == controller.session.pcID })?.platform ?? "" }
@@ -71,12 +73,35 @@ struct TerminalDetailView:View {
             }
             Divider()
             Button("粘贴"){showPaste=true}
-            Button("重新打开并确认状态"){Task{await product.open(controller.session)}}
-            Button("结束电脑上的会话",role:.destructive){confirmEnd=true}
+            if controller.canTerminate && controller.error != nil {
+                Button("重新连接会话"){Task{await product.open(controller.session)}}
+                    .disabled(product.terminatingSessions.contains(controller.session.id))
+            }
+            if controller.canTerminate {
+                Button("结束电脑上的会话",role:.destructive){confirmEnd=true}
+                    .disabled(product.terminatingSessions.contains(controller.session.id))
+            }
         }label:{HStack(spacing:4){Text(controller.status).font(.caption);Image(systemName:"cloud.fill")}.foregroundStyle(.secondary)}}.padding(.horizontal,8).frame(minHeight:34)
+        if product.terminatingSessions.contains(controller.session.id) {
+            ProgressView("正在结束会话…").controlSize(.small).font(.caption).padding(6)
+        }
         if let resizeFeedback{Text(resizeFeedback).font(.caption2).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,8)}
         if let notice=controller.controlNotice{Text(notice).font(.caption).foregroundStyle(.secondary).padding(.horizontal,8).padding(.vertical,4)}
         if let error=controller.error{Text(error).font(.caption).foregroundStyle(.orange).padding(8)}
+        if let diagnostic=controller.protocolDiagnostic {
+            Button { showProtocolDiagnostic=true } label: {
+                HStack(alignment:.top) {
+                    Image(systemName:"exclamationmark.triangle")
+                    VStack(alignment:.leading,spacing:3) {
+                        Text("主机终端协议中断 · \(diagnostic.reason)").font(.caption)
+                        Text(diagnostic.sequence).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(); Image(systemName:"chevron.right")
+                }.frame(maxWidth:.infinity,alignment:.leading).padding(8)
+            }.foregroundStyle(.orange).accessibilityIdentifier("terminal-protocol-diagnostic")
+        } else if let notice=controller.hostEnd?.diagnosticNotice {
+            Text(notice).font(.caption).foregroundStyle(.orange).padding(8)
+        }
         if controller.frozen {
             HStack {
                 Button("上一屏", systemImage: "chevron.up") { controller.browseHistory(by: max(1, (controller.frame?.rows ?? 24) - 1)) }
@@ -93,7 +118,10 @@ struct TerminalDetailView:View {
         TerminalSurface(controller:controller,fontSize:fontSize)
         shortcutDock.padding(4).background(.black)
     }.background(Color(red:8/255,green:12/255,blue:16/255))
-    .confirmationDialog("结束电脑上的会话？",isPresented:$confirmEnd){Button("结束 SessionHost 与 Shell",role:.destructive){Task{do{try await controller.terminate();product.closeView(controller.session.id)}catch{product.report(error)}}}}message:{Text("这会结束对应电脑进程，关闭视图不会执行此操作。")}
+    .confirmationDialog("结束电脑上的会话？",isPresented:$confirmEnd){Button("结束 SessionHost 与 Shell",role:.destructive){Task{do{try await product.terminate(controller.session)}catch{product.report(error)}}}}message:{Text("这会结束对应电脑进程，关闭视图不会执行此操作。")}
+    .sheet(isPresented:$showProtocolDiagnostic) {
+        if let diagnostic=controller.protocolDiagnostic { TerminalProtocolDiagnosticView(diagnostic:diagnostic) }
+    }
     .sheet(isPresented:$showPaste){NavigationStack{Form{TextEditor(text:$paste).frame(minHeight:180);PasteButton(payloadType:String.self){items in paste=items.joined(separator:"\n")};Button("粘贴到当前终端"){Task{do{try await controller.paste(Data(paste.utf8));showPaste=false;paste=""}catch{product.report(error)}}}.disabled(!controller.canInput)}.navigationTitle("确认粘贴").toolbar{Button("取消"){showPaste=false}}}}
     .sheet(isPresented:Binding(get:{shellCommands != nil},set:{if !$0{shellCommands=nil}})) {
         if let shellCommands {
@@ -165,3 +193,29 @@ private extension TerminalShellCommand {
     }
 }
 extension Notification.Name{static let terminalShowKeyboard=Notification.Name("TermLinkTerminalShowKeyboard")}
+
+/// Only a validated, recipient-local diagnostic can reach this sheet.
+struct TerminalProtocolDiagnosticView: View {
+    let diagnostic: TerminalProtocolDiagnostic
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment:.leading,spacing:12) {
+                    Text("电脑终端已停止输入，保留最后已提交的画面。诊断仅在本设备展示；复制后可自行交给支持人员。")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Text("类别：\(diagnostic.category)\n原因：\(diagnostic.reason)")
+                    Text(diagnostic.sequence).font(.body.monospaced())
+                    Divider()
+                    Text(diagnostic.text).font(.caption.monospaced()).textSelection(.enabled)
+                }.frame(maxWidth:.infinity,alignment:.leading).padding()
+            }.navigationTitle("主机终端诊断").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
+                    ToolbarItem(placement:.confirmationAction) {
+                        Button("复制诊断",systemImage:"doc.on.doc") { UIPasteboard.general.string=diagnostic.text }
+                    }
+                }
+        }
+    }
+}
