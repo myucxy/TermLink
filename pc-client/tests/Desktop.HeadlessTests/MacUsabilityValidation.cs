@@ -1,4 +1,6 @@
 using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using TermLink.Desktop;
@@ -221,6 +223,24 @@ internal static class MacUsabilityValidation
             await UntilAsync(() => model.IsInstallingUpdate);
             Require(model.UpdateProgressVisible && window.FindControl<Button>("CancelUpdateDownloadButton")?.IsVisible == false,
                 "System installation still offered download cancellation.");
+            var underneath = model.RequestConfirmationAsync("Confirm", "Fixture", CancellationToken.None);
+            Dispatcher.UIThread.RunJobs();
+            Require(window.FindControl<ProgressBar>("UpdateProgressBar")?.IsFocused == true &&
+                !model.CancelUpdateDownloadCommand.CanExecute(null),
+                "Installation did not retain focus above confirmation or disable cancellation.");
+            var escaped = false;
+            void ObserveEscape(object? sender, KeyEventArgs e) => escaped = e.Key == Key.Escape;
+            window.KeyDown += ObserveEscape;
+            window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+            window.KeyRelease(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+            window.KeyDown -= ObserveEscape;
+            model.CancelUpdateDownloadCommand.Execute(null);
+            Dispatcher.UIThread.RunJobs();
+            Require(!escaped && model.ConfirmationVisible && !underneath.IsCompleted &&
+                model.IsInstallingUpdate && !operations.InstallToken.IsCancellationRequested,
+                "Escape reached the lower confirmation or cancellation interrupted system installation.");
+            model.CancelPendingActionCommand.Execute(null);
+            Require(!await underneath.WaitAsync(TimeSpan.FromSeconds(5)), "Lower confirmation was accepted unexpectedly.");
             operations.Installed.TrySetResult();
             await DrainAsync(model.CheckForUpdatesCommand);
             Require(restarts == 1 && !model.IsInstallingUpdate && !model.UpdateProgressVisible,
@@ -242,6 +262,7 @@ internal static class MacUsabilityValidation
         public bool SupportsMacIntegration => true;
         public bool Ready { get; private set; }
         public IProgress<DesktopUpdateProgress>? Progress { get; private set; }
+        public CancellationToken InstallToken { get; private set; }
         public TaskCompletionSource Installed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async ValueTask<DesktopUpdateStatus> CheckForUpdatesAsync(bool install,
             Func<DesktopUpdateStatus, CancellationToken, ValueTask<bool>>? confirm,
@@ -253,6 +274,7 @@ internal static class MacUsabilityValidation
             Ready = true;
             if (!await confirm(status with { ReadyToInstall = true, UsesSystemInstaller = true }, token)) return status;
             Progress = progress;
+            InstallToken = token;
             progress?.Report(new(1, 1, Installing: true));
             await Installed.Task.WaitAsync(token);
             return status with { ApplicationRestartRequired = true };

@@ -30,6 +30,8 @@ internal sealed partial class AiAgentSession : IDisposable
     private long controlVersion = 1, nextCall;
     private DateTime leaseExpires = DateTime.UtcNow.AddMinutes(2);
     private string threadId = "", turnId = "", state = "starting", error = "", authentication = "unverified", title = "";
+    private readonly HashSet<string> zcodeUserMessages = new(StringComparer.Ordinal);
+    private string zcodeTurnStreamSource = "";
     private bool truncated, disposed, discovering;
     internal bool IsAlive { get { lock (sync) return !disposed && state is not ("exited" or "interrupted" or "suspended"); } }
     internal DesktopAiSessionSummary DesktopSummary() {
@@ -72,18 +74,35 @@ internal sealed partial class AiAgentSession : IDisposable
                 if (nativePermissions == null && reasoningEffort.Length > 0 && !ReasoningFor(modelId, providerId).Options.Any(o => o.Value == reasoningEffort)) throw new AiOperationException("INVALID_REASONING_EFFORT");
             } else if (agent.Protocol == "zcode") {
                 var initialEffort = reasoningEffort;
-                var parameters = new Dictionary<string, object> { ["workspace"] = new { workspaceKey = directory, workspacePath = directory }, ["mode"] = ZcodeMode(permissionMode) };
-                if (modelId.Length > 0) parameters["model"] = new { modelId, providerId };
-                var created = await RpcAsync("session/create", parameters);
-                threadId = S(created, "sessionId");
-                if (threadId.Length == 0) threadId = S(P(created, "session"), "sessionId");
-                if (threadId.Length == 0) throw new AiOperationException("AGENT_PROTOCOL_INCOMPATIBLE");
-                await RpcAsync("session/subscribe", new { sessionId = threadId, deliveryKind = "desktop-continuous", includeSnapshot = true });
-                if (AdvancedConfiguration(agent)) ReadZcodeConfiguration(await RpcAsync("session/read", new { sessionId = threadId, messageLimit = 1 }));
-                if (initialEffort.Length > 0) {
-                    if (!zcodeReasoning.Options.Any(o => o.Value == initialEffort)) throw new AiOperationException("INVALID_REASONING_EFFORT");
-                    ReadZcodeConfiguration(await RpcAsync("session/setThoughtLevel", new { sessionId = threadId, thoughtLevel = initialEffort, expectedRevision = zcodeRevision }));
-                    if (reasoningEffort != initialEffort) throw new AiOperationException("SETTINGS_OUTCOME_UNKNOWN");
+                var workspace = new { workspaceKey = directory, workspacePath = directory };
+                if (threadId.Length > 0) {
+                    var resumed = await RpcAsync("session/resume", new { sessionId = threadId, workspace });
+                    var snapshot = await RpcAsync("session/read", new { sessionId = threadId, messageLimit = 50 });
+                    if (AdvancedConfiguration(agent)) ReadZcodeConfiguration(snapshot);
+                    bool needLoad;
+                    lock (sync) { needLoad = importNative || messages.Count == 0; }
+                    if (needLoad) LoadZcodeMessages(snapshot.ValueKind == JsonValueKind.Object && P(snapshot, "messages").ValueKind == JsonValueKind.Array ? snapshot : resumed);
+                    await RpcAsync("session/subscribe", new { sessionId = threadId, deliveryKind = "desktop-continuous", includeSnapshot = false });
+                } else {
+                    var parameters = new Dictionary<string, object> { ["workspace"] = workspace, ["mode"] = ZcodeMode(permissionMode) };
+                    if (modelId.Length > 0) parameters["model"] = ZcodeModelSelection(modelId, providerId, initialEffort);
+                    var created = await RpcAsync("session/create", parameters);
+                    threadId = S(created, "sessionId");
+                    if (threadId.Length == 0) threadId = S(P(created, "session"), "sessionId");
+                    if (threadId.Length == 0) throw new AiOperationException("AGENT_PROTOCOL_INCOMPATIBLE");
+                    if (AdvancedConfiguration(agent)) ReadZcodeConfiguration(await RpcAsync("session/read", new { sessionId = threadId, messageLimit = 1 }));
+                    bool needEffort; long? expectedRev;
+                    lock (sync) {
+                        needEffort = initialEffort.Length > 0 && reasoningEffort != initialEffort;
+                        expectedRev = zcodeRevision;
+                        if (needEffort && !zcodeReasoning.Options.Any(o => o.Value == initialEffort))
+                            throw new AiOperationException("INVALID_REASONING_EFFORT");
+                    }
+                    if (needEffort) {
+                        ReadZcodeConfiguration(await RpcAsync("session/setThoughtLevel", new { sessionId = threadId, thoughtLevel = initialEffort, expectedRevision = expectedRev }));
+                        lock (sync) { if (reasoningEffort != initialEffort) throw new AiOperationException("SETTINGS_OUTCOME_UNKNOWN"); }
+                    }
+                    await RpcAsync("session/subscribe", new { sessionId = threadId, deliveryKind = "desktop-continuous", includeSnapshot = false });
                 }
             } else if (agent.Protocol == "claude") {
                 if (modelId.Length > 0) await ClaudeControlAsync(new { subtype = "set_model", model = modelId });
@@ -104,8 +123,7 @@ internal sealed partial class AiAgentSession : IDisposable
             var args = agent.Protocol == "claude" ? new[] { "-p", "--verbose", "--input-format", "stream-json",
                 "--output-format", "stream-json", "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", ClaudeMode(permissionMode),
                 threadId.Length == 0 ? "--session-id" : "--resume", threadId.Length == 0 ? Id : claudeTranscriptPath.Length > 0 ? claudeTranscriptPath : threadId }
-                : agent.Id == "opencode" ? new[] { "acp" }
-                : agent.Protocol == "acp" ? new[] { "--permission-mode", permissionMode == "full-access" ? "bypassPermissions" : "default", "agent", "--no-leader", "stdio" }
+                : agent.Protocol == "acp" ? AcpAgentProfiles.LaunchArguments(agent, permissionMode)
                 : new[] { "app-server" };
             if (agent.Protocol == "claude" && AdvancedConfiguration(agent)) args = args.Concat(new[] { "--allow-dangerously-skip-permissions" }).ToArray();
             if (agent.Protocol == "claude" && reasoningEffort.Length > 0) args = args.Concat(new[] { "--effort", reasoningEffort }).ToArray();
@@ -303,8 +321,14 @@ internal sealed partial class AiAgentSession : IDisposable
                     lock (sync) pending.Remove(item.Id);
                     break;
                 case "end":
-                    Dispose();
-                    if (process != null) await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    if (agent.Protocol == "acp") await CloseAcpSessionAsync();
+                    else if (agent.Protocol == "zcode") await CloseZcodeSessionAsync();
+                    Dispose(disposeProcess: false);
+                    try {
+                        if (process != null) await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    } finally {
+                        try { process?.Dispose(); } catch (Exception) { }
+                    }
                     break;
                 default: throw new AiOperationException("UNKNOWN_ACTION");
             }
@@ -352,13 +376,29 @@ internal sealed partial class AiAgentSession : IDisposable
     private async Task ReadOutputAsync()
     {
         try {
-            var buffer = new char[4096]; var line = new StringBuilder(); int count;
+            const int MaxLineChars = 8 * 1024 * 1024;
+            var buffer = new char[4096]; var line = new StringBuilder(); var skippingOversize = false; int count;
             while ((count = await process.StandardOutput.ReadAsync(buffer.AsMemory(), lifetime.Token)) > 0) {
                 for (var i = 0; i < count; i++) {
-                    if (buffer[i] == '\n') {
-                        if (line.Length > 0) { using var json = JsonDocument.Parse(line.ToString()); await ReceiveAsync(json.RootElement); PublishChange(); }
+                    var ch = buffer[i];
+                    if (ch == '\r') continue;
+                    if (ch == '\n') {
+                        if (!skippingOversize && line.Length > 0) {
+                            var text = line.ToString().Trim();
+                            if (text.Length > 0 && text[0] == '{') {
+                                JsonDocument json = null;
+                                try { json = JsonDocument.Parse(text); } catch (JsonException) { }
+                                if (json != null) {
+                                    using (json) { await ReceiveAsync(json.RootElement); PublishChange(); }
+                                }
+                            }
+                        }
                         line.Clear();
-                    } else { if (line.Length >= 1024 * 1024) throw new IOException(); line.Append(buffer[i]); }
+                        skippingOversize = false;
+                    } else if (!skippingOversize) {
+                        if (line.Length >= MaxLineChars) { skippingOversize = true; line.Clear(); }
+                        else line.Append(ch);
+                    }
                 }
             }
             Fail("AGENT_EXITED"); PublishChange();
@@ -396,6 +436,10 @@ internal sealed partial class AiAgentSession : IDisposable
             if (agent.Protocol == "zcode" && method == "session/requestRuntimePreferences") {
                 await WriteAsync(new { id, result = new { nativeSearchEnhancementsEnabled = true,
                     memoryEnabled = false, askUserQuestionAutoResolutionEnabled = false, modelContextBudgetStrategy = "preflight-v1" } });
+                return;
+            }
+            if (agent.Protocol == "zcode" && method == "session/readReplyLanguage") {
+                await WriteAsync(new { id, result = new { language = (string)null } });
                 return;
             }
             if (method is "item/commandExecution/requestApproval" or "item/fileChange/requestApproval" or
@@ -505,26 +549,143 @@ internal sealed partial class AiAgentSession : IDisposable
         } else if (type == "control_cancel_request") RemovePending(P(value, "request_id"));
     }
 
+    private async Task CloseZcodeSessionAsync()
+    {
+        string activeThread; bool canClose;
+        lock (sync) { activeThread = threadId; canClose = !disposed && activeThread.Length > 0; }
+        if (canClose) {
+            var closeTask = RpcAsync("session/close", new { sessionId = activeThread });
+            _ = closeTask.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+            try { await closeTask.WaitAsync(TimeSpan.FromSeconds(2)); }
+            catch { /* Best-effort graceful close before process teardown. */ }
+        }
+    }
+
+    private static string ZcodeReasoningId(JsonElement payload)
+    {
+        var msgId = S(payload, "assistantMessageId"); if (msgId.Length == 0) msgId = S(payload, "messageId");
+        var partId = S(payload, "partId"); if (partId.Length == 0) partId = S(payload, "id");
+        return msgId.Length > 0 ? msgId + "/reasoning/" + (partId.Length > 0 ? partId : "0") : "";
+    }
+
+    private bool ClaimZcodeStreamSource(string source)
+    {
+        lock (sync) {
+            if (zcodeTurnStreamSource.Length == 0) zcodeTurnStreamSource = source;
+            return zcodeTurnStreamSource == source;
+        }
+    }
+
+    private static JsonElement NormalizeZcodeUsage(JsonElement reportedUsage, long fallbackTotal)
+    {
+        if (reportedUsage.ValueKind == JsonValueKind.Object) {
+            var totalObj = P(reportedUsage, "total");
+            var src = totalObj.ValueKind == JsonValueKind.Object ? totalObj : reportedUsage;
+            var inputTokens = P(src, "inputTokens").TryGetInt64Safe();
+            if (inputTokens == 0) inputTokens = P(src, "input").TryGetInt64Safe();
+            var outputTokens = P(src, "outputTokens").TryGetInt64Safe();
+            if (outputTokens == 0) outputTokens = P(src, "output").TryGetInt64Safe();
+            var totalTokens = P(src, "totalTokens").TryGetInt64Safe();
+            if (totalTokens == 0) totalTokens = P(src, "total").TryGetInt64Safe();
+            if (totalTokens == 0 && (inputTokens > 0 || outputTokens > 0)) totalTokens = inputTokens + outputTokens;
+            if (totalTokens == 0) totalTokens = fallbackTotal;
+            var ctxWin = P(reportedUsage, "modelContextWindow").TryGetInt64Safe();
+            if (ctxWin == 0) ctxWin = P(reportedUsage, "contextWindow").TryGetInt64Safe();
+            if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0 || ctxWin > 0) {
+                return JsonSerializer.SerializeToElement(new {
+                    total = new { inputTokens, outputTokens, totalTokens },
+                    modelContextWindow = ctxWin > 0 ? (long?)ctxWin : null,
+                });
+            }
+        }
+        return fallbackTotal > 0 ? JsonSerializer.SerializeToElement(new { total = new { totalTokens = fallbackTotal } }) : default;
+    }
+
     private void ReceiveZcodeEvent(JsonElement value)
     {
         var type = S(value, "type"); var payload = P(value, "payload");
-        if (type == "model.streaming" && S(payload, "kind") == "text_delta")
-            Put(S(payload, "assistantMessageId"), "assistant", S(payload, "delta"), true);
+        if (type == "model.streaming") {
+            var kind = S(payload, "kind");
+            if (kind == "text_delta" && ClaimZcodeStreamSource("model.streaming"))
+                Put(S(payload, "assistantMessageId"), "assistant", S(payload, "delta"), true);
+            else if (kind == "reasoning_delta" && ClaimZcodeStreamSource("model.streaming"))
+                Put(ZcodeReasoningId(payload), "assistant", S(payload, "delta"), true, "reasoning", "running");
+            else if (kind == "reasoning_end") {
+                var rid = ZcodeReasoningId(payload);
+                lock (sync) {
+                    EnsureMessageIndex();
+                    if (rid.Length > 0 && messageIndex.TryGetValue(rid, out var idx) && messages[idx].Status == "running")
+                        ReplaceMessage(idx, messages[idx] with { Status = "completed" });
+                }
+            }
+        }
+        if (type == "part.delta") {
+            var field = S(payload, "field");
+            if (field == "reasoning" && ClaimZcodeStreamSource("part.delta"))
+                Put(ZcodeReasoningId(payload), "assistant", S(payload, "delta"), true, "reasoning", "running");
+            else if (field == "text" && ClaimZcodeStreamSource("part.delta"))
+                Put(S(payload, "messageId"), "assistant", S(payload, "delta"), true);
+        }
+        if (type == "part.upserted") {
+            var part = P(payload, "part"); var pType = S(part, "type");
+            var partMsgId = S(part, "messageId");
+            var partRole = S(part, "role"); if (partRole.Length == 0) partRole = S(payload, "role");
+            bool isUserMessage;
+            lock (sync) { isUserMessage = partRole == "user" || (partMsgId.Length > 0 && zcodeUserMessages.Contains(partMsgId)); }
+            if (!isUserMessage) {
+                if (pType == "reasoning") {
+                    var rText = S(part, "text");
+                    if (rText.Length > 0) Put(ZcodeReasoningId(part), "assistant", rText, kind: "reasoning", status: "completed");
+                } else if (pType == "text" && P(part, "synthetic").ValueKind != JsonValueKind.True && P(part, "ignored").ValueKind != JsonValueKind.True) {
+                    var partText = S(part, "text");
+                    if (partText.Length > 0 && partMsgId.Length > 0) {
+                        bool shouldWrite;
+                        lock (sync) {
+                            EnsureMessageIndex();
+                            shouldWrite = !messageIndex.TryGetValue(partMsgId, out var existingIdx) ||
+                                partText.Length >= messages[existingIdx].Text.Length;
+                        }
+                        if (shouldWrite) Put(partMsgId, "assistant", partText);
+                    }
+                }
+            }
+        }
+        if (type == "session.titleUpdated") {
+            var nextTitle = S(payload, "title");
+            if (!string.IsNullOrWhiteSpace(nextTitle)) lock (sync) {
+                title = Clip(nextTitle.Replace('\r', ' ').Replace('\n', ' ').Trim(), 80);
+                SaveArchive();
+            }
+        }
         if (type == "tool.updated" && S(payload, "toolCallId").Length > 0) PutTool("tool-" + S(payload, "toolCallId"), payload);
         if (type == "permission.resolved") {
             lock (sync) foreach (var item in pending.Values.Where(p =>
                 S(p.Parameters, "requestId") == S(payload, "requestId")).ToArray()) pending.Remove(item.Id);
         }
-        if (type == "turn.started") BeginTurn();
+        if (type == "turn.started") { lock (sync) zcodeTurnStreamSource = ""; BeginTurn(); }
         if (type is "turn.completed" or "turn.failed") {
-            CompleteTurn(type == "turn.failed");
-            if (type == "turn.failed") RecordAgentError(P(payload, "error"));
+            var resultType = S(payload, "resultType");
+            var cancelled = type == "turn.completed" && resultType == "cancelled";
+            var failed = type == "turn.failed" || resultType.StartsWith("error_", StringComparison.Ordinal);
+            if (type == "turn.completed") {
+                var normalized = NormalizeZcodeUsage(P(payload, "usage"), P(payload, "tokenCount").TryGetInt64Safe());
+                if (normalized.ValueKind == JsonValueKind.Object) lock (sync) usage = normalized;
+            }
+            lock (sync) zcodeTurnStreamSource = "";
+            CompleteTurn(failed, cancelled);
+            if (failed) {
+                var errObj = P(payload, "error");
+                RecordAgentError(errObj, errObj.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null && resultType.Length > 0 ? resultType : "");
+            }
         }
         // The provider's message events carry authoritative text; unknown events never become user input.
         if (type == "message.upserted") {
             var message = P(payload, "message"); if (message.ValueKind == JsonValueKind.Undefined) message = payload;
+            var msgId = S(message, "id");
+            var role = S(message, "role") == "user" ? "user" : "assistant";
+            if (role == "user" && msgId.Length > 0) lock (sync) { if (zcodeUserMessages.Count < 512) zcodeUserMessages.Add(msgId); }
             var text = S(message, "content"); if (text.Length == 0) text = S(message, "text");
-            if (text.Length > 0) Put(S(message, "id"), S(message, "role") == "user" ? "user" : "assistant", text);
+            if (text.Length > 0) Put(msgId, role, text);
         }
         if (type is "session.state" or "session/state" or "state") {
             var status = S(payload, "status");
@@ -608,13 +769,20 @@ internal sealed partial class AiAgentSession : IDisposable
         try {
             while (!lifetime.IsCancellationRequested) {
                 await Task.Delay(TimeSpan.FromSeconds(2), lifetime.Token);
+                Pending[] expired;
+                lock (sync) expired = pending.Count == 0 ? Array.Empty<Pending>() : pending.Values.Where(p => p.Expires <= DateTime.UtcNow).ToArray();
+                if (expired.Length == 0) continue;
                 await actions.WaitAsync(lifetime.Token);
                 try {
-                    Pending[] expired; lock (sync) expired = pending.Values.Where(p => p.Expires <= DateTime.UtcNow).ToArray();
-                    foreach (var item in expired) { await AnswerAsync(item, false, null); lock (sync) { pending.Remove(item.Id); PublishChange(); } }
+                    lock (sync) expired = pending.Values.Where(p => p.Expires <= DateTime.UtcNow).ToArray();
+                    foreach (var item in expired) {
+                        try { await AnswerAsync(item, false, null); }
+                        catch (Exception e) when (e is AiOperationException or InvalidOperationException or IOException) { }
+                        lock (sync) { pending.Remove(item.Id); PublishChange(); }
+                    }
                 } finally { actions.Release(); }
             }
-        } catch (Exception e) when (e is OperationCanceledException or IOException or InvalidOperationException) { }
+        } catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException) { }
     }
 
     private void RemovePending(JsonElement providerId)
@@ -741,15 +909,21 @@ internal sealed partial class AiAgentSession : IDisposable
         Kill();
     }
     private void Kill() {
-        job?.Dispose();
+        try { job?.Dispose(); }
+        catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
         try { if (process != null && !process.HasExited) process.Kill(true); }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
-    public void Dispose()
+    public void Dispose() => Dispose(disposeProcess: true);
+    private void Dispose(bool disposeProcess)
     {
         lock (sync) { if (disposed) return; disposed = true; state = "exited"; pending.Clear(); owner = Guid.Empty; SettleUnconfirmedTools(); RemoveUnusedAttachments(); SaveArchive(); PublishChange(); }
-        lifetime.Cancel(); Kill();
+        try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
+        Kill();
         foreach (var call in calls.Values) call.TrySetCanceled();
+        if (disposeProcess) {
+            try { process?.Dispose(); } catch (Exception) { }
+        }
     }
     internal static JsonElement P(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var found) ? found : default;
     internal static string S(JsonElement value, string name) => P(value, name).ValueKind == JsonValueKind.String ? P(value, name).GetString() ?? "" : "";

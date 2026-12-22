@@ -97,11 +97,28 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
             catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or IOException)
             { /* File capability is absent unless the packaged native adapter can open safely. */ }
         }
+        Func<string, IRelayAiHost>? aiHostFactory = null;
+        if (platform is TermLink.Platform.MacOS.MacPlatformServices)
+        {
+            byte[]? aiArchiveKey = null;
+            try
+            {
+                aiArchiveKey = await platform.SecretStore.RetrieveAsync("ai-archive-encryption-v1", cancellationToken).ConfigureAwait(false);
+                if (aiArchiveKey is null)
+                {
+                    aiArchiveKey = RandomNumberGenerator.GetBytes(32);
+                    await platform.SecretStore.StoreAsync("ai-archive-encryption-v1", aiArchiveKey, cancellationToken).ConfigureAwait(false);
+                }
+                if (aiArchiveKey.Length != 32) aiArchiveKey = null;
+            }
+            catch (CryptographicException) { aiArchiveKey = null; }
+            aiHostFactory = scope => new PortableAiHost(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Application Support",
+                TermLink.Platform.MacOS.MacPlatformOptions.IsDevelopmentBuild ? "TermLink DEV" : "TermLink", "ai", scope), aiArchiveKey);
+        }
         var connection = await RelayConnectionService.CreateAsync(platform.SecretStore, identity, cancellationToken,
             authorization: authorization, fileHostFactory: fileFactory, terminalHostFactory: terminalFactory, terminalCommands: terminalFactory is null ? [] : commands,
-            aiHostFactory: platform is TermLink.Platform.MacOS.MacPlatformServices ? scope => new PortableAiHost(Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Application Support",
-                TermLink.Platform.MacOS.MacPlatformOptions.IsDevelopmentBuild ? "TermLink DEV" : "TermLink", "ai", scope)) : null).ConfigureAwait(false);
+            aiHostFactory: aiHostFactory).ConfigureAwait(false);
         return new PortableAgentRuntime(platform, connection, commands);
     }
 

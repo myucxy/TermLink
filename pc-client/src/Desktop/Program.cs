@@ -4,12 +4,19 @@ namespace TermLink.Desktop;
 
 public static class Program
 {
+    internal const string StartHiddenArgument = "--start-hidden";
     private static int pendingActivation;
 
     public static bool UsePreviewFixture { get; private set; }
     public static bool StartHidden { get; private set; }
     public static (string Pipe, int HostPid)? NativeTerminalAttachment { get; private set; }
     public static event EventHandler? ActivationRequested;
+
+    internal static bool ShouldStartHidden(IEnumerable<string> args, bool isVerifyingInstallation = false) =>
+        isVerifyingInstallation ||
+        args.Any(arg => string.Equals(arg, StartHiddenArgument, StringComparison.OrdinalIgnoreCase));
+
+    internal static bool ShouldSignalPrimaryInstance(bool startHidden) => !startHidden;
 
     [STAThread]
     public static void Main(string[] args)
@@ -49,11 +56,12 @@ public static class Program
             return;
         }
         UsePreviewFixture = args.Contains("--preview-fixture", StringComparer.Ordinal);
-        StartHidden = args.Contains("--start-hidden", StringComparer.Ordinal);
+        var verifyingInstallation = false;
 #if WINDOWS
         // An older Updater starts the new desktop without --start-hidden.
-        StartHidden |= TermLink.UpdateCore.RemoteUpdateTransactionStore.IsVerifyingInstallation(AppContext.BaseDirectory);
+        verifyingInstallation = TermLink.UpdateCore.RemoteUpdateTransactionStore.IsVerifyingInstallation(AppContext.BaseDirectory);
 #endif
+        StartHidden = ShouldStartHidden(args, verifyingInstallation);
         var instanceScope = UsePreviewFixture ? "preview-fixture" : "control-ui";
 #if !WINDOWS
         if (OperatingSystem.IsMacOS() && TermLink.Platform.MacOS.MacPlatformOptions.IsDevelopmentBuild)
@@ -62,7 +70,8 @@ public static class Program
         using var singleInstance = new SingleInstanceCoordinator(instanceScope);
         if (!singleInstance.TryAcquire())
         {
-            _ = singleInstance.SignalPrimaryAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            if (ShouldSignalPrimaryInstance(StartHidden))
+                _ = singleInstance.SignalPrimaryAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
             return;
         }
         singleInstance.StartListening(RequestActivation);

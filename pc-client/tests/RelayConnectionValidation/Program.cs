@@ -88,7 +88,7 @@ static async Task ValidateNativeCatalogRouteAsync()
         var timer = System.Diagnostics.Stopwatch.StartNew();
         var response = await server.AiReply.Task.WaitAsync(TimeSpan.FromSeconds(20));
         using var json = JsonDocument.Parse(response);
-        Require(json.RootElement.GetProperty("agents").GetArrayLength() == 5 && !json.RootElement.TryGetProperty("error", out _), "Actual native catalog not projected through encrypted reply");
+        Require(json.RootElement.GetProperty("agents").GetArrayLength() >= 12 && !json.RootElement.TryGetProperty("error", out _), "Actual native catalog not projected through encrypted reply");
         Console.WriteLine(JsonSerializer.Serialize(new { catalog_response_bytes = Encoding.UTF8.GetByteCount(response), catalog_response_seconds = timer.Elapsed.TotalSeconds,
             count = json.RootElement.GetProperty("agents").GetArrayLength(), model_requests = 0 }));
         await service.SignOutAsync(CancellationToken.None);

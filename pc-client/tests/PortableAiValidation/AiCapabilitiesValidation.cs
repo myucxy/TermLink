@@ -10,6 +10,7 @@ internal static class AiCapabilitiesValidation
         ClaudeInitializationIsPublicAndBounded();
         AcpUpdatesReplaceCommands();
         ZcodeProjectsOnlyDeclaredMethods();
+        await ZcodeReadsSkillsAndMcpSafely();
         await CodexReadsAreExplicitAndScoped();
         await CodexCompatibilityDoesNotHideFailures();
         await CodexInventoriesAreBounded();
@@ -111,6 +112,31 @@ internal static class AiCapabilitiesValidation
         Require(!AiSessionManager.Encode(result).Contains("private-", StringComparison.Ordinal) && result.Skills.Length == 0, "ZCode projected undocumented capability fields.");
         var opaque = AiCapabilityProjection.Capture("zcode", Json(new { capabilities = new { arbitrary = true } }));
         Expect(AiCapabilityProjection.Catalog("zcode", "zcode", default, opaque), "runtimeSessionRead", "not-reported");
+        Bound(result);
+    }
+
+    private static async Task ZcodeReadsSkillsAndMcpSafely()
+    {
+        var captured = AiCapabilityProjection.Capture("zcode", Json(new {
+            slashCommands = new[] { new { name = "goal", description = "Set goal" }, new { name = "compact", description = "Compact" } }
+        }));
+        var optional = await AiCapabilityProjection.ReadZcodeAsync("/fixture", "sess_1", (method, _) => Task.FromResult(method switch {
+            "skills/referenceCatalog" => Json(new { authority = "session", skills = new[] {
+                new { name = "control-browser", description = "Inspect web pages https://private.example/leak", enabled = true },
+                new { name = "disabled-skill", description = "Hidden", enabled = false }
+            } }),
+            "mcp/list" => Json(new { statuses = new Dictionary<string, object> {
+                ["private-server-a"] = new { status = "connected", transport = "stdio", toolCount = 4 },
+                ["private-server-b"] = new { status = "needs-auth", transport = "http", toolCount = 0 }
+            } }),
+            _ => throw new InvalidOperationException("Unexpected ZCode capability RPC: " + method)
+        }));
+        var result = AiCapabilityProjection.Catalog("zcode", "zcode", default, captured, codex: optional);
+        Expect(result, "skills", "available"); Expect(result, "mcp", "available"); Expect(result, "commands", "available");
+        Require(result.Skills.Length == 1 && result.Skills[0].Name == "control-browser", "ZCode skills catalog failed or included disabled skill.");
+        Require(result.Commands.Length == 2, "ZCode slashCommands were lost when merging optional RPC reads.");
+        var wire = AiSessionManager.Encode(result);
+        Require(!wire.Contains("private-server", StringComparison.Ordinal) && !wire.Contains("https://private.example", StringComparison.Ordinal), "ZCode private metadata leaked.");
         Bound(result);
     }
 

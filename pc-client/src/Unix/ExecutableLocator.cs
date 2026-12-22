@@ -46,7 +46,7 @@ public static class ExecutableLocator
         yield return "/usr/local/bin";
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!Path.IsPathFullyQualified(home)) yield break;
-        foreach (var suffix in new[] { ".local/bin", ".npm-global/bin", ".bun/bin", ".grok/bin" })
+        foreach (var suffix in new[] { ".local/bin", ".npm-global/bin", ".bun/bin", ".grok/bin", ".opencode/bin", ".kiro/bin", ".cursor/bin" })
             yield return Path.Combine(home, suffix);
     }
 

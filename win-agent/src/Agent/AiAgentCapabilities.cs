@@ -22,11 +22,18 @@ internal sealed partial class AiAgentSession
 
     internal async Task<object> AgentFeaturesAsync()
     {
-        bool queryCodex;
-        lock (sync) queryCodex = agent.Protocol == "codex" && !disposed && state is "idle" or "running";
+        bool queryCodex, queryZcode; string activeThread;
+        lock (sync) {
+            var active = !disposed && state is "idle" or "running";
+            queryCodex = agent.Protocol == "codex" && active;
+            queryZcode = agent.Protocol == "zcode" && active && threadId.Length > 0;
+            activeThread = threadId;
+        }
         var optional = queryCodex
             ? await AiCapabilityProjection.ReadCodexAsync(directory, RpcAsync).ConfigureAwait(false)
-            : null;
+            : queryZcode
+                ? await AiCapabilityProjection.ReadZcodeAsync(directory, activeThread, RpcAsync).ConfigureAwait(false)
+                : null;
         lock (sync) {
             // This describes supported controls; it neither changes control ownership nor
             // promises that a busy/suspended session can execute an action immediately.
@@ -102,8 +109,19 @@ internal static class AiCapabilityProjection
             }
         } else if (protocol == "acp") {
             var capabilities = P(value, "agentCapabilities");
-            Flag(features, "nativeLoad", "代理历史加载", P(capabilities, "loadSession"));
+            var sessions = P(capabilities, "sessionCapabilities");
+            if (sessions.ValueKind != JsonValueKind.Object) sessions = P(capabilities, "session_capabilities");
+            var loadFlag = P(capabilities, "loadSession");
+            if (loadFlag.ValueKind != JsonValueKind.True) loadFlag = P(capabilities, "load_session");
+            if (loadFlag.ValueKind != JsonValueKind.True && P(sessions, "load").ValueKind == JsonValueKind.Object)
+                loadFlag = JsonSerializer.SerializeToElement(true);
+            Flag(features, "nativeLoad", "代理历史加载", loadFlag);
             Flag(features, "reportedImages", "代理图片输入", P(P(capabilities, "promptCapabilities"), "image"));
+            Flag(features, "embeddedContext", "代理上下文引用", P(P(capabilities, "promptCapabilities"), "embeddedContext"));
+            if (P(sessions, "list").ValueKind == JsonValueKind.Object)
+                features["sessionList"] = new("sessionList", "代理原生历史列表", "available", "代理明确声明支持 session/list；此项只投影声明，不改变客户端权限。");
+            if (P(sessions, "close").ValueKind == JsonValueKind.Object)
+                features["sessionClose"] = new("sessionClose", "代理优雅关闭", "available", "代理明确声明支持 session/close。");
             Flag(features, "mcpHttp", "MCP HTTP 传输", P(P(capabilities, "mcpCapabilities"), "http"));
             Flag(features, "mcpSse", "MCP SSE 传输", P(P(capabilities, "mcpCapabilities"), "sse"));
             var update = S(value, "sessionUpdate") == "available_commands_update" ? value
@@ -128,6 +146,11 @@ internal static class AiCapabilityProjection
                     ("runtimeSessionStop", "代理中断", "session/stop") })
                     features[id] = new(id, label, names.Contains(method) ? "available" : Unreported,
                         names.Contains(method) ? "运行时声明了此方法；目录查询不会执行它。" : "此运行时响应未报告该方法。");
+            }
+            var commands = P(value, "slashCommands");
+            if (commands.ValueKind == JsonValueKind.Array) {
+                result = result with { Commands = Commands(commands, Array.Empty<Command>(), ref cut) };
+                features["commands"] = Listed("commands", "命令", result.Commands.Length);
             }
         }
         return result with { Features = features.Values.Take(MaximumEntries).ToArray(), Truncated = cut || features.Count > MaximumEntries };
@@ -162,7 +185,7 @@ internal static class AiCapabilityProjection
         if (protocol == "zcode") foreach (var (id, label) in new[] { ("runtimeSessionRead", "代理会话读取"),
             ("runtimeSessionStream", "代理事件订阅"), ("runtimeSessionStop", "代理中断") })
             features.TryAdd(id, new(id, label, Unreported, "运行时尚未提供可识别的能力声明。"));
-        var commands = source.Commands;
+        var commands = source.Commands.Length > 0 ? source.Commands : captured.Commands;
         // Older callers already retain slashCommands but have no capture hook yet.
         // Never resurrect commands after an explicit empty update.
         if (!features.TryGetValue("commands", out var commandFeature) || commandFeature.Status == Unreported) {
@@ -174,7 +197,8 @@ internal static class AiCapabilityProjection
         }
         if (features.Count > MaximumEntries) cut = true;
         return new(Text(agent, ref cut), Text(protocol, ref cut), features.Values.Take(MaximumEntries).ToArray(),
-            source.Skills, source.Tools, commands, cut);
+            source.Skills.Length > 0 ? source.Skills : captured.Skills,
+            source.Tools.Length > 0 ? source.Tools : captured.Tools, commands, cut);
     }
 
     // This callback seam permits deterministic fixtures. Production passes the
@@ -190,6 +214,52 @@ internal static class AiCapabilityProjection
         var tools = ProjectMcp(mcp.Result, features, ref cut);
         ProjectLimits(limits.Result, features);
         return new() { Features = features.ToArray(), Skills = skillRows, Tools = tools, Truncated = cut };
+    }
+
+    internal static async Task<Snapshot> ReadZcodeAsync(string cwd, string sessionId, Func<string, object, Task<JsonElement>> read)
+    {
+        var workspace = new { workspaceKey = cwd, workspacePath = cwd };
+        var skillsTask = ReadOptionalAsync(read, "skills/referenceCatalog", new { workspace, sessionId });
+        var mcpTask = ReadOptionalAsync(read, "mcp/list", new { workspace, mode = "status" });
+        await Task.WhenAll(skillsTask, mcpTask).ConfigureAwait(false);
+        var features = new List<Feature>(); var cut = false;
+        var skills = ProjectZcodeSkills(skillsTask.Result, features, ref cut);
+        ProjectZcodeMcp(mcpTask.Result, features, ref cut);
+        return new() { Features = features.ToArray(), Skills = skills, Truncated = cut };
+    }
+
+    private static Skill[] ProjectZcodeSkills(ReadResult read, List<Feature> features, ref bool cut)
+    {
+        if (!read.Supported) { features.Add(Unavailable("skills", "技能清单")); return Array.Empty<Skill>(); }
+        var list = P(read.Value, "skills");
+        if (list.ValueKind != JsonValueKind.Array) return Array.Empty<Skill>();
+        var rows = new List<Skill>(); var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in Bounded(list, ref cut)) {
+            if (P(item, "enabled").ValueKind == JsonValueKind.False) continue;
+            var name = Name(S(item, "name"), ref cut);
+            if (name.Length > 0 && names.Add(name)) rows.Add(new(name, Text(S(item, "description"), ref cut)));
+        }
+        features.Add(new("skills", "技能清单", "available", $"当前会话报告 {rows.Count} 个可用技能；这里只展示名称和描述。"));
+        return rows.ToArray();
+    }
+
+    private static void ProjectZcodeMcp(ReadResult read, List<Feature> features, ref bool cut)
+    {
+        if (!read.Supported) { features.Add(Unavailable("mcp", "MCP 状态")); return; }
+        var statuses = P(read.Value, "statuses");
+        if (statuses.ValueKind != JsonValueKind.Object) return;
+        var total = 0; var connected = 0; var needsAuth = 0; var failed = 0; var toolCount = 0;
+        foreach (var entry in statuses.EnumerateObject()) {
+            if (total >= MaximumEntries) { cut = true; break; }
+            total++;
+            var status = S(entry.Value, "status");
+            if (status == "connected") connected++;
+            else if (status is "needs-auth" or "authorizing" or "auth_required") needsAuth++;
+            else if (status is "failed" or "error") failed++;
+            var count = P(entry.Value, "toolCount");
+            if (count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var tc) && tc > 0) toolCount += tc;
+        }
+        features.Add(new("mcp", "MCP 状态", "available", $"当前状态共 {total} 个服务：已连接 {connected}，待授权 {needsAuth}，失败 {failed}（共 {toolCount} 个工具）。不会主动连接或刷新凭据。"));
     }
 
     private static async Task<ReadResult> ReadOptionalAsync(Func<string, object, Task<JsonElement>> read, string method, object parameters)

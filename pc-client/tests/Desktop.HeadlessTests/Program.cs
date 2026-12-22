@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
@@ -16,15 +17,17 @@ namespace TermLink.Desktop.HeadlessTests;
 public static class Program
 {
     [STAThread]
-    public static void Main()
+    public static void Main(string[] args)
     {
+        if (args.Length != 0 && args is not ["--ui-only"])
+            throw new ArgumentException("Usage: Desktop.HeadlessTests [--ui-only]");
         AppBuilder.Configure<App>()
             .UseHeadless(new AvaloniaHeadlessPlatformOptions())
             .SetupWithoutStarting();
 
         // SetupWithoutStarting has no running dispatcher loop. Keep pumping
         // the UI thread while awaited command continuations are queued to it.
-        var validation = ValidateAsync();
+        var validation = ValidateAsync(uiOnly: args.Length != 0);
         var deadline = Stopwatch.StartNew();
         while (!validation.IsCompleted && deadline.Elapsed < TimeSpan.FromSeconds(90))
         {
@@ -35,7 +38,7 @@ public static class Program
         validation.GetAwaiter().GetResult();
     }
 
-    private static async Task ValidateAsync()
+    private static async Task ValidateAsync(bool uiOnly)
     {
         await StartupAuthorizationValidation.RunAsync();
 
@@ -156,7 +159,9 @@ public static class Program
         Require(RequireControl<TextBox>(window, "TerminalDiagnosticTextBox").Text == diagnosticItem.TerminalDiagnostic &&
             RequireControl<TextBox>(window, "TerminalDiagnosticTextBox").IsReadOnly,
             "Protocol evidence must remain selectable, read-only, and unchanged.");
-        viewModel.CloseTerminalDiagnosticCommand.Execute(null);
+        Require(RequireControl<Button>(window, "CloseTerminalDiagnosticButton").IsFocused,
+            "Terminal diagnostics did not receive keyboard focus.");
+        PressEscape(window);
         await DrainCommandAsync(viewModel.CloseTerminalDiagnosticCommand);
         Dispatcher.UIThread.RunJobs();
         Require(!viewModel.TerminalDiagnosticVisible && !viewModel.BlockingOverlayVisible && viewModel.TerminalDiagnosticText.Length == 0,
@@ -348,7 +353,9 @@ public static class Program
                 viewModel.UpdateProgressText.Contains("50%", StringComparison.Ordinal) &&
                 viewModel.UpdateProgressText.Contains("5.0 MB", StringComparison.Ordinal),
             "The update progress overlay did not render progress and cancellation inside the main window.");
-        cancelUpdateDownload.Command!.Execute(null);
+        Require(cancelUpdateDownload.IsFocused && cancelUpdateDownload.Command == viewModel.CancelUpdateDownloadCommand,
+            "Download progress did not focus the active cancellation control.");
+        PressEscape(window);
         await DrainCommandAsync(viewModel.CancelUpdateDownloadCommand);
         await DrainCommandAsync(viewModel.CheckForUpdatesCommand);
         Require(desktopOperations.InstallCanceled && !viewModel.UpdateProgressVisible,
@@ -376,6 +383,52 @@ public static class Program
         Dispatcher.UIThread.RunJobs();
         Require(viewModel.IsIntegrationSettingsSelected && integrationRoot.IsVisible,
             "The update action was not separated from the integration section.");
+        Require(configureTerminalIntegration.Focus(), "Could not focus Terminal settings.");
+        var receivedEscape = false;
+        void ObserveEscape(object? sender, KeyEventArgs e) => receivedEscape = e.Key == Key.Escape;
+        configureTerminalIntegration.KeyDown += ObserveEscape;
+        PressEscape(window);
+        configureTerminalIntegration.KeyDown -= ObserveEscape;
+        Require(receivedEscape, "The window intercepted Escape without a blocking overlay.");
+
+        configureTerminalIntegration.Command!.Execute(null);
+        await DrainCommandAsync(viewModel.OpenTerminalIntegrationSettingsCommand);
+        Require(viewModel.BlockingOverlayVisible && !configureTerminalIntegration.IsEffectivelyEnabled &&
+                terminalAddNoLogo.IsFocused && KeyboardNavigation.GetTabNavigation(terminalIntegrationEditor) == KeyboardNavigationMode.Cycle,
+            "Terminal settings did not block background actions, focus the first option or confine Tab navigation.");
+        Require(AutomationProperties.GetName(terminalAddNoLogo) == PresentationText.AddNoLogo &&
+                AutomationProperties.GetName(terminalAddNoProfile) == PresentationText.AddNoProfile,
+            "Terminal option names do not match their localized labels.");
+        viewModel.Settings.TerminalAddNoLogo = false;
+        PressEscape(window);
+        await DrainCommandAsync(viewModel.CancelTerminalIntegrationSettingsCommand);
+        Require(!viewModel.BlockingOverlayVisible && !terminalIntegrationEditor.IsVisible &&
+                configureTerminalIntegration.IsFocused && desktopOperations.ConfiguredTerminalSettings is null,
+            "Escape saved the Terminal draft or failed to restore focus to the opener.");
+
+        // With multiple overlays, one Escape dismisses only the highest ZIndex.
+        viewModel.OpenTerminalCommandEditorCommand.Execute(null);
+        await DrainCommandAsync(viewModel.OpenTerminalCommandEditorCommand);
+        desktopOperations.CanConfigureTerminal = false;
+        viewModel.OpenTerminalIntegrationSettingsCommand.Execute(null);
+        await DrainCommandAsync(viewModel.OpenTerminalIntegrationSettingsCommand);
+        var nestedConfirmation = viewModel.RequestConfirmationAsync("Confirm", "Fixture", CancellationToken.None);
+        Dispatcher.UIThread.RunJobs();
+        PressEscape(window);
+        Require(!await nestedConfirmation.WaitAsync(TimeSpan.FromSeconds(5)), "Escape accepted a nested confirmation.");
+        Dispatcher.UIThread.RunJobs();
+        Require(terminalIntegrationEditor.IsVisible && RequireControl<Button>(window, "CancelTerminalIntegrationButton").IsFocused,
+            "Read-only Terminal settings did not focus the enabled Cancel button after confirmation.");
+        PressEscape(window);
+        await DrainCommandAsync(viewModel.CancelTerminalIntegrationSettingsCommand);
+        Require(!terminalIntegrationEditor.IsVisible && viewModel.Settings.CommandEditorOpen &&
+                RequireControl<TextBox>(window, "NewCommandName").IsFocused,
+            "Closing Terminal settings also dismissed the underlying command editor or lost focus.");
+        PressEscape(window);
+        await DrainCommandAsync(viewModel.CancelTerminalCommandEditorCommand);
+        Require(!viewModel.BlockingOverlayVisible && configureTerminalIntegration.IsFocused,
+            "Closing the last overlay did not return focus to the page.");
+        desktopOperations.CanConfigureTerminal = true;
         configureTerminalIntegration.Command!.Execute(null);
         await DrainCommandAsync(viewModel.OpenTerminalIntegrationSettingsCommand);
         Dispatcher.UIThread.RunJobs();
@@ -387,7 +440,7 @@ public static class Program
         viewModel.SaveTerminalIntegrationSettingsCommand.Execute(null);
         await DrainCommandAsync(viewModel.SaveTerminalIntegrationSettingsCommand);
         Dispatcher.UIThread.RunJobs();
-        Require(!terminalIntegrationEditor.IsVisible &&
+        Require(!terminalIntegrationEditor.IsVisible && !viewModel.BlockingOverlayVisible && configureTerminalIntegration.IsFocused &&
                 desktopOperations.ConfiguredTerminalSettings == (false, true),
             "The Terminal integration editor did not save the two independent parameter switches. " +
             $"visible={terminalIntegrationEditor.IsVisible}, " +
@@ -406,8 +459,7 @@ public static class Program
         Dispatcher.UIThread.RunJobs();
         Require(RequireControl<Button>(window, "CancelConfirmationButton").IsFocused,
             "Confirmation did not focus Cancel.");
-        window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
-        window.KeyRelease(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+        PressEscape(window);
         await DrainCommandAsync(viewModel.CancelPendingActionCommand);
         await DrainCommandAsync(viewModel.StopSessionCommand);
         Require(!client.StopSessionCalled, "Cancelling the confirmation still stopped the session.");
@@ -605,7 +657,9 @@ public static class Program
         Require(!closeProbe.IsVisible && controlLifetime.ExitRequested,
             "Explicit control-UI exit did not allow the window to close.");
 
-        VerifySingleInstanceActivation();
+        VerifyHiddenStartupBehavior(snapshot);
+        if (uiOnly) Console.WriteLine("SKIP single-instance activation (--ui-only, requires a named pipe).");
+        else VerifySingleInstanceActivation();
         await MacCommandEditingValidation.RunAsync();
         await CompleteExitValidation.ValidateAsync();
         await MacUsabilityValidation.ValidateAsync();
@@ -635,8 +689,14 @@ public static class Program
         }
 
         Console.WriteLine(
-            $"Avalonia headless shell passed: cached pages, virtualized 100-session list, About/integration, commands, single-instance activation, tray-window lifecycle and failure isolation, navigation P95={p95:F3} ms.");
+            $"Avalonia headless shell passed: cached pages, virtualized 100-session list, About/integration, commands, overlay focus and Escape, tray-window lifecycle and failure isolation, navigation P95={p95:F3} ms.");
         window.Close();
+    }
+
+    private static void PressEscape(Window window)
+    {
+        window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+        window.KeyRelease(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
     }
 
     private static async Task DrainCommandAsync(AsyncCommand command)
@@ -662,6 +722,53 @@ public static class Program
         Dispatcher.UIThread.RunJobs();
         Require(condition(), message);
         return Task.CompletedTask;
+    }
+
+    private static void VerifyHiddenStartupBehavior(AgentStatusSnapshot snapshot)
+    {
+        Require(!TermLink.Desktop.Program.ShouldStartHidden(Array.Empty<string>()),
+            "A normal manual launch must show the main window.");
+        Require(TermLink.Desktop.Program.ShouldStartHidden(new[] { "--start-hidden" }),
+            "An autostart --start-hidden launch did not suppress the main window.");
+        Require(TermLink.Desktop.Program.ShouldStartHidden(new[] { "--START-HIDDEN" }),
+            "Case-insensitive --start-hidden did not suppress the main window.");
+        Require(TermLink.Desktop.Program.ShouldStartHidden(Array.Empty<string>(), isVerifyingInstallation: true),
+            "Update verification startup did not suppress the main window.");
+        Require(TermLink.Desktop.Program.ShouldSignalPrimaryInstance(startHidden: false),
+            "A manual secondary launch must activate the primary window.");
+        Require(!TermLink.Desktop.Program.ShouldSignalPrimaryInstance(startHidden: true),
+            "A hidden secondary launch must not pop open the primary window.");
+
+        var hiddenClient = new StaticAgentClient(snapshot);
+        var hiddenStore = new AgentStateStore(hiddenClient, TimeSpan.FromMinutes(1));
+        var hiddenViewModel = new MainWindowViewModel(
+            hiddenStore,
+            hiddenClient,
+            new ImmediateUiDispatcher(),
+            new PlatformDescriptor(PcPlatform.Windows, PcArchitecture.X64, "Windows headless", "win-x64", false));
+        var hiddenWindow = new MainWindow { DataContext = hiddenViewModel };
+        var lifetime = new ControlUiWindowLifetime();
+        hiddenWindow.Closing += lifetime.HandleClosing;
+        try
+        {
+            hiddenStore.RefreshAsync().GetAwaiter().GetResult();
+            Dispatcher.UIThread.RunJobs();
+            Require(!hiddenWindow.IsVisible, "Hidden startup showed the main window before explicit activation.");
+            hiddenWindow.Show();
+            Dispatcher.UIThread.RunJobs();
+            Require(hiddenWindow.IsVisible, "Explicit activation did not show a hidden-started main window.");
+            hiddenWindow.Close();
+            Dispatcher.UIThread.RunJobs();
+            Require(!hiddenWindow.IsVisible && !lifetime.ExitRequested,
+                "Closing an explicitly shown window did not return it to the tray.");
+        }
+        finally
+        {
+            lifetime.RequestExit();
+            hiddenWindow.Close();
+            hiddenViewModel.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            hiddenStore.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
     }
 
     private static void VerifySingleInstanceActivation()
@@ -750,6 +857,7 @@ public static class Program
         public bool CompleteDownload { get; set; }
         public bool VerifiedConfirmationRequested { get; private set; }
         public bool InstallerStarted { get; private set; }
+        public bool CanConfigureTerminal { get; set; } = true;
         private int checkCount;
         public int CheckCount => Volatile.Read(ref checkCount);
         public (bool AddNoLogo, bool AddNoProfile)? ConfiguredTerminalSettings { get; private set; }
@@ -798,7 +906,7 @@ public static class Program
             ValueTask.FromResult(new DesktopTerminalIntegrationSettings(
                 AddNoLogo: true,
                 AddNoProfile: false,
-                CanConfigure: true));
+                CanConfigure: CanConfigureTerminal));
         public ValueTask<string> ConfigureTerminalIntegrationAsync(
             bool addNoLogo,
             bool addNoProfile,

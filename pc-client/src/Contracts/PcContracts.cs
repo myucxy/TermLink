@@ -228,6 +228,36 @@ public sealed record AiAgentCapability(string Id, string Name, string Path, stri
         "incompatible" => "结构化协议未支持",
         _ => "检测失败，可重试"
     });
+    public bool IsReady => Status is "available" or "detected";
+    public bool IsWarningStatus => !IsReady && Status != "missing";
+    public bool HasPath => !string.IsNullOrWhiteSpace(Path);
+    public string StatusBadgeText => Status switch
+    {
+        "available" => "可用",
+        "detected" => "已检测到",
+        "missing" => "未安装",
+        "runtime_missing" => "缺少运行时",
+        "desktop_only" => "仅桌面版",
+        "runtime_blocked" => "被阻止",
+        "incompatible" => "不兼容",
+        _ => "待重试",
+    };
+    public string BrandInitial => Id.ToLowerInvariant() switch
+    {
+        "codex" => "CX",
+        "claude" => "CL",
+        "zcode" => "ZC",
+        "opencode" => "OC",
+        "grok" => "GK",
+        "agy" => "AG",
+        "gemini" => "GM",
+        "copilot" => "CP",
+        "qwen" => "QW",
+        "kimi" => "KM",
+        "cursor" => "CR",
+        "kiro" => "KR",
+        _ => string.IsNullOrWhiteSpace(Name) ? "AI" : Name[..Math.Min(2, Name.Length)].ToUpperInvariant(),
+    };
 }
 
 public enum CapabilityCheckStatus

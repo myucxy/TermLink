@@ -389,7 +389,7 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
     private void Add(Session s, MessageType type, byte[] payload, Guid? recipient = null)
     {
         s.View = s.View with { Sequence = s.View.Sequence + 1, ActivityAt = DateTimeOffset.UtcNow };
-        var eligible = Persist(s);
+        var eligible = Persist(s, forceDiskFlush: type is MessageType.SessionEnded or MessageType.SessionInterrupted);
         s.Events.Enqueue(new(s.View.Sequence, type, payload, !eligible, recipient)); s.EventBytes += payload.Length;
         while (s.Events.Count > 4096 || s.EventBytes > 8 * 1024 * 1024) s.EventBytes -= s.Events.Dequeue().Payload.Length;
     }
@@ -421,7 +421,7 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
     }
     private sealed record StoredState(int Version, RelayTerminalSession Session, Guid OperationId, byte[] Snapshot);
     private byte[] StateAad(Guid id) => Encoding.UTF8.GetBytes("TERMLINK-MAC-CLI-STATE-V1:" + stateDirectory + ":" + id.ToString("N"));
-    private bool Persist(Session s)
+    private bool Persist(Session s, bool forceDiskFlush = false)
     {
         if (s.FailedClosed) throw new IOException("TERMINAL_CORE_FAILED_CLOSED");
         if (!s.Core.TryCaptureCheckpoint(out var checkpoint, out _))
@@ -437,6 +437,13 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
         s.DeferredAt = null;
         if (stateDirectory is null || stateKey is null) { CryptographicOperations.ZeroMemory(raw); return true; }
         if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        var now = DateTimeOffset.UtcNow;
+        if (!forceDiskFlush && s.LastDiskPersistAt is { } last && now - last < TimeSpan.FromMilliseconds(1000))
+        {
+            CryptographicOperations.ZeroMemory(raw);
+            return true;
+        }
+        s.LastDiskPersistAt = now;
         byte[]? plain = null;
         try
         {
@@ -450,8 +457,8 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
             try
             {
                 using (var stream = new FileStream(temporary, new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write,
-                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite, Options = FileOptions.WriteThrough }))
-                { stream.Write(blob); stream.Flush(flushToDisk: true); }
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite, Options = forceDiskFlush ? FileOptions.WriteThrough : FileOptions.None }))
+                { stream.Write(blob); if (forceDiskFlush) stream.Flush(flushToDisk: true); }
                 File.Move(temporary, destination, overwrite: true);
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
@@ -543,6 +550,7 @@ public sealed partial class PortableTerminalHost : IRelayTerminalHost
         public Guid OperationId;
         public RelayTerminalCheckpoint? Checkpoint;
         public DateTimeOffset? DeferredAt;
+        public DateTimeOffset? LastDiskPersistAt;
         public ulong SnapshotRequiredThrough;
         public readonly SemaphoreSlim Gate = new(1, 1), StopGate = new(1, 1);
         public readonly CancellationTokenSource Cancellation = new();

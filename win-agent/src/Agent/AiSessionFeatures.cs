@@ -34,8 +34,8 @@ internal sealed partial class AiAgentSession
         pathStyle = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() || OperatingSystem.IsLinux() ? "posix" : "unsupported",
         agentFeatures = true, historyActions = agent.Protocol == "codex", changes = true, watch = true, search = true, artifacts = AiWorkspaceFiles.Available, diffRead = true, configure = CurrentConfiguration().ModelSwitch || CurrentConfiguration().PermissionSwitch,
         configuration = CurrentConfiguration(), steer = agent.Protocol == "codex",
-        resume = (agent.Protocol is "codex" or "claude" || agent.Protocol == "acp" && acpLoadSession) && threadId.Length > 0,
-        fork = agent.Protocol == "codex", history = true, attachments = AiWorkspaceFiles.Available, fileReferences = AiWorkspaceFiles.Available,
+        resume = (agent.Protocol is "codex" or "claude" || agent.Protocol == "zcode" && AdvancedConfiguration(agent) || agent.Protocol == "acp" && acpLoadSession) && threadId.Length > 0,
+        fork = agent.Protocol == "codex" || agent.Protocol == "zcode" && AdvancedConfiguration(agent), history = true, attachments = AiWorkspaceFiles.Available, fileReferences = AiWorkspaceFiles.Available,
         nativeImages = agent.Protocol is "codex" or "claude" || agent.Protocol == "acp" && acpImages,
         maxFileBytes = MaxFile, maxTotalBytes = MaxAttachments, maxFiles = 5, chunkBytes = 24 * 1024,
         modes = Modes(agent.Protocol)
@@ -92,7 +92,7 @@ internal sealed partial class AiAgentSession
             if (zcodeRevision.HasValue) parameters["expectedRevision"] = zcodeRevision.Value;
             string method;
             if (modelChanged) {
-                method = "session/setModel"; parameters["model"] = new { modelId = request.ModelId, providerId = request.ProviderId };
+                method = "session/setModel"; parameters["model"] = ZcodeModelSelection(request.ModelId, request.ProviderId);
                 parameters["persistAsWorkspaceLastUsed"] = false;
             } else if (modeChanged) { method = "session/setMode"; parameters["mode"] = ZcodeMode(request.PermissionMode); }
             else if (nextEffort != reasoningEffort) {
@@ -141,7 +141,9 @@ internal sealed partial class AiAgentSession
     internal object MessagePage(string id, long offset)
     {
         lock (sync) {
-            var message = messages.FirstOrDefault(m => m.Id == id) ?? throw new AiOperationException("MESSAGE_NOT_FOUND");
+            EnsureMessageIndex();
+            if (string.IsNullOrEmpty(id) || !messageIndex.TryGetValue(id, out var index)) throw new AiOperationException("MESSAGE_NOT_FOUND");
+            var message = messages[index];
             if (offset < 0 || offset > message.Text.Length) throw new AiOperationException("INVALID_OFFSET");
             var length = Math.Min(32768, message.Text.Length - (int)offset);
             if (length > 0 && char.IsHighSurrogate(message.Text[(int)offset + length - 1])) length--;
@@ -157,8 +159,8 @@ internal sealed partial class AiAgentSession
             settingsVersion = record.Version, state = caller == Guid.Empty ? "suspended" : "starting", archive = store, defaultModelId = record.DefaultModel ?? "", reasoningEffort = record.ReasoningEffort ?? "", nativePermissions = record.NativePermissions,
             claudeTranscriptPath = record.ClaudeTranscriptPath ?? "", truncated = record.Truncated, nativeHistoryNeedsReload = record.ReloadNativeHistory
         };
-        // A restored Grok record can attempt load; initialize rechecks the native capability.
-        session.acpLoadSession = agent.Protocol == "acp" && agent.Id is "grok" or "opencode";
+        // A restored ACP record can attempt load; initialize rechecks the native capability.
+        session.acpLoadSession = agent.Protocol == "acp" && TermLink.Ai.AcpAgentProfiles.Find(agent.Id) != null;
         session.settingsNotice = "恢复时沿用历史授权；不支持的授权会明确报错。";
         session.messages.AddRange(record.Messages);
         return session;
@@ -173,7 +175,16 @@ internal sealed partial class AiAgentSession
             lock (sync) {
                 ExpireLease();
                 if (owner != caller || controlVersion != version) throw new AiOperationException("CONTROL_CHANGED");
-                if (agent.Protocol != "codex" || state != "idle" || pending.Count != 0) throw new AiOperationException("FORK_UNAVAILABLE");
+                var canFork = agent.Protocol == "codex" || agent.Protocol == "zcode" && AdvancedConfiguration(agent) && string.IsNullOrEmpty(selectedTurnId);
+                if (!canFork || state != "idle" || pending.Count != 0) throw new AiOperationException("FORK_UNAVAILABLE");
+            }
+            if (agent.Protocol == "zcode") {
+                var parameters = new Dictionary<string, object> { ["sessionId"] = threadId, ["target"] = new { kind = "latestCheckpoint" } };
+                if (zcodeRevision.HasValue) parameters["expectedRevision"] = zcodeRevision.Value;
+                var forked = await RpcAsync("session/fork", parameters);
+                var forkedId = S(forked, "forkedSessionId");
+                if (!ValidOption(forkedId, 512)) throw new AiOperationException("AGENT_PROTOCOL_INCOMPATIBLE");
+                return ArchiveRecord() with { Id = Guid.NewGuid().ToString("D"), NativeId = forkedId, Title = Clip(title, 65) + " · 分支" };
             }
             if (!string.IsNullOrEmpty(selectedTurnId)) ValidateHistoryTurn(selectedTurnId);
             var result = await RpcAsync("thread/fork", string.IsNullOrEmpty(selectedTurnId)
@@ -243,9 +254,10 @@ internal sealed partial class AiAgentSession
                 if (request.Offset + bytes.Length > file.Offset) throw new AiOperationException("ATTACHMENT_OFFSET");
                 var existing = new byte[bytes.Length]; stream.ReadExactly(existing);
                 if (!CryptographicOperations.FixedTimeEquals(bytes, existing)) throw new AiOperationException("ATTACHMENT_CONFLICT");
-            } else { stream.Write(bytes); stream.Flush(true); file.Offset += bytes.Length; }
+            } else { stream.Write(bytes); file.Offset += bytes.Length; }
         } else if (request.Action == "attachment.commit") {
             if (file.Ready) return;
+            using (var flushStream = AiWorkspaceFiles.Write(file.Path, false)) { flushStream.Flush(true); }
             using (var stream = AiWorkspaceFiles.Read(file.Path)) {
                 if (file.Offset != file.Size || stream.Length != file.Size || !Convert.ToHexString(SHA256.HashData(stream)).Equals(file.Hash, StringComparison.OrdinalIgnoreCase)) throw new AiOperationException("ATTACHMENT_HASH");
                 if (file.IsImage) {
@@ -289,10 +301,79 @@ internal sealed partial class AiAgentSession
         .Select(a => "\nAttached local file (user supplied content): " + JsonSerializer.Serialize(a.Name) + " at " + JsonSerializer.Serialize(a.Path)));
 }
 
-// Account-scoped DPAPI snapshots. Atomic replacement leaves the last complete revision intact
-// after a crash. Provider credentials and pending permission grants are never persisted.
-internal sealed class AiSessionArchive(string root)
+internal interface IAiArchiveCipher
 {
+    byte[] Protect(byte[] plaintext);
+    byte[] Unprotect(byte[] ciphertext);
+}
+
+internal sealed class DpapiAiArchiveCipher : IAiArchiveCipher
+{
+    public byte[] Protect(byte[] plaintext) => ProtectedData.Protect(plaintext, null, DataProtectionScope.CurrentUser);
+    public byte[] Unprotect(byte[] ciphertext) => ProtectedData.Unprotect(ciphertext, null, DataProtectionScope.CurrentUser);
+}
+
+internal sealed class AesGcmAiArchiveCipher : IAiArchiveCipher
+{
+    private static readonly byte[] Magic = Encoding.ASCII.GetBytes("TLAI01");
+    private static readonly byte[] AssociatedData = Encoding.ASCII.GetBytes("termlink-ai-archive-v1");
+    private const int NonceSize = 12, TagSize = 16;
+    private readonly byte[] key;
+
+    internal AesGcmAiArchiveCipher(byte[] key)
+    {
+        if (key == null || key.Length != 32) throw new CryptographicException("AI_ARCHIVE_KEY_INVALID");
+        this.key = (byte[])key.Clone();
+    }
+
+    public byte[] Protect(byte[] plaintext)
+    {
+        var output = new byte[Magic.Length + NonceSize + TagSize + plaintext.Length];
+        Buffer.BlockCopy(Magic, 0, output, 0, Magic.Length);
+        var nonce = output.AsSpan(Magic.Length, NonceSize);
+        var tag = output.AsSpan(Magic.Length + NonceSize, TagSize);
+        var cipher = output.AsSpan(Magic.Length + NonceSize + TagSize, plaintext.Length);
+        RandomNumberGenerator.Fill(nonce);
+        using var aes = new AesGcm(key, TagSize);
+        aes.Encrypt(nonce, plaintext, cipher, tag, AssociatedData);
+        return output;
+    }
+
+    public byte[] Unprotect(byte[] ciphertext)
+    {
+        var header = Magic.Length + NonceSize + TagSize;
+        if (ciphertext == null || ciphertext.Length < header || !ciphertext.AsSpan(0, Magic.Length).SequenceEqual(Magic))
+            throw new CryptographicException("AI_ARCHIVE_FORMAT_INVALID");
+        var nonce = ciphertext.AsSpan(Magic.Length, NonceSize);
+        var tag = ciphertext.AsSpan(Magic.Length + NonceSize, TagSize);
+        var payload = ciphertext.AsSpan(header);
+        var plaintext = new byte[payload.Length];
+        try {
+            using var aes = new AesGcm(key, TagSize);
+            aes.Decrypt(nonce, payload, tag, plaintext, AssociatedData);
+            return plaintext;
+        } catch {
+            CryptographicOperations.ZeroMemory(plaintext);
+            throw;
+        }
+    }
+}
+
+// Account-scoped encrypted snapshots (Windows DPAPI or Keychain-backed AES-GCM).
+// Atomic replacement leaves the last complete revision intact after a crash.
+// Provider credentials and pending permission grants are never persisted.
+internal sealed class AiSessionArchive
+{
+    private readonly string root;
+    private readonly IAiArchiveCipher cipher;
+
+    internal AiSessionArchive(string root, IAiArchiveCipher cipher = null)
+    {
+        this.root = root;
+        this.cipher = cipher ?? (OperatingSystem.IsWindows() ? new DpapiAiArchiveCipher()
+            : throw new PlatformNotSupportedException("AI_ARCHIVE_CIPHER_REQUIRED"));
+    }
+
     internal sealed record Record(string Id, string AgentId, string Directory, string NativeId, string Title,
         string Model, string Provider, string Mode, long Version, AiAgentSession.Message[] Messages, string DefaultModel = "", string ReasoningEffort = "", AiAgentSession.NativePermissions NativePermissions = null,
         string ClaudeTranscriptPath = "", bool Truncated = false, bool ReloadNativeHistory = false);
@@ -303,11 +384,12 @@ internal sealed class AiSessionArchive(string root)
     }
     internal Record[] Read()
     {
-        if (!Directory.Exists(root)) return Array.Empty<Record>();
+        if (!Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return Array.Empty<Record>();
         return Directory.EnumerateFiles(root, "*.bin").Take(64).Select(path => {
             try {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
                 if (new FileInfo(path).Length > 80 * 1024 * 1024) return null;
-                var plain = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
+                var plain = cipher.Unprotect(File.ReadAllBytes(path));
                 try { var value = JsonSerializer.Deserialize<Record>(plain, AiSessionManager.Json); return value != null && Guid.TryParseExact(value.Id, "D", out _) ? value : null; }
                 finally { CryptographicOperations.ZeroMemory(plain); }
             } catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or JsonException) { return null; }
@@ -316,12 +398,19 @@ internal sealed class AiSessionArchive(string root)
     internal void Save(Record record)
     {
         Directory.CreateDirectory(root);
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
+            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) throw new IOException("AI_ARCHIVE_SYMLINK");
         var path = Path.Combine(root, record.Id + ".bin");
+        var tmp = path + ".tmp";
         var plain = JsonSerializer.SerializeToUtf8Bytes(record, AiSessionManager.Json);
         try {
             if (plain.Length > 78 * 1024 * 1024) throw new IOException("AI history capacity");
-            var encrypted = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
-            File.WriteAllBytes(path + ".tmp", encrypted); File.Move(path + ".tmp", path, true);
+            var encrypted = cipher.Protect(plain);
+            File.WriteAllBytes(tmp, encrypted);
+            if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
+                File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.Move(tmp, path, true);
         } finally { CryptographicOperations.ZeroMemory(plain); }
     }
 }

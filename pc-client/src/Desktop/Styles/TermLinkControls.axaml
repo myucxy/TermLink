@@ -3,7 +3,7 @@
   <Style Selector="Window">
     <Setter Property="Background" Value="{DynamicResource TermLinkBackgroundBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkOnSurfaceBrush}" />
-    <Setter Property="FontFamily" Value="Inter, Segoe UI, sans-serif" />
+    <Setter Property="FontFamily" Value="Inter, -apple-system, PingFang SC, Segoe UI, sans-serif" />
   </Style>
 
   <Style Selector="Border.card">
@@ -28,21 +28,37 @@
     <Setter Property="Padding" Value="14,8" />
     <Setter Property="FontWeight" Value="SemiBold" />
   </Style>
+  <Style Selector="Button:focus-visible">
+    <Setter Property="BorderBrush" Value="{DynamicResource TermLinkPrimaryBrush}" />
+    <Setter Property="BorderThickness" Value="2" />
+  </Style>
   <Style Selector="Button.primary">
     <Setter Property="Background" Value="{DynamicResource TermLinkPrimaryBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkOnPrimaryBrush}" />
+  </Style>
+  <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
+    <Setter Property="Opacity" Value="0.9" />
   </Style>
   <Style Selector="Button.subtle">
     <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkOnSurfaceBrush}" />
   </Style>
+  <Style Selector="Button.subtle:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceElevatedBrush}" />
+  </Style>
   <Style Selector="Button.ghost">
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkMutedBrush}" />
   </Style>
+  <Style Selector="Button.ghost:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
+  </Style>
   <Style Selector="Button.danger">
     <Setter Property="Background" Value="{DynamicResource TermLinkDangerContainerBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkDangerBrush}" />
+  </Style>
+  <Style Selector="Button.danger:pointerover /template/ ContentPresenter">
+    <Setter Property="Opacity" Value="0.88" />
   </Style>
   <Style Selector="Button.icon">
     <Setter Property="Width" Value="42" />
@@ -105,9 +121,19 @@
     <Setter Property="Padding" Value="12,8" />
     <Setter Property="Margin" Value="0,0,6,0" />
   </Style>
+  <Style Selector="Button.section-nav:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkOnSurfaceBrush}" />
+  </Style>
   <Style Selector="Button.section-nav.selected">
     <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkPrimaryBrush}" />
+  </Style>
+  <Style Selector="Border.agent-badge">
+    <Setter Property="Width" Value="26" />
+    <Setter Property="Height" Value="26" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
   </Style>
 
   <Style Selector="TextBlock.page-title">
@@ -127,7 +153,7 @@
     <Setter Property="Foreground" Value="{DynamicResource TermLinkMutedBrush}" />
   </Style>
   <Style Selector="TextBlock.mono">
-    <Setter Property="FontFamily" Value="Cascadia Mono, Consolas, monospace" />
+    <Setter Property="FontFamily" Value="SF Mono, Menlo, Cascadia Mono, Consolas, monospace" />
   </Style>
 
   <Style Selector="ListBox.clean">

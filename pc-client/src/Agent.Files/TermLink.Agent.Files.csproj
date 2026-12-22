@@ -1,1 +1,14 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include="../Agent.Connection/TermLink.Agent.Connection.csproj" /></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Agent.Connection/TermLink.Agent.Connection.csproj" />
+  </ItemGroup>
+  <Target Name="BuildMacOsFilesNative" BeforeTargets="AssignTargetPaths" Condition="$([MSBuild]::IsOSPlatform('OSX')) and Exists('../../native/macos/build-files.sh')">
+    <Exec Command="/bin/bash &quot;$(MSBuildProjectDirectory)/../../native/macos/build-files.sh&quot; &quot;$(IntermediateOutputPath)native-files&quot;" />
+    <ItemGroup>
+      <None Include="$(IntermediateOutputPath)native-files/libtermlink-files.dylib" CopyToOutputDirectory="PreserveNewest" Link="libtermlink-files.dylib" />
+    </ItemGroup>
+  </Target>
+</Project>

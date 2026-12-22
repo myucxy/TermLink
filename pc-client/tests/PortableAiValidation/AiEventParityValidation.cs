@@ -22,8 +22,11 @@ internal static class AiEventParityValidation
         await ZcodeAsync();
         await AcpAsync("opencode");
         await AcpAsync("grok");
+        foreach (var acpBrand in new[] { "agy", "gemini", "copilot", "qwen", "kimi", "cursor", "kiro" })
+            await AcpAsync(acpBrand);
+        await AcpConfigAndVersionParityAsync();
         await RpcErrorsAsync();
-        Console.WriteLine("PASS AI event parity: bounded normalized JSON, Codex/Claude/ZCode/ACP replay, null patches, lifecycle, plans, error redaction and RPC error codes (no live models)");
+        Console.WriteLine("PASS AI event parity: bounded normalized JSON, Codex/Claude/ZCode/ACP v1 (all 9 ACP brands) replay, category configOptions, modes, usage_update, major-version gates and RPC error codes (no live models)");
     }
 #if AI_EVENT_PARITY_STANDALONE
     public static Task Main() => RunAsync();
@@ -154,13 +157,52 @@ internal static class AiEventParityValidation
         await Zcode(s, "tool.updated", new { toolCallId = "ztool", toolName = "Bash", input = new { command = "echo safe" }, status = "running" });
         await Zcode(s, "tool.updated", new { toolCallId = "ztool", status = "completed" });
         Require(Text(Detail(s, "tool-ztool"), "command") == "echo safe" && Message(s, "tool-ztool").Status == "completed", "ZCode sparse update dropped input/status.");
+        await Zcode(s, "model.streaming", new { kind = "reasoning_delta", assistantMessageId = "answer", partId = "r1", delta = "thinking step" });
+        Require(Message(s, "answer/reasoning/r1").Kind == "reasoning" && Message(s, "answer/reasoning/r1").Status == "running", "ZCode reasoning_delta not captured.");
+        await Zcode(s, "model.streaming", new { kind = "reasoning_end", assistantMessageId = "answer", partId = "r1" });
+        Require(Message(s, "answer/reasoning/r1").Status == "completed", "ZCode reasoning_end did not settle reasoning status.");
         await Zcode(s, "model.streaming", new { kind = "text_delta", assistantMessageId = "answer", delta = "hello" });
         await Zcode(s, "message.upserted", new { message = new { id = "answer", role = "assistant", content = "hello world" } });
         Require(Message(s, "answer").Text == "hello world", "ZCode authoritative message lost.");
+        await Zcode(s, "session.titleUpdated", new { title = "ZCode 会话标题" });
+        Require((string)Get(s, "title") == "ZCode 会话标题", "ZCode session.titleUpdated ignored.");
+        await Zcode(s, "turn.completed", new { resultType = "cancelled", tokenCount = 321 });
+        Require(JsonSerializer.SerializeToElement(s.Snapshot(Guid.Empty, true), AiSessionManager.Json).GetProperty("usage").GetProperty("total").GetProperty("totalTokens").GetInt64() == 321, "ZCode turn.completed tokenCount not projected.");
         await Zcode(s, "unknown.speculative.tool_event", new { toolCallId = "not-supported", delta = "must not appear" });
         Require(Messages(s).All(m => !m.Text.Contains("must not appear")), "Invented ZCode event accepted.");
         await Zcode(s, "turn.failed", new { error = new { code = "CONFIGURATION_ERROR", message = "do-not-leak" } });
         Require((string)Get(s, "error") == "AGENT_MODEL_REQUIRED" && Messages(s).All(m => !m.Text.Contains("do-not-leak")), "ZCode configuration error not safely mapped.");
+
+        // Verify ZCode session/read rich metadata (available models, slashCommands, todos, projection)
+        using var z = new AiAgentSession(new AiAgentInstallation("zcode", "ZCode", "f", "", "0.18.3", "zcode", "available"), "/work", Guid.Empty);
+        Set(z, "threadId", "sess_zcode_1"); Set(z, "state", "idle");
+        var readCfg = typeof(AiAgentSession).GetMethod("ReadZcodeConfiguration", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        readCfg.Invoke(z, new object[] { Json(new {
+            session = new { title = "快照标题" },
+            settings = new {
+                model = new {
+                    current = new { modelId = "glm-5", providerId = "zai" },
+                    available = new object[] {
+                        new { @ref = new { modelId = "glm-5", providerId = "zai" }, label = "GLM-5", providerLabel = "Z.ai",
+                            reasoning = new { levels = new[] { new { value = "disabled", label = "Off" }, new { value = "enabled", label = "On" } }, defaultLevel = "enabled" } },
+                        new { @ref = new { modelId = "disabled-m", providerId = "zai" }, label = "Disabled", providerLabel = "Z.ai", disabledReason = "plan" }
+                    }
+                },
+                mode = new { current = "build" },
+                thoughtLevel = new { enabled = true, current = "enabled", defaultLevel = "enabled", available = new[] { new { value = "disabled", description = "Off" }, new { value = "enabled", description = "On" } } }
+            },
+            runtime = new { stateRevision = 2 },
+            slashCommands = new[] { new { name = "goal", description = "Set goal" }, new { name = "compact", description = "Compact" } },
+            todos = new[] { new { content = "Verify ZCode", status = "in_progress", priority = "high" } },
+            projection = new { totalTokenCount = 456, contextUsed = 200, contextWindow = 200000 }
+        }) });
+        Require(z.CachedModels("zcode").Length == 1 && z.CachedModels("zcode")[0].ModelId == "glm-5" && z.CachedModels("zcode")[0].ProviderId == "zai", "ZCode settings.model.available not parsed or disabled entry leaked.");
+        var zSnap = JsonSerializer.SerializeToElement(z.Snapshot(Guid.Empty, true), AiSessionManager.Json);
+        Require(zSnap.GetProperty("capabilities").GetProperty("configuration").GetProperty("modelListing").GetBoolean(), "Live ZCode available models did not enable modelListing.");
+        Require(zSnap.GetProperty("capabilities").GetProperty("resume").GetBoolean() && zSnap.GetProperty("capabilities").GetProperty("fork").GetBoolean(), "ZCode 0.18.3 resume/fork capabilities not advertised.");
+        Require(zSnap.GetProperty("slashCommands").GetArrayLength() == 2, "ZCode slashCommands not captured.");
+        Require(zSnap.GetProperty("plan").GetArrayLength() == 1, "ZCode todos not projected to plan.");
+        Require(zSnap.GetProperty("usage").GetProperty("modelContextWindow").GetInt64() == 200000, "ZCode projection usage not captured.");
     }
 
     private static async Task AcpAsync(string brand)
@@ -186,6 +228,54 @@ internal static class AiEventParityValidation
         Require((long)Get(s, "revision") > before && Text(((JsonElement)Get(s, "plan"))[0], "step") == "verify", "ACP plan did not publish a revision.");
         await Acp(s, new { sessionUpdate = "tool_call_update", toolCallId = "acp-tool", rawOutput = "foreign" }, "other-session");
         Require(Text(Detail(s, id), "output") == "failed safely", "ACP foreign session contaminated tools.");
+    }
+
+    private static async Task AcpConfigAndVersionParityAsync()
+    {
+        // Verify major-version bumps do not regress AdvancedConfiguration
+        var codex1 = new AiAgentInstallation("codex", "Codex", "f", "", "1.0.0", "codex", "available");
+        var claude3 = new AiAgentInstallation("claude", "Claude Code", "f", "", "3.0.0", "claude", "available");
+        var zcode1 = new AiAgentInstallation("zcode", "ZCode", "f", "", "1.0.0", "zcode", "available");
+        Require(AiAgentSession.ConfigurationFor(codex1).PermissionModes.Any(m => m.Id == "full-access"), "Codex 1.0.0 regressed advanced configuration.");
+        Require(AiAgentSession.ConfigurationFor(claude3).PermissionModes.Any(m => m.Id == "full-access"), "Claude 3.0.0 regressed advanced configuration.");
+        Require(AiAgentSession.ConfigurationFor(zcode1).PermissionModes.Any(m => m.Id == "full-access"), "ZCode 1.0.0 regressed advanced configuration.");
+
+        // Verify ACP v1 configOptions by category (grouped model, thought_level, mode), current_mode_update, usage_update
+        using var s = Session("acp", "agy");
+        Set(s, "threadId", "agy-session"); Set(s, "acpPromptId", "prompt"); Set(s, "acpTurnKey", "turn");
+        await Acp(s, new {
+            sessionUpdate = "config_option_update",
+            configOptions = new object[] {
+                new { id = "selected_model", category = "model", type = "select", currentValue = "gemini-4-neon-high",
+                    options = new object[] { new { group = "Gemini", name = "Gemini", options = new object[] {
+                        new { value = "gemini-4-neon-high", name = "Gemini 4 Neon (High)" },
+                        new { value = "claude-opus-5-5-high", name = "Claude Opus 5.5 (High)" }
+                    } } } },
+                new { id = "thinking", category = "thought_level", type = "select", currentValue = "high",
+                    options = new object[] {
+                        new { value = "low", name = "Low" },
+                        new { value = "high", name = "High" },
+                        new { value = "xhigh", name = "XHigh" }
+                    } },
+                new { id = "execution_mode", category = "mode", type = "select", currentValue = "default",
+                    options = new object[] {
+                        new { value = "default", name = "Default" },
+                        new { value = "accept-edits", name = "Accept Edits" },
+                        new { value = "plan", name = "Plan" }
+                    } }
+            }
+        }, "agy-session");
+        Require((string)Get(s, "modelId") == "gemini-4-neon-high", "ACP category=model configOption not parsed.");
+        Require((string)Get(s, "reasoningEffort") == "high", "ACP category=thought_level configOption not parsed.");
+        Require((string)Get(s, "permissionMode") == "default", "ACP category=mode configOption not parsed.");
+        Require(s.CachedModels("agy").Length == 2, "ACP grouped model options not cached.");
+        await Acp(s, new { sessionUpdate = "current_mode_update", currentModeId = "plan" }, "agy-session");
+        Require((string)Get(s, "permissionMode") == "plan", "ACP current_mode_update ignored.");
+        await Acp(s, new { sessionUpdate = "usage_update", used = 12345, size = 200000 }, "agy-session");
+        var snap = JsonSerializer.SerializeToElement(s.Snapshot(Guid.Empty, true), AiSessionManager.Json);
+        Require(snap.GetProperty("usage").GetProperty("modelContextWindow").GetInt64() == 200000, "ACP usage_update not projected.");
+        Require(snap.GetProperty("capabilities").GetProperty("configuration").GetProperty("modelListing").GetBoolean(), "Live ACP cached models did not enable modelListing.");
+        Require(snap.GetProperty("capabilities").GetProperty("configuration").GetProperty("permissionSwitch").GetBoolean(), "ACP mode configOption did not enable permissionSwitch.");
     }
 
     private static async Task RpcErrorsAsync()

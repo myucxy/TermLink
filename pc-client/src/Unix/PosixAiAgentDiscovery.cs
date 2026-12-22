@@ -13,17 +13,24 @@ public sealed class PosixAiAgentDiscovery
 {
     private static readonly Agent[] Agents =
     [
-        new("codex", "Codex", "codex", ["--help"], "app-server", ["Codex.app"]),
-        new("claude", "Claude Code", "claude", ["--help"], "stream-json", ["Claude.app"]),
-        new("opencode", "OpenCode", "acp", ["acp", "--help"], "ACP", ["OpenCode.app", "OpenCode Desktop.app"]),
-        new("grok", "Grok Build", "acp", ["agent", "--help"], "stdio", []),
-        new("zcode", "ZCode", "zcode", ["--help"], "app-server", ["ZCode.app"]),
+        new("codex", "Codex", "codex", "codex", ["--help"], "app-server", ["Codex.app"]),
+        new("claude", "Claude Code", "claude", "claude", ["--help"], "stream-json", ["Claude.app"]),
+        new("opencode", "OpenCode", "acp", "opencode", ["acp", "--help"], "ACP", ["OpenCode.app", "OpenCode Desktop.app"]),
+        new("grok", "Grok Build", "acp", "grok", ["agent", "--help"], "stdio", []),
+        new("zcode", "ZCode", "zcode", "zcode", ["--help"], "app-server", ["ZCode.app"]),
+        new("agy", "Antigravity", "acp", "agy", ["acp", "--help"], "ACP", ["Antigravity.app"]),
+        new("gemini", "Gemini CLI", "acp", "gemini", ["--help"], "--acp", []),
+        new("copilot", "GitHub Copilot", "acp", "copilot", ["--help"], "--acp", []),
+        new("qwen", "Qwen Code", "acp", "qwen", ["--help"], "--acp", []),
+        new("kimi", "Kimi CLI", "acp", "kimi", ["acp", "--help"], "acp", []),
+        new("cursor", "Cursor Agent", "acp", "cursor-agent", ["acp", "--help"], "acp", ["Cursor.app"]),
+        new("kiro", "Kiro CLI", "acp", "kiro-cli", ["acp", "--help"], "acp", ["Kiro.app"]),
     ];
     private static readonly Regex VersionNumber = new(
         @"(?<![\p{L}\p{N}])[vV]?[0-9]{1,6}\.[0-9]{1,6}(?:\.[0-9]{1,6}){0,2}(?:[-+][0-9A-Za-z.-]+)?(?![\p{L}\p{N}])",
         RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly Regex ProductName = new(
-        @"(?<![\p{L}\p{N}])(codex(?:-cli)?|claude(?: code)?|opencode|grok(?: build)?|zcode|node(?:\.js)?|npm|bun)(?![\p{L}\p{N}])",
+        @"(?<![\p{L}\p{N}])(codex(?:-cli)?|claude(?: code)?|opencode|grok(?: build)?|zcode|agy|antigravity(?: cli)?|gemini(?:-cli| cli)?|(?:github[- ]?)?copilot(?:-cli| cli)?|qwen(?:-code| code)?|kimi(?:-cli|-code| cli| code)?|cursor(?:-agent| agent)?|kiro(?:-cli| cli)?|node(?:\.js)?|npm|bun)(?![\p{L}\p{N}])",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
     private readonly Func<string, string?> find;
@@ -75,7 +82,7 @@ public sealed class PosixAiAgentDiscovery
         try
         {
             budget.ThrowIfCancellationRequested();
-            var path = find(agent.Id);
+            var path = find(agent.Executable);
             if (path is null)
             {
                 var desktop = FindDesktopApplication(agent.DesktopNames);
@@ -164,13 +171,24 @@ public sealed class PosixAiAgentDiscovery
             if (!match.Success || line.Contains("usage:", StringComparison.OrdinalIgnoreCase) ||
                 line.Contains("--help", StringComparison.Ordinal)) continue;
             var products = ProductName.Matches(line).Select(value => value.Value.ToLowerInvariant()).ToArray();
-            if (products.Length > 0 && !products.Any(product => product.StartsWith(id, StringComparison.Ordinal))) continue;
+            if (products.Length > 0 && !products.Any(product => MatchesProduct(product, id))) continue;
             // Publish only the version token; banners and diagnostics may contain
             // terminal escapes or unrelated environment details.
             version = match.Value;
             return true;
         }
         return false;
+    }
+
+    private static bool MatchesProduct(string product, string id)
+    {
+        if (product.StartsWith(id, StringComparison.Ordinal)) return true;
+        return id switch
+        {
+            "agy" => product.StartsWith("antigravity", StringComparison.Ordinal),
+            "copilot" => product.Contains("copilot", StringComparison.Ordinal),
+            _ => false,
+        };
     }
 
     private static bool HasProtocolToken(string output, string token)
@@ -186,6 +204,6 @@ public sealed class PosixAiAgentDiscovery
         return false;
     }
 
-    private sealed record Agent(string Id, string Name, string Protocol, string[] HelpArguments,
+    private sealed record Agent(string Id, string Name, string Protocol, string Executable, string[] HelpArguments,
         string HelpToken, string[] DesktopNames);
 }

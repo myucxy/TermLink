@@ -94,6 +94,13 @@ public sealed class MacDesktopOperations : IDesktopOperations
             "opencode" => "https://opencode.ai/docs/",
             "grok" => "https://grok.com/",
             "zcode" => "https://zcode.z.ai/",
+            "agy" => "https://antigravity.google/docs/cli/reference",
+            "gemini" => "https://geminicli.com/docs/get-started/installation/",
+            "copilot" => "https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli",
+            "qwen" => "https://github.com/QwenLM/qwen-code",
+            "kimi" => "https://github.com/MoonshotAI/kimi-cli",
+            "cursor" => "https://cursor.com/docs/cli/overview",
+            "kiro" => "https://kiro.dev/docs/cli/",
             _ => throw new ArgumentException("Unsupported Agent.", nameof(agentId)),
         };
         await OpenAsync([url], cancellationToken).ConfigureAwait(false);
@@ -110,7 +117,7 @@ public sealed class MacDesktopOperations : IDesktopOperations
             $"OS: {RuntimeInformation.OSDescription}\nArchitecture: {RuntimeInformation.OSArchitecture}\n" +
             $"Channel: {(MacPlatformOptions.IsDevelopmentBuild ? "DEV" : "Production")}\n" +
             $"Agent executable present: {File.Exists(options.AgentExecutable)}\n" +
-            $"Remote terminal/files: not integrated\nAI: ZCode native chain only; model authentication requires validation\n";
+            $"Remote capabilities: portable CLI, read-only files and native multi-agent AI (model authentication requires host validation)\n";
         await File.WriteAllTextAsync(Path.Combine(directory, "desktop-context.txt"), context, cancellationToken).ConfigureAwait(false);
         await OpenAsync(["--", directory], cancellationToken).ConfigureAwait(false);
         return "已打开本机诊断目录。";

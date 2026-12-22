@@ -132,8 +132,8 @@ public sealed partial class RelayConnectionService
         async Task ReceiveAsync()
         {
             try {
+                var bytes = new byte[1024 * 1024];
                 while (!cancellation.IsCancellationRequested) {
-                    var bytes = new byte[1024 * 1024];
                     var count = 0;
                     WebSocketMessageType? type = null;
                     while (true) {
@@ -202,7 +202,11 @@ public sealed partial class RelayConnectionService
                 authorized = await ReadAiRecipientsAsync(current, device, cancellation).ConfigureAwait(false);
                 if (!AcceptAuthority(authorized)) return;
                 var payload = new AiAgentResponsePayload { RequestId = request.RequestId, Json = response }.ToByteArray();
-                if (payload.Length > 900 * 1024) return;
+                if (payload.Length > 900 * 1024) {
+                    var hostId = "";
+                    try { using var doc = JsonDocument.Parse(response); if (doc.RootElement.TryGetProperty("hostId", out var h)) hostId = h.GetString() ?? ""; } catch (JsonException) { }
+                    payload = new AiAgentResponsePayload { RequestId = request.RequestId, Json = JsonSerializer.Serialize(new { hostId, error = "RESPONSE_TOO_LARGE" }) }.ToByteArray();
+                }
                 var reply = new Envelope {
                     ProtocolVersion = 1, MessageType = MessageType.AiAgentResponse, SessionId = envelope.SessionId,
                     SenderDeviceId = envelope.RecipientDeviceId, RecipientDeviceId = envelope.SenderDeviceId,

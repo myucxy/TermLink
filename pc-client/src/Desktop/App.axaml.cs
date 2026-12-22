@@ -28,6 +28,7 @@ public sealed partial class App : Application
     private MainWindow? mainWindow;
     private TrayIcon? trayIcon;
     private IClassicDesktopStyleApplicationLifetime? desktopLifetime;
+    private IActivatableLifetime? activatableLifetime;
     private readonly ControlUiWindowLifetime windowLifetime = new();
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
@@ -134,6 +135,11 @@ public sealed partial class App : Application
             trayIcon = CreateTrayIcon();
             desktop.Exit += OnExit;
             Program.ActivationRequested += OnActivationRequested;
+            if (TryGetFeature(typeof(IActivatableLifetime)) is IActivatableLifetime activatable)
+            {
+                activatableLifetime = activatable;
+                activatable.Activated += OnLifetimeActivated;
+            }
             mainWindowViewModel.Start();
             if (Program.ConsumePendingActivation()) ShowMainWindow();
         }
@@ -144,6 +150,11 @@ public sealed partial class App : Application
     private void OnExit(object? sender, ControlledApplicationLifetimeExitEventArgs e)
     {
         Program.ActivationRequested -= OnActivationRequested;
+        if (activatableLifetime is not null)
+        {
+            activatableLifetime.Activated -= OnLifetimeActivated;
+            activatableLifetime = null;
+        }
         trayIcon?.Dispose();
         trayIcon = null;
         if (mainWindow is not null)
@@ -154,19 +165,34 @@ public sealed partial class App : Application
         if (mainWindowViewModel is not null)
         {
             mainWindowViewModel.UpdateInstalled -= OnUpdateInstalled;
-            mainWindowViewModel.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            var vm = mainWindowViewModel;
             mainWindowViewModel = null;
+            Task.Run(() => vm.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(5));
         }
-        agentClientLifetime?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        agentClientLifetime = null;
+        if (agentClientLifetime is not null)
+        {
+            var client = agentClientLifetime;
+            agentClientLifetime = null;
+            Task.Run(() => client.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(5));
+        }
         completeExitClient = null;
-        platformLifetime?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        platformLifetime = null;
+        if (platformLifetime is not null)
+        {
+            var platform = platformLifetime;
+            platformLifetime = null;
+            Task.Run(() => platform.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(5));
+        }
         desktopLifetime = null;
     }
 
     private void OnActivationRequested(object? sender, EventArgs e) =>
         Dispatcher.UIThread.Post(ShowMainWindow);
+
+    private void OnLifetimeActivated(object? sender, ActivatedEventArgs e)
+    {
+        if (e.Kind == ActivationKind.Reopen)
+            Dispatcher.UIThread.Post(ShowMainWindow);
+    }
 
     private void OnUpdateInstalled(object? sender, EventArgs e)
     {
@@ -218,6 +244,8 @@ public sealed partial class App : Application
     private void ShowMainWindow()
     {
         if (mainWindow is null) return;
+        if (desktopLifetime is not null && desktopLifetime.MainWindow is null)
+            desktopLifetime.MainWindow = mainWindow;
         if (!mainWindow.IsVisible) mainWindow.Show();
         if (mainWindow.WindowState == WindowState.Minimized)
             mainWindow.WindowState = WindowState.Normal;

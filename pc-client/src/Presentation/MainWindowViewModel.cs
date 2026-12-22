@@ -207,7 +207,10 @@ public sealed class SettingsPageViewModel : PageViewModel
     private bool terminalAddNoProfile;
     private bool canConfigureTerminalIntegration = true;
 
-    public SettingsPageViewModel() : base("settings", PresentationText.Settings) { }
+    public SettingsPageViewModel() : base("settings", PresentationText.Settings)
+    {
+        AiAgents.CollectionChanged += (_, _) => RefreshVisibleAiAgents();
+    }
     public string Platform { get => platform; internal set => SetProperty(ref platform, value); }
     public string Version { get => version; internal set => SetProperty(ref version, value); }
     public string NewCommandName { get => newCommandName; set => SetProperty(ref newCommandName, value); }
@@ -262,6 +265,41 @@ public sealed class SettingsPageViewModel : PageViewModel
     public bool CommandEditorOpen { get => commandEditorOpen; internal set => SetProperty(ref commandEditorOpen, value); }
     public bool HasUnsavedCommands { get => hasUnsavedCommands; internal set => SetProperty(ref hasUnsavedCommands, value); }
     public ObservableCollection<AiAgentCapability> AiAgents { get; } = new();
+    public ObservableCollection<AiAgentCapability> VisibleAiAgents { get; } = new();
+    private string aiAgentSearch = string.Empty;
+    private string aiAgentFilter = "all";
+    public string AiAgentSearch
+    {
+        get => aiAgentSearch;
+        set
+        {
+            if (SetProperty(ref aiAgentSearch, value ?? string.Empty))
+                RefreshVisibleAiAgents();
+        }
+    }
+    public string AiAgentFilter
+    {
+        get => aiAgentFilter;
+        set
+        {
+            var normalized = value is "ready" or "missing" ? value : "all";
+            if (SetProperty(ref aiAgentFilter, normalized))
+            {
+                RaisePropertyChanged(nameof(IsAllAiAgentsFilter));
+                RaisePropertyChanged(nameof(IsReadyAiAgentsFilter));
+                RaisePropertyChanged(nameof(IsMissingAiAgentsFilter));
+                RefreshVisibleAiAgents();
+            }
+        }
+    }
+    public bool IsAllAiAgentsFilter => aiAgentFilter == "all";
+    public bool IsReadyAiAgentsFilter => aiAgentFilter == "ready";
+    public bool IsMissingAiAgentsFilter => aiAgentFilter == "missing";
+    public bool HasAiAgents => AiAgents.Count > 0;
+    public bool HasNoFilteredAiAgents => AiAgents.Count > 0 && VisibleAiAgents.Count == 0;
+    public string AllAiAgentsFilterText => $"全部 ({AiAgents.Count})";
+    public string ReadyAiAgentsFilterText => $"可用 ({AiAgents.Count(a => a.IsReady)})";
+    public string MissingAiAgentsFilterText => $"未就绪 ({AiAgents.Count(a => !a.IsReady)})";
     public ObservableCollection<CapabilityCheck> CapabilityChecks { get; } = new();
     private string capabilityDetectionStatus = "尚未检测";
     public string CapabilityDetectionStatus { get => capabilityDetectionStatus; internal set => SetProperty(ref capabilityDetectionStatus, value); }
@@ -269,6 +307,24 @@ public sealed class SettingsPageViewModel : PageViewModel
     public string AgentDetectionStatus { get => agentDetectionStatus; internal set => SetProperty(ref agentDetectionStatus, value); }
     public ObservableCollection<TerminalCommandCapability> TerminalCommands { get; } = new();
     internal List<TerminalCommandCapability> RemovedTerminalCommands { get; } = new();
+
+    internal void RefreshVisibleAiAgents()
+    {
+        var query = aiAgentSearch.Trim();
+        var filtered = AiAgents.Where(a =>
+            (aiAgentFilter == "all" || (aiAgentFilter == "ready" ? a.IsReady : !a.IsReady)) &&
+            (query.Length == 0 ||
+                a.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                a.Id.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                a.Protocol.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                a.StatusBadgeText.Contains(query, StringComparison.OrdinalIgnoreCase))).ToArray();
+        ObservableCollectionDiff.Apply(VisibleAiAgents, filtered, item => item.Id);
+        RaisePropertyChanged(nameof(HasAiAgents));
+        RaisePropertyChanged(nameof(HasNoFilteredAiAgents));
+        RaisePropertyChanged(nameof(AllAiAgentsFilterText));
+        RaisePropertyChanged(nameof(ReadyAiAgentsFilterText));
+        RaisePropertyChanged(nameof(MissingAiAgentsFilterText));
+    }
 }
 
 public sealed class DiagnosticsPageViewModel : ObservableObject
@@ -371,6 +427,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             ApplicationVersion = applicationVersion,
             Author = author,
         };
+        Settings.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(SettingsPageViewModel.CommandEditorOpen) or
+                nameof(SettingsPageViewModel.TerminalIntegrationEditorOpen))
+                RaisePropertyChanged(nameof(BlockingOverlayVisible));
+        };
         if (platform == PcPlatform.MacOS && !SupportsAutomaticUpdates) Settings.UpdateStatusText = PresentationText.MacManualUpdateDetail;
         pages = new PageViewModel[] { Devices, Sessions, Settings }
             .ToDictionary(page => page.Key, StringComparer.Ordinal);
@@ -384,6 +446,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         SelectSettingsSectionCommand = new AsyncCommand((parameter, _) =>
         {
             SelectSettingsSection(parameter as string);
+            return Task.CompletedTask;
+        });
+        SelectAiAgentFilterCommand = new AsyncCommand((parameter, _) =>
+        {
+            Settings.AiAgentFilter = parameter as string ?? "all";
             return Task.CompletedTask;
         });
         SetAppearanceCommand = new AsyncCommand((parameter, _) =>
@@ -506,7 +573,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             try { Volatile.Read(ref updateDownloadCancellation)?.Cancel(); }
             catch (ObjectDisposedException) { }
             return Task.CompletedTask;
-        });
+        }, _ => !IsInstallingUpdate);
         stateStore.Changed += StateChanged;
         stateStore.RefreshFailed += RefreshFailed;
     }
@@ -519,6 +586,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public DiagnosticsPageViewModel Diagnostics { get; }
     public AsyncCommand NavigateCommand { get; }
     public AsyncCommand SelectSettingsSectionCommand { get; }
+    public AsyncCommand SelectAiAgentFilterCommand { get; }
     public AsyncCommand SetAppearanceCommand { get; }
     public AsyncCommand DetectAiAgentsCommand { get; }
     public AsyncCommand DetectCapabilitiesCommand { get; }
@@ -541,12 +609,12 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public bool CanOpenConnectionSignIn => platform == PcPlatform.MacOS ? IsAccountSignedOut : RequiresReauthentication;
     public string ConnectionSignInText => platform == PcPlatform.MacOS ? AccountActionText : PresentationText.SignInAgain;
     public string EmptySessionsDetail => platform == PcPlatform.MacOS
-        ? PresentationText.Pick("创建终端后从手机 CLI 页面连接；ZCode 会话在手机 AI 页面管理。", "Create a terminal here, then connect from the phone CLI page. Manage ZCode on the phone AI page.")
+        ? PresentationText.Pick("创建终端后从手机 CLI 页面连接；AI 会话可在手机 AI 页面创建和管理。", "Create a terminal here, then connect from the phone CLI page. Create and manage AI sessions on the phone AI page.")
         : IsPortableHost ? PresentationText.PortableSessionsDetail : PresentationText.NoSessionsDetail;
     public string CommandsDetail => UsesPosixCommandArguments && SupportsTerminalCommandEditing ? PresentationText.PosixCommandsDetail :
         SupportsTerminalCommandEditing ? PresentationText.CommandsDetail : PresentationText.PortableCommandsDetail;
     public string AiDetectionDetail => platform == PcPlatform.MacOS
-        ? PresentationText.Pick("ZCode 复用本机 App 的内置 Agent，通过原生会话接入；模型授权仍需验证。Codex 已接入公共 CLI 的独立原生运行时，需要单独配置授权；其余 Agent 暂为本机检测。", "ZCode uses the installed app's Agent for native sessions; model authorization requires validation. Codex uses an isolated public CLI runtime that requires its own authorization. Other Agents are detection only.")
+        ? PresentationText.Pick("检测本机已安装的原生协议与 ACP AI Agent。各 Agent 使用独立账号运行时目录（部分依赖系统钥匙串的 CLI 受系统登录态约束）；程序已安装不等于模型已授权。", "Detects locally installed native and ACP AI Agents. Each Agent uses an account-isolated runtime directory (CLIs using the OS keychain remain bound to the local sign-in); installation does not verify model authorization.")
         : IsPortableHost ? PresentationText.PortableDetectionDetail : PresentationText.AgentDetectionDetail;
     public string UpdateSafetyDetail => platform == PcPlatform.MacOS
         ? SupportsAutomaticUpdates ? PresentationText.MacAutomaticUpdateDetail : PresentationText.MacManualUpdateDetail
@@ -643,7 +711,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public bool IsWarningNotice => NoticeSeverity == UiNoticeSeverity.Warning;
     public bool IsErrorNotice => NoticeSeverity == UiNoticeSeverity.Error;
     public bool ConfirmationVisible { get => confirmationVisible; private set { if (SetProperty(ref confirmationVisible, value)) RaisePropertyChanged(nameof(BlockingOverlayVisible)); } }
-    public bool BlockingOverlayVisible => ConfirmationVisible || UpdateProgressVisible || TerminalDiagnosticVisible || Settings.CommandEditorOpen;
+    public bool BlockingOverlayVisible => ConfirmationVisible || UpdateProgressVisible || TerminalDiagnosticVisible || Settings.CommandEditorOpen || Settings.TerminalIntegrationEditorOpen;
     public string TerminalDiagnosticText {
         get => terminalDiagnosticText;
         private set { if (SetProperty(ref terminalDiagnosticText, value)) {
@@ -679,7 +747,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         ? PresentationText.SessionTypeCounts(Sessions.Items.Count, Sessions.AiSessions.Count)
         : PresentationText.SessionCount(Sessions.Items.Count);
     public int OnlineDeviceCount => Devices.Devices.Count(device => device.Online);
-    public bool HasSessions => Sessions.Items.Count > 0;
+    public bool HasSessions => Sessions.Items.Count > 0 || Sessions.AiSessions.Count > 0;
     public bool HasNoSessions => !AgentUnavailable && !HasSessions;
     public bool HasDevices => Devices.Items.Count > 0;
     public bool HasNoDevices => !HasDevices;
@@ -982,7 +1050,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         if (!enabled && !await RequestConfirmationAsync(
                 PresentationText.ConfirmStopRemoteTitle,
                 platform == PcPlatform.MacOS
-                    ? PresentationText.Pick("手机将无法控制这台 Mac，当前 ZCode 原生会话会结束，需要重新创建。", "Your phone will lose access to this Mac. Current native ZCode sessions will end and must be created again.")
+                    ? PresentationText.MacConfirmStopRemoteDetail
                     : PresentationText.ConfirmStopRemoteDetail,
                 cancellationToken)) return;
         await MutateAsync(
@@ -1410,7 +1478,6 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             UsesPosixCommandArguments ? PosixTerminalCommandRules.FormatArguments(command.Arguments) : string.Join(' ', command.Arguments);
         Settings.NewCommandEnabled = command?.Enabled ?? true;
         Settings.CommandEditorOpen = true;
-        RaisePropertyChanged(nameof(BlockingOverlayVisible));
     }
 
     private void CommitTerminalCommandEditor()
@@ -1504,7 +1571,6 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         Settings.NewArguments = string.Empty;
         Settings.NewCommandEnabled = true;
         Settings.CommandEditorOpen = false;
-        RaisePropertyChanged(nameof(BlockingOverlayVisible));
     }
 
     private int FindCommandIndex(string id)
@@ -1548,9 +1614,14 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
 
     private async Task ShowFailureAsync((string Code, string Detail) failure)
     {
-        await dispatcher.InvokeAsync(
-            () => ShowNotice(UiNoticeSeverity.Error, PresentationText.OperationFailedTitle, failure.Detail, failure.Code),
-            CancellationToken.None);
+        if (lifetimeCancellation.IsCancellationRequested) return;
+        try
+        {
+            await dispatcher.InvokeAsync(
+                () => ShowNotice(UiNoticeSeverity.Error, PresentationText.OperationFailedTitle, failure.Detail, failure.Code),
+                lifetimeCancellation.Token);
+        }
+        catch (OperationCanceledException) { }
     }
 
     private void ShowNotice(UiNoticeSeverity severity, string title, string detail, string code = "")
@@ -1812,6 +1883,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             catch (OperationCanceledException) { }
         }
         await stateStore.DisposeAsync().ConfigureAwait(false);
+        updateCheckLock.Dispose();
         lifetimeCancellation.Dispose();
     }
 }

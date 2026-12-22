@@ -17,7 +17,16 @@ internal sealed partial class AiSessionManager : IDisposable
     internal readonly string HostId = Guid.NewGuid().ToString("D");
     private readonly object sync = new();
     private readonly Dictionary<string, AiAgentSession> sessions = new();
-    private readonly Dictionary<(Guid, string), (string Body, Task<string> Result)> operations = new();
+    private sealed class OperationRecord(string bodyHash, string body, Task<string> result)
+    {
+        public string BodyHash { get; } = bodyHash;
+        public string Body { get; set; } = body;
+        public Task<string> Result { get; set; } = result;
+        public long CachedBytes { get; set; }
+        public bool Compacted { get; set; }
+    }
+    private readonly Dictionary<(Guid, string), OperationRecord> operations = new();
+    private readonly Queue<(Guid, string)> receiptOrder = new();
     private bool disposed;
     private bool updating;
     private int activeMutations;
@@ -53,12 +62,13 @@ internal sealed partial class AiSessionManager : IDisposable
     }
     private readonly Dictionary<(Guid Caller, string Agent, string NativeId), (AiNativeHistoryEntry Entry, DateTime At)> nativeHistory = new();
     internal AiSessionManager(string installRoot = null, string archiveRoot = null, Func<Task<AiAgentInstallation[]>> catalog = null,
-        Func<string, long, bool, CancellationToken, Task<DirectoryListingResult>> listDirectories = null, Func<string> createCliWorkspace = null) {
+        Func<string, long, bool, CancellationToken, Task<DirectoryListingResult>> listDirectories = null, Func<string> createCliWorkspace = null,
+        IAiArchiveCipher archiveCipher = null) {
         this.catalog = catalog ?? (() => AiAgentDiscovery.CatalogAsync());
         this.listDirectories = listDirectories;
         this.createCliWorkspace = createCliWorkspace;
         workspaceRoot = AiWorkspaceStorage.Under(installRoot ?? AppContext.BaseDirectory);
-        if (archiveRoot != null) archive = new AiSessionArchive(archiveRoot);
+        if (archiveRoot != null) archive = new AiSessionArchive(archiveRoot, archiveCipher);
     }
 
     internal sealed record Request(string Action, string HostId = "", string OperationId = "", string SessionId = "",
@@ -136,6 +146,16 @@ internal sealed partial class AiSessionManager : IDisposable
                     .FirstOrDefault(a => a.Id == request.AgentId && a.Status == "available");
                 if (installation == null) return Error("AGENT_UNAVAILABLE");
                 if (authorized != null && !authorized()) return Error("AUTHORITY_CHANGED");
+                if (installation.Protocol == "zcode" || installation.Protocol == "acp" && AcpAgentProfiles.Find(installation.Id)?.SupportsInitializeModelState != true) {
+                    lock (sync) {
+                        if (disposed || request.HostId != HostId) return Error("HOST_CHANGED");
+                        if (authorized != null && !authorized()) return Error("AUTHORITY_CHANGED");
+                        var cached = request.SessionId.Length > 0 && sessions.TryGetValue(request.SessionId, out var active)
+                            ? active.CachedModels(installation.Id)
+                            : sessions.Values.Select(s => s.CachedModels(installation.Id)).FirstOrDefault(m => m.Length > 0) ?? Array.Empty<AiAgentSession.ModelOption>();
+                        if (cached.Length > 0) return Encode(new { hostId = HostId, agentId = installation.Id, models = cached, truncated = false });
+                    }
+                }
                 var list = await AiAgentSession.ListModelsAsync(installation, linked.Token);
                 lock (sync) {
                     if (disposed || request.HostId != HostId) return Error("HOST_CHANGED");
@@ -257,22 +277,46 @@ internal sealed partial class AiSessionManager : IDisposable
             return await MutateAsync(caller, request, authorized).WaitAsync(token).ConfigureAwait(false);
         }
         Task<string> result;
+        var bodyHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(body)));
         lock (sync) {
             if (disposed || request.HostId != HostId) return Error("HOST_CHANGED");
             if (!Guid.TryParse(request.OperationId, out var operationId) || operationId == Guid.Empty) return Error("INVALID_OPERATION_ID");
             var key = (caller, operationId.ToString("D"));
             if (operations.TryGetValue(key, out var prior)) {
-                if (prior.Body != body) return Error("OPERATION_ID_CONFLICT");
+                if (prior.Compacted ? !string.Equals(prior.BodyHash, bodyHash, StringComparison.Ordinal) : prior.Body != body) return Error("OPERATION_ID_CONFLICT");
                 result = prior.Result;
             } else {
-                // Keep receipts for this host incarnation. Reject at capacity instead of replaying an evicted mutation.
-                if (operations.Count >= 4096 || receiptBytes >= 16 * 1024 * 1024) return Error("RECEIPT_CAPACITY");
+                // Keep lightweight replay-fence hashes across this host incarnation so
+                // late retries never double-execute, while compacting old heavy receipt JSON
+                // bodies so long-lived hosts never brick on RECEIPT_CAPACITY.
+                while (receiptOrder.Count > 0 && (receiptBytes >= 8 * 1024 * 1024 || receiptOrder.Count >= 512)) {
+                    var oldestKey = receiptOrder.Peek();
+                    if (!operations.TryGetValue(oldestKey, out var oldest) || !oldest.Result.IsCompleted) break;
+                    receiptOrder.Dequeue();
+                    if (!oldest.Compacted) {
+                        receiptBytes = Math.Max(0, receiptBytes - oldest.CachedBytes);
+                        oldest.CachedBytes = 0;
+                        oldest.Body = "";
+                        oldest.Result = Task.FromResult(Encode(new { hostId = HostId, alreadyApplied = true }));
+                        oldest.Compacted = true;
+                    }
+                }
+                if (operations.Count >= 32768) return Error("RECEIPT_CAPACITY");
+                OperationRecord record = null;
                 result = Task.Run(async () => {
                     var receipt = await MutateAsync(caller, request, authorized).ConfigureAwait(false);
-                    lock (sync) receiptBytes += System.Text.Encoding.UTF8.GetByteCount(body) + System.Text.Encoding.UTF8.GetByteCount(receipt);
+                    var bytes = (long)System.Text.Encoding.UTF8.GetByteCount(body) + System.Text.Encoding.UTF8.GetByteCount(receipt);
+                    lock (sync) {
+                        if (record != null && !record.Compacted) {
+                            record.CachedBytes = bytes;
+                            receiptBytes += bytes;
+                        }
+                    }
                     return receipt;
                 });
-                operations.Add(key, (body, result));
+                record = new OperationRecord(bodyHash, body, result);
+                operations.Add(key, record);
+                receiptOrder.Enqueue(key);
             }
         }
         // A lost phone connection never cancels an accepted host operation; retry the same operation ID.
@@ -328,7 +372,7 @@ internal sealed partial class AiSessionManager : IDisposable
                     if (archive != null) session.AttachArchive(archive);
                 }
                 await session.StartAsync();
-                if (authorized != null && !authorized()) { session.Dispose(); return Error("AUTHORITY_CHANGED"); }
+                if (authorized != null && !authorized()) { lock (sync) sessions.Remove(session.Id); session.Dispose(); return Error("AUTHORITY_CHANGED"); }
             } else if (request.Action == "forget") {
                 lock (sync) {
                     if (disposed || authorized != null && !authorized()) return Error("AUTHORITY_CHANGED");
@@ -361,7 +405,7 @@ internal sealed partial class AiSessionManager : IDisposable
                     sessions.Add(session.Id, session);
                 }
                 await session.StartAsync().ConfigureAwait(false);
-                if (authorized != null && !authorized()) { session.Dispose(); return Error("AUTHORITY_CHANGED"); }
+                if (authorized != null && !authorized()) { lock (sync) sessions.Remove(session.Id); session.Dispose(); return Error("AUTHORITY_CHANGED"); }
             } else if (request.Action is "resume" or "fork") {
                 AiAgentSession source;
                 lock (sync) {
@@ -372,7 +416,7 @@ internal sealed partial class AiSessionManager : IDisposable
                 }
                 var record = request.Action == "fork" ? await source.ForkAsync(caller, request.ControlVersion, request.RequestId) : source.ArchiveRecord();
                 var agent = (await catalog()).FirstOrDefault(a => a.Id == record.AgentId && a.Strategy == "native" && a.Status == "available");
-                if (agent == null || agent.Protocol is not ("codex" or "claude" or "acp") || record.NativeId.Length == 0) return Error("RESUME_UNAVAILABLE");
+                if (agent == null || agent.Protocol is not ("codex" or "claude" or "zcode" or "acp") || record.NativeId.Length == 0) return Error("RESUME_UNAVAILABLE");
                 lock (sync) {
                     if (disposed || authorized != null && !authorized()) return Error("AUTHORITY_CHANGED");
                     if (request.Action == "resume" && (!sessions.TryGetValue(source.Id, out var current) || !ReferenceEquals(source, current) || source.IsAlive)) return Error("AGENT_BUSY");
@@ -429,11 +473,16 @@ internal sealed partial class AiSessionManager : IDisposable
         lock (sync) {
             if (disposed) return;
             disposed = true;
-            lifetime.Cancel();
-            foreach (var session in sessions.Values) session.Dispose();
-            sessions.Clear(); operations.Clear(); nativeHistory.Clear();
-            foreach (var flow in runtimeAuthentications.Values) flow.Dispose();
+            try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
+            foreach (var session in sessions.Values) {
+                try { session.Dispose(); } catch (Exception) { }
+            }
+            sessions.Clear(); operations.Clear(); receiptOrder.Clear(); nativeHistory.Clear();
+            foreach (var flow in runtimeAuthentications.Values) {
+                try { flow.Dispose(); } catch (Exception) { }
+            }
             runtimeAuthentications.Clear();
+            try { lifetime.Dispose(); } catch (Exception) { }
         }
     }
 }

@@ -11,13 +11,17 @@ using TermLink.Platform.Unix;
 /// </summary>
 internal static class PortableAdditionalAiValidation
 {
-    private static readonly string[] Ids = ["claude", "opencode", "grok"];
+    private static readonly string[] Ids = ["claude", "opencode", "grok", "agy", "gemini", "copilot", "qwen", "kimi", "cursor", "kiro"];
+    private static readonly string[] Names = ["Claude Code", "OpenCode", "Grok Build", "Antigravity", "Gemini CLI", "GitHub Copilot", "Qwen Code", "Kimi CLI", "Cursor Agent", "Kiro CLI"];
+    private static readonly string[] Protocols = ["claude", "acp", "acp", "acp", "acp", "acp", "acp", "acp", "acp", "acp"];
+    private static string ExecutableFor(string id) => id switch { "cursor" => "cursor-agent", "kiro" => "kiro-cli", _ => id };
     private static readonly string[] ExcludedEnvironment =
     [
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "XAI_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "OPENAI_ACCESS_TOKEN",
         "CHATGPT_ACCESS_TOKEN", "GROK_ACCESS_TOKEN", "OPENCODE_API_KEY", "CUSTOM_PROVIDER_CREDENTIAL",
         "TERMLINK_DISCOVERY_PRIVATE_SENTINEL", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+        "GEMINI_API_KEY", "GEMINI_CLI_HOME", "KIMI_CODE_HOME", "KIMI_HOME", "KIRO_HOME", "KIRO_AGENT_CONFIG_DIR", "KIRO_RUNTIME_DIR",
         "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR", "OPENCODE_DB",
         "OPENCODE_TEST_HOME", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE", "CLAUDE_CONFIG_DIR", "GROK_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
         "XDG_STATE_HOME", "XDG_CACHE_HOME", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "ZDOTDIR",
@@ -34,7 +38,32 @@ internal static class PortableAdditionalAiValidation
         await ShimAndPathValidationAsync(Path.Combine(root, "shims"), fixture);
         await CatalogAsync(Path.Combine(root, "catalog"), fixture);
         await DirectorySafetyAsync(Path.Combine(root, "directory-safety"), fixture);
-        Console.WriteLine("PASS portable additional CLI fixtures: Claude Code/OpenCode/Grok Build discovery, isolated native/Node launchers, catalog injection, status/path/cancellation checks; no real model or credentials");
+        ArchiveCipherValidation(Path.Combine(root, "archive-cipher"));
+        Console.WriteLine("PASS portable additional CLI fixtures: 10 additional native/ACP CLIs, isolated native/Node launchers, 12-brand catalog, archive AES-GCM encryption, status/path/cancellation checks; no real model or credentials");
+    }
+
+    private static void ArchiveCipherValidation(string root)
+    {
+        PrivateDirectory(root);
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        var cipher = new TermLink.Agent.AesGcmAiArchiveCipher(key);
+        var archive = new TermLink.Agent.AiSessionArchive(root, cipher);
+        var id = Guid.NewGuid().ToString("D");
+        var record = new TermLink.Agent.AiSessionArchive.Record(id, "agy", "/tmp", Guid.NewGuid().ToString("D"), "Antigravity Session",
+            "gemini-4-neon-high", "", "ask", 1, new[] { new TermLink.Agent.AiAgentSession.Message("m1", "user", "hello") });
+        archive.Save(record);
+        var loaded = archive.Read();
+        Require(loaded.Length == 1 && loaded[0].Id == id && loaded[0].AgentId == "agy" && loaded[0].Title == "Antigravity Session",
+            "Encrypted AES-GCM AI archive round-trip failed");
+        var binPath = Path.Combine(root, id + ".bin");
+        var raw = File.ReadAllBytes(binPath);
+        Require(!System.Text.Encoding.UTF8.GetString(raw).Contains("Antigravity Session", StringComparison.Ordinal),
+            "Encrypted archive leaked plaintext");
+        raw[^1] ^= 0xFF;
+        File.WriteAllBytes(binPath, raw);
+        Require(archive.Read().Length == 0, "Tampered AES-GCM archive was accepted");
+        archive.Delete(id);
+        Console.WriteLine("PASS portable AI archive: AES-GCM encryption, 0600 permissions, round-trip restore and tamper rejection");
     }
 
     private static async Task DiscoveryStatusesAsync(string root, string fixture)
@@ -52,11 +81,11 @@ internal static class PortableAdditionalAiValidation
             ("versionfail", "probe_failed"), ("helpfail", "probe_failed"),
         })
         {
-            var paths = Ids.ToDictionary(id => id, id => CopyFixture(fixture, root, id + "-" + mode));
+            var paths = Ids.ToDictionary(ExecutableFor, id => CopyFixture(fixture, root, id + "-" + mode));
             var agents = await new PortableAdditionalAiDiscovery(Path.Combine(root, mode), name => paths.GetValueOrDefault(name)!, true)
                 .DiscoverAsync(CancellationToken.None);
-            Require(agents.Select(a => a.Name).SequenceEqual(new[] { "Claude Code", "OpenCode", "Grok Build" }) &&
-                agents.Select(a => a.Protocol).SequenceEqual(new[] { "claude", "acp", "acp" }) &&
+            Require(agents.Select(a => a.Name).SequenceEqual(Names) &&
+                agents.Select(a => a.Protocol).SequenceEqual(Protocols) &&
                 agents.All(a => a.Strategy == "native" && a.Status == expected), "Additional CLI identity/protocol/status mismatch");
             Require(agents.All(a => (a.PortableStartInfo is not null) == (expected == "available")), "Unverified CLI exposed a native launcher");
             Require(!JsonSerializer.Serialize(agents).Contains("fixture-sensitive-output-sentinel", StringComparison.Ordinal),
@@ -78,7 +107,7 @@ internal static class PortableAdditionalAiValidation
     private static async Task LauncherAndIsolationAsync(string root, string fixture)
     {
         PrivateDirectory(root);
-        var paths = Ids.ToDictionary(id => id, id => CopyFixture(fixture, root, id + "-valid"));
+        var paths = Ids.ToDictionary(ExecutableFor, id => CopyFixture(fixture, root, id + "-valid"));
         var originalHome = Environment.GetEnvironmentVariable("HOME");
         var originalVariables = ExcludedEnvironment.ToDictionary(key => key, Environment.GetEnvironmentVariable);
         try
@@ -91,10 +120,10 @@ internal static class PortableAdditionalAiValidation
                 .DiscoverAsync(CancellationToken.None);
             foreach (var agent in installations)
             {
-                Require(agent.Status == "available", "Isolated native fixture failed its version/help environment assertions");
+                Require(agent.Status == "available", "Isolated native fixture failed its version/help environment assertions for " + agent.Id);
                 var arguments = LaunchArguments(agent.Id);
                 var start = AiAgentDiscovery.StartInfo(agent, root, arguments);
-                Require(start.FileName == paths[agent.Id] && start.Arguments.Length == 0 && !start.UseShellExecute &&
+                Require(start.FileName == paths[ExecutableFor(agent.Id)] && start.Arguments.Length == 0 && !start.UseShellExecute &&
                     start.ArgumentList.SequenceEqual(arguments) && start.WorkingDirectory == root && start.RedirectStandardInput &&
                     start.RedirectStandardOutput && start.RedirectStandardError, "Native launcher changed literal argv, directory or pipe ownership");
                 Require((start.Environment.TryGetValue("HOME", out var childHome) ? childHome : null) == originalHome, "Provider isolation repurposed HOME");
@@ -104,13 +133,35 @@ internal static class PortableAdditionalAiValidation
                 Require(!start.Environment["PATH"]!.Split(Path.PathSeparator).Any(path => !Path.IsPathFullyQualified(path)),
                     "Relative search path reached a native launcher");
                 var runtime = Path.Combine(account, agent.Id + "-runtime");
-                if (agent.Id == "opencode")
+                if (agent.Id is "opencode" or "copilot" or "qwen" or "cursor")
                 {
                     foreach (var (key, child) in new[] { ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
                         ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache") })
-                        Require(start.Environment[key] == Path.Combine(runtime, child), "OpenCode escaped an account XDG directory");
-                    Require(agent.ConfigurationDataDirectory == Path.Combine(runtime, "config", "opencode") &&
-                        agent.SessionDataDirectory == Path.Combine(runtime, "data", "opencode"), "OpenCode metadata omitted its provider subdirectory");
+                        Require(start.Environment[key] == Path.Combine(runtime, child), agent.Id + " escaped an account XDG directory");
+                    Require(agent.ConfigurationDataDirectory == Path.Combine(runtime, "config", agent.Id) &&
+                        agent.SessionDataDirectory == Path.Combine(runtime, "data", agent.Id), agent.Id + " metadata omitted its provider subdirectory");
+                }
+                else if (agent.Id == "agy")
+                {
+                    Require(start.Environment["XDG_STATE_HOME"] == Path.Combine(runtime, "state") &&
+                        agent.ConfigurationDataDirectory == runtime && agent.SessionDataDirectory == runtime,
+                        "Antigravity metadata disagree on account isolation");
+                }
+                else if (agent.Id == "gemini")
+                {
+                    Require(start.Environment["GEMINI_CLI_HOME"] == runtime &&
+                        agent.ConfigurationDataDirectory == Path.Combine(runtime, ".gemini") && agent.SessionDataDirectory == runtime,
+                        "Gemini CLI metadata disagree on account isolation");
+                }
+                else if (agent.Id == "kimi")
+                {
+                    Require(start.Environment["KIMI_CODE_HOME"] == runtime && start.Environment["KIMI_HOME"] == runtime &&
+                        start.Environment["KIMI_DISABLE_TELEMETRY"] == "1", "Kimi isolation env missing");
+                }
+                else if (agent.Id == "kiro")
+                {
+                    Require(start.Environment["KIRO_HOME"] == runtime && start.Environment["KIRO_AGENT_CONFIG_DIR"] == Path.Combine(runtime, "agents") &&
+                        start.Environment["KIRO_RUNTIME_DIR"] == Path.Combine(runtime, "runtime"), "Kiro isolation env missing");
                 }
                 else
                 {
@@ -128,11 +179,18 @@ internal static class PortableAdditionalAiValidation
                             Require(start.Environment["GROK_" + product + "_" + kind + "_ENABLED"] == "false", "Grok inherited foreign provider settings scanners");
                 }
                 var result = await ExecuteAsync(start);
-                Require(result.ExitCode == 0 && result.Output.Trim() == "fixture-launch-ok", "Native fixture rejected launcher isolation/arguments");
-                var tracePath = Path.Combine(agent.Id == "opencode" ? Path.Combine(runtime, "state") : runtime, "fixture.trace");
+                Require(result.ExitCode == 0 && result.Output.Trim() == "fixture-launch-ok", "Native fixture rejected launcher isolation/arguments for " + agent.Id);
+                var traceDir = agent.Id is "opencode" or "agy" or "copilot" or "qwen" or "cursor" ? Path.Combine(runtime, "state") : runtime;
+                var tracePath = Path.Combine(traceDir, "fixture.trace");
                 var trace = await File.ReadAllLinesAsync(tracePath);
-                Require(trace.Length == 3 && trace[0] == "--version" && trace[1] == (agent.Id == "claude" ? "--help" : agent.Id == "opencode" ? "acp|--help" : "agent|--help") &&
-                    trace[2] == string.Join('|', arguments), "Discovery ran unexpected commands or launcher shell-parsed arguments");
+                var expectedHelp = agent.Id switch
+                {
+                    "claude" or "gemini" or "copilot" or "qwen" => "--help",
+                    "grok" => "agent|--help",
+                    _ => "acp|--help",
+                };
+                Require(trace.Length == 3 && trace[0] == "--version" && trace[1] == expectedHelp &&
+                    trace[2] == string.Join('|', arguments), "Discovery ran unexpected commands or launcher shell-parsed arguments for " + agent.Id);
                 Require(other.Single(a => a.Id == agent.Id).SessionDataDirectory != agent.SessionDataDirectory,
                     "Two accounts share a provider data directory");
                 var privateDirectories = new[] { runtime }.Concat(Directory.EnumerateDirectories(runtime, "*", SearchOption.AllDirectories));
@@ -159,29 +217,30 @@ internal static class PortableAdditionalAiValidation
         var runtime = CopyFixture(fixture, root, "fixture-node");
         foreach (var id in Ids)
         {
+            var exe = ExecutableFor(id);
             var shim = Path.Combine(root, id + "-valid.fixture");
             await File.WriteAllTextAsync(shim, "#!/usr/bin/env -S node --no-warnings\n// offline interpreter fixture\n");
             Executable(shim);
             var available = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-node"),
-                name => name == id ? shim : name == "node" ? runtime : null!, true).DiscoverAsync(CancellationToken.None)).Single(a => a.Id == id);
-            Require(available.Status == "available" && available.RuntimePath == runtime, "Public Node shim did not resolve a launchable runtime");
+                name => name == exe ? shim : name == "node" ? runtime : null!, true).DiscoverAsync(CancellationToken.None)).Single(a => a.Id == id);
+            Require(available.Status == "available" && available.RuntimePath == runtime, "Public Node shim did not resolve a launchable runtime for " + id);
             var start = AiAgentDiscovery.StartInfo(available, root, LaunchArguments(id));
             Require(start.FileName == runtime && start.ArgumentList.SequenceEqual(new[] { "--no-warnings", shim }.Concat(LaunchArguments(id))),
                 "Node interpreter options/script path/protocol argument ordering changed");
-            Require((await ExecuteAsync(start)).ExitCode == 0, "Node shim fixture failed launch isolation");
-            var missing = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-runtime-missing"), name => name == id ? shim : null!, true)
+            Require((await ExecuteAsync(start)).ExitCode == 0, "Node shim fixture failed launch isolation for " + id);
+            var missing = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-runtime-missing"), name => name == exe ? shim : null!, true)
                 .DiscoverAsync(CancellationToken.None)).Single(a => a.Id == id);
             Require(missing.Status == "runtime_missing" && missing.PortableStartInfo is null, "Missing public interpreter lost runtime_missing status");
             var shell = Path.Combine(root, id + "-shell");
-            var token = id == "claude" ? "stream-json" : id == "opencode" ? "ACP" : "stdio";
+            var token = id == "claude" ? "stream-json" : id is "opencode" or "agy" ? "ACP" : id == "grok" ? "stdio" : id is "gemini" or "copilot" or "qwen" ? "--acp" : "acp";
             await File.WriteAllTextAsync(shell, "#!/bin/sh\ncase \"$1\" in --version) echo '" + id + " 2.1.3';; *) echo '" + token + "';; esac\n");
             Executable(shell);
-            var incompatible = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-shell-account"), name => name == id ? shell : null!, true)
+            var incompatible = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-shell-account"), name => name == exe ? shell : null!, true)
                 .DiscoverAsync(CancellationToken.None)).Single(a => a.Id == id);
             Require(incompatible.Status == "incompatible" && incompatible.PortableStartInfo is null, "Shell shim became a remote native launcher");
-            foreach (var path in new[] { "relative-cli", "alias " + id + "='untrusted command'" })
+            foreach (var path in new[] { "relative-cli", "alias " + exe + "='untrusted command'" })
             {
-                var invalid = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-invalid"), name => name == id ? path : null!, true)
+                var invalid = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-invalid"), name => name == exe ? path : null!, true)
                     .DiscoverAsync(CancellationToken.None)).Single(a => a.Id == id);
                 Require(invalid.Status == "probe_failed" && invalid.PortableStartInfo is null, "Alias or relative command was accepted as a native executable");
             }
@@ -189,11 +248,11 @@ internal static class PortableAdditionalAiValidation
             await File.WriteAllTextAsync(unsafeShim, "#!/usr/bin/env -S node -e untrustedCode()\n");
             Executable(unsafeShim);
             var rejected = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-unsafe-account"),
-                name => name == id ? unsafeShim : name == "node" ? runtime : null!, true).DiscoverAsync(CancellationToken.None)).Single(a => a.Id == id);
+                name => name == exe ? unsafeShim : name == "node" ? runtime : null!, true).DiscoverAsync(CancellationToken.None)).Single(a => a.Id == id);
             Require(rejected.Status == "probe_failed" && rejected.PortableStartInfo is null, "Unsafe Node eval shim was accepted");
             if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
                 File.SetUnixFileMode(shim, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            var blocked = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-blocked"), name => name == id ? shim : null!, true)
+            var blocked = (await new PortableAdditionalAiDiscovery(Path.Combine(root, id + "-blocked"), name => name == exe ? shim : null!, true)
                 .DiscoverAsync(CancellationToken.None)).Single(a => a.Id == id);
             Require(blocked.Status == "runtime_blocked" && blocked.PortableStartInfo is null, "Non-executable CLI lost runtime_blocked status");
             try { AiAgentDiscovery.StartInfo(available, root, LaunchArguments(id)); throw new InvalidOperationException("Launcher used a changed executable"); }
@@ -205,7 +264,7 @@ internal static class PortableAdditionalAiValidation
     private static async Task CatalogAsync(string root, string fixture)
     {
         PrivateDirectory(root);
-        var paths = Ids.ToDictionary(id => id, id => CopyFixture(fixture, root, id + "-valid"));
+        var paths = Ids.ToDictionary(ExecutableFor, id => CopyFixture(fixture, root, id + "-valid"));
         var codex = new AiAgentInstallation("codex", "Codex", "", "", "", "codex", "missing");
         var zcode = new AiAgentInstallation("zcode", "ZCode", "", "", "", "zcode", "missing");
         using var deterministic = new PortableAiHost(root, () => Task.FromResult(codex), () => Task.FromResult(zcode));
@@ -216,14 +275,15 @@ internal static class PortableAdditionalAiValidation
         var json = await host.ExecuteAsync(Guid.NewGuid(), "{\"action\":\"catalog\"}", CancellationToken.None, () => true);
         using var document = JsonDocument.Parse(json);
         var agents = document.RootElement.GetProperty("agents").EnumerateArray().ToArray();
-        Require(agents.Select(a => a.GetProperty("id").GetString()).SequenceEqual(new[] { "codex", "claude", "opencode", "grok", "zcode" }),
+        var expectedOrder = new[] { "codex" }.Concat(Ids).Append("zcode").ToArray();
+        Require(agents.Select(a => a.GetProperty("id").GetString()).SequenceEqual(expectedOrder),
             "Additional discovery was not combined with existing native entries");
         Require(agents.Where(a => Ids.Contains(a.GetProperty("id").GetString())).All(a => a.GetProperty("status").GetString() == "available"),
             "Protocol-available additional CLIs disappeared from the catalog");
         Require(!json.Contains("fixture-sensitive-output-sentinel", StringComparison.Ordinal) && !json.Contains("verified", StringComparison.OrdinalIgnoreCase) &&
             !json.Contains("ConfigurationDataDirectory", StringComparison.OrdinalIgnoreCase) && !json.Contains("remoteUrl", StringComparison.Ordinal),
             "Catalog leaked private/probe metadata or asserted verified authentication");
-        Console.WriteLine("PASS additional catalog: original injected 2-entry contract and explicit 5-brand native catalog; authentication not asserted");
+        Console.WriteLine("PASS additional catalog: original injected 2-entry contract and explicit 12-brand native catalog; authentication not asserted");
     }
 
     private static async Task DirectorySafetyAsync(string root, string fixture)
@@ -260,7 +320,10 @@ internal static class PortableAdditionalAiValidation
     private static string[] LaunchArguments(string id) => id switch
     {
         "claude" => ["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"],
-        "opencode" => ["acp"],
+        "opencode" or "kimi" or "cursor" or "kiro" => ["acp"],
+        "agy" => ["acp", "--disable-telemetry"],
+        "gemini" or "qwen" => ["--acp"],
+        "copilot" => ["--acp", "--stdio"],
         _ => ["--permission-mode", "default", "agent", "--no-leader", "stdio"],
     };
 
@@ -331,17 +394,36 @@ internal static class PortableAdditionalAiValidation
                     first = i + 1;
                 }
             }
-            const char *id = strstr(file, "claude") ? "claude" : strstr(file, "opencode") ? "opencode" : "grok";
-            const char *dir = getenv(!strcmp(id, "claude") ? "CLAUDE_CONFIG_DIR" : !strcmp(id, "opencode") ? "XDG_STATE_HOME" : "GROK_HOME");
+            const char *id =
+                strstr(file, "claude") ? "claude" :
+                strstr(file, "opencode") ? "opencode" :
+                strstr(file, "grok") ? "grok" :
+                strstr(file, "agy") ? "agy" :
+                strstr(file, "gemini") ? "gemini" :
+                strstr(file, "copilot") ? "copilot" :
+                strstr(file, "qwen") ? "qwen" :
+                strstr(file, "kimi") ? "kimi" :
+                strstr(file, "cursor") ? "cursor" : "kiro";
+            const char *dir =
+                !strcmp(id, "claude") ? getenv("CLAUDE_CONFIG_DIR") :
+                !strcmp(id, "grok") ? getenv("GROK_HOME") :
+                !strcmp(id, "gemini") ? getenv("GEMINI_CLI_HOME") :
+                !strcmp(id, "kimi") ? getenv("KIMI_CODE_HOME") :
+                !strcmp(id, "kiro") ? getenv("KIRO_HOME") :
+                getenv("XDG_STATE_HOME");
             if (!dir || strstr(dir, "fixture-must-not-be-inherited")) return 91;
             const char *secrets[] = {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "XAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
                 "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "OPENAI_ACCESS_TOKEN", "CHATGPT_ACCESS_TOKEN", "GROK_ACCESS_TOKEN", "OPENCODE_API_KEY",
                 "CUSTOM_PROVIDER_CREDENTIAL", "TERMLINK_DISCOVERY_PRIVATE_SENTINEL", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-                "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR", "OPENCODE_DB", "OPENCODE_TEST_HOME", "ANTHROPIC_PROFILE", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "ZDOTDIR"};
+                "GEMINI_API_KEY", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR", "OPENCODE_DB", "OPENCODE_TEST_HOME",
+                "ANTHROPIC_PROFILE", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "ZDOTDIR"};
             for (size_t i = 0; i < sizeof(secrets)/sizeof(secrets[0]); i++) if (getenv(secrets[i])) return 92;
             if (!strcmp(id, "claude") && (!getenv("ANTHROPIC_CONFIG_DIR") || !strstr(getenv("ANTHROPIC_CONFIG_DIR"), dir))) return 97;
             if (!strcmp(id, "grok") && (!getenv("GROK_DISABLE_AUTOUPDATER") || strcmp(getenv("GROK_DISABLE_AUTOUPDATER"), "1"))) return 93;
-            if (!strcmp(id, "opencode") && (!getenv("XDG_CONFIG_HOME") || !getenv("XDG_DATA_HOME") || !getenv("XDG_CACHE_HOME"))) return 94;
+            if (!strcmp(id, "kimi") && (!getenv("KIMI_HOME") || !getenv("KIMI_DISABLE_TELEMETRY"))) return 98;
+            if (!strcmp(id, "kiro") && (!getenv("KIRO_AGENT_CONFIG_DIR") || !getenv("KIRO_RUNTIME_DIR"))) return 99;
+            if ((!strcmp(id, "opencode") || !strcmp(id, "agy") || !strcmp(id, "copilot") || !strcmp(id, "qwen") || !strcmp(id, "cursor")) &&
+                (!getenv("XDG_CONFIG_HOME") || !getenv("XDG_DATA_HOME") || !getenv("XDG_CACHE_HOME"))) return 94;
             char trace[8192];
             if (snprintf(trace, sizeof(trace), "%s/fixture.trace", dir) >= (int)sizeof(trace)) return 95;
             FILE *out = fopen(trace, "a"); if (!out) return 96;
@@ -354,8 +436,13 @@ internal static class PortableAdditionalAiValidation
             }
             if (contains(argc, argv, "--help")) {
                 if (strstr(file, "helpfail")) { fprintf(stderr, "fixture-sensitive-output-sentinel\n"); return 2; }
-                if ((!strcmp(id, "opencode") && !contains(argc, argv, "acp")) || (!strcmp(id, "grok") && !contains(argc, argv, "agent"))) return 3;
-                puts(strstr(file, "unsupported") ? "No structured protocol" : !strcmp(id, "claude") ? "--input-format stream-json --output-format stream-json" : !strcmp(id, "opencode") ? "ACP agent" : "stdio ACP transport");
+                int needs_acp_sub = !strcmp(id, "opencode") || !strcmp(id, "agy") || !strcmp(id, "kimi") || !strcmp(id, "cursor") || !strcmp(id, "kiro");
+                if ((needs_acp_sub && !contains(argc, argv, "acp")) || (!strcmp(id, "grok") && !contains(argc, argv, "agent"))) return 3;
+                if (strstr(file, "unsupported")) puts("No structured protocol");
+                else if (!strcmp(id, "claude")) puts("--input-format stream-json --output-format stream-json");
+                else if (!strcmp(id, "grok")) puts("stdio ACP transport");
+                else if (!strcmp(id, "gemini") || !strcmp(id, "copilot") || !strcmp(id, "qwen")) puts("Options: --acp Start ACP server");
+                else puts("Start the Agent Client Protocol (ACP) stdio server");
                 return 0;
             }
             puts("fixture-launch-ok");

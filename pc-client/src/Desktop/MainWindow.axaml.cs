@@ -19,17 +19,38 @@ public sealed partial class MainWindow : Window
         Title = DesktopProductInfo.Title;
         DataContextChanged += (_, _) => {
             if (observed is not null) observed.PropertyChanged -= OverlayChanged;
+            returnFocus = null;
             observed = DataContext as MainWindowViewModel;
             if (observed is not null) observed.PropertyChanged += OverlayChanged;
+            if (observed?.BlockingOverlayVisible == true) Dispatcher.UIThread.Post(FocusTopOverlay);
         };
         Closed += (_, _) => { if (observed is not null) observed.PropertyChanged -= OverlayChanged; observed = null; returnFocus = null; };
+        // An async command can disable its own button before the overlay opens.
+        AddHandler(GotFocusEvent, (_, e) => {
+            if (observed?.BlockingOverlayVisible == false) returnFocus = e.Source as IInputElement;
+        }, RoutingStrategies.Bubble, handledEventsToo: true);
         AddHandler(KeyDownEvent, (_, e) => {
-            if (e.Key != Key.Escape || observed is null) return;
-            if (observed.TerminalDiagnosticVisible) { observed.CloseTerminalDiagnosticCommand.Execute(null); e.Handled = true; return; }
-            if (observed.ConfirmationVisible) { observed.CancelPendingActionCommand.Execute(null); e.Handled = true; }
-            else if (observed.UpdateProgressVisible) { observed.CancelUpdateDownloadCommand.Execute(null); e.Handled = true; }
-            else if (observed.Settings.CommandEditorOpen) { observed.CancelTerminalCommandEditorCommand.Execute(null); e.Handled = true; }
+            if (e.Key != Key.Escape || observed is null || TopOverlay(observed) is not { } overlay) return;
+            e.Handled = true;
+            overlay.Cancel?.Execute(null);
         }, RoutingStrategies.Tunnel);
+    }
+
+    // Match MainWindow.axaml ZIndex for both keyboard dismissal and focus.
+    private static (string Target, AsyncCommand? Cancel)? TopOverlay(MainWindowViewModel model)
+    {
+        if (model.TerminalDiagnosticVisible) return ("CloseTerminalDiagnosticButton", model.CloseTerminalDiagnosticCommand);
+        if (model.UpdateProgressVisible)
+        {
+            if (model.IsInstallingUpdate) return ("UpdateProgressBar", null);
+            return ("CancelUpdateDownloadButton", model.CancelUpdateDownloadCommand);
+        }
+        if (model.ConfirmationVisible) return ("CancelConfirmationButton", model.CancelPendingActionCommand);
+        if (model.Settings.TerminalIntegrationEditorOpen)
+            return (model.Settings.CanConfigureTerminalIntegration ? "TerminalAddNoLogoCheckBox" : "CancelTerminalIntegrationButton",
+                model.CancelTerminalIntegrationSettingsCommand);
+        if (model.Settings.CommandEditorOpen) return ("NewCommandName", model.CancelTerminalCommandEditorCommand);
+        return null;
     }
 
     private async void CopyTerminalDiagnostic(object? sender, RoutedEventArgs e)
@@ -42,20 +63,15 @@ public sealed partial class MainWindow : Window
 
     private void OverlayChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName != nameof(MainWindowViewModel.BlockingOverlayVisible) || observed is null) return;
-        if (observed.BlockingOverlayVisible)
-        {
-            returnFocus ??= FocusManager?.GetFocusedElement();
-            Dispatcher.UIThread.Post(() => {
-                if (observed?.BlockingOverlayVisible != true) return;
-                var target = observed.TerminalDiagnosticVisible ? "CloseTerminalDiagnosticButton" :
-                    observed.UpdateProgressVisible ? "CancelUpdateDownloadButton" :
-                    observed.ConfirmationVisible ? "CancelConfirmationButton" : "NewCommandName";
-                this.FindControl<Control>(target)?.Focus();
-            });
-        }
-        else Dispatcher.UIThread.Post(() => {
-            if (observed?.BlockingOverlayVisible != true) { returnFocus?.Focus(); returnFocus = null; }
-        });
+        if (e.PropertyName == nameof(MainWindowViewModel.BlockingOverlayVisible) ||
+            (e.PropertyName == nameof(MainWindowViewModel.IsInstallingUpdate) && observed?.UpdateProgressVisible == true))
+            Dispatcher.UIThread.Post(FocusTopOverlay);
+    }
+
+    private void FocusTopOverlay()
+    {
+        if (observed is null || !IsVisible) return;
+        if (TopOverlay(observed) is { } overlay) this.FindControl<Control>(overlay.Target)?.Focus();
+        else returnFocus?.Focus();
     }
 }

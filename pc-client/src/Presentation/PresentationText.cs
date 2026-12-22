@@ -48,6 +48,7 @@ public static class PresentationText
     public static string TerminalProtocolDiagnostic => Pick("协议错误详情", "Protocol error details");
     public static string CopyTerminalDiagnostic => Pick("复制诊断", "Copy diagnostic");
     public static string CloseTerminalDiagnostic => Pick("关闭", "Close");
+    public static string DismissNotice => Pick("关闭通知", "Dismiss notification");
     public static string TerminalProtocolDiagnosticContext => Pick(
         "终端权威核心拒绝了输出，已请求停止该会话桥接。下方为首次错误；检测位置不一定是首个无效参数的位置。",
         "The terminal authority rejected output and requested this session bridge to stop. The first error is shown below; the detection position may differ from the first invalid parameter.");
@@ -254,6 +255,8 @@ public static class PresentationText
     public static string TerminalIntegrationDetail => Pick(
         "配置 PowerShell 启动参数，并验证或修复 TermLink 管理的 Terminal Profile。",
         "Configure PowerShell startup flags and verify or repair TermLink-managed Terminal profiles.");
+    public static string ConfigureTerminalIntegration => Pick("配置 Windows Terminal 集成", "Configure Windows Terminal integration");
+    public static string RepairTerminalIntegration => Pick("修复 Windows Terminal 集成", "Repair Windows Terminal integration");
     public static string TerminalIntegrationOptions => Pick(
         "Windows Terminal 配置",
         "Windows Terminal configuration");
@@ -419,6 +422,9 @@ public static class PresentationText
     public static string RelayFaulted => Pick("服务器连接失败", "Server connection failed");
     public static string ConfirmAction => Pick("确认操作", "Confirm action");
     public static string ConfirmStopRemoteTitle => Pick("停止远程访问？", "Stop remote access?");
+    public static string MacConfirmStopRemoteDetail => Pick(
+        "手机将无法控制这台 Mac，当前 ZCode 原生会话会结束，需要重新创建。",
+        "Your phone will lose access to this Mac. Current native ZCode sessions will end and must be created again.");
     public static string ConfirmStopRemoteDetail => Pick("Android 将无法新建或控制会话，但本地终端不会关闭。", "Android will no longer create or control sessions. Local terminals stay open.");
     public static string ConfirmStopSessionTitle => Pick("停止此会话的远程访问？", "Stop remote access to this session?");
     public static string ConfirmStopSessionDetail(string title) => Pick($"“{title}”将从远程会话列表中关闭，本地 Shell 生命周期按 Agent 策略处理。", $"Remote access to “{title}” will stop. The Agent retains ownership of the local shell lifecycle.");

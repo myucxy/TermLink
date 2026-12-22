@@ -28,7 +28,8 @@ internal sealed partial class AiAgentSession
     private string claudeTranscriptPath = "";
     internal bool MatchesNative(string agentId, string nativeId) => agent.Id == agentId && threadId == nativeId;
     internal static bool SupportsNativeHistory(AiAgentInstallation installation) => installation.Status == "available" && installation.Strategy == "native" &&
-        (installation.Id == "opencode" && installation.Protocol == "acp" || (installation.Protocol is "codex" or "claude") && AdvancedConfiguration(installation));
+        (installation.Protocol == "acp" && AcpAgentProfiles.Find(installation.Id)?.SupportsNativeHistory == true ||
+         (installation.Protocol is "codex" or "claude" or "zcode") && AdvancedConfiguration(installation));
 
     internal static async Task<AiNativeHistoryPage> NativeHistoryAsync(AiAgentInstallation installation, string cursor, CancellationToken token)
     {
@@ -39,8 +40,10 @@ internal sealed partial class AiAgentSession
         timeout.CancelAfter(TimeSpan.FromSeconds(25));
         using var registration = timeout.Token.Register(probe.Dispose);
         await probe.InitializeAsync();
-        if (installation.Id == "opencode") {
-            if (!probe.acpLoadSession) throw new AiOperationException("NATIVE_HISTORY_UNSUPPORTED");
+        if (installation.Protocol == "acp") {
+            var profile = AcpAgentProfiles.Find(installation.Id);
+            if (profile == null || !probe.acpLoadSession || (profile.RequireSessionListCapability && !probe.acpSessionList))
+                throw new AiOperationException("NATIVE_HISTORY_UNSUPPORTED");
             var offset = 0;
             if (cursor.Length > 0 && (!int.TryParse(cursor, out offset) || offset is < 0 or > 4096)) throw new AiOperationException("INVALID_CURSOR");
             var listing = await probe.RpcAsync("session/list", new { });
@@ -48,7 +51,22 @@ internal sealed partial class AiAgentSession
             if (values.ValueKind != JsonValueKind.Array) throw new AiOperationException("NATIVE_HISTORY_UNAVAILABLE");
             var rows = values.EnumerateArray().Select(t => new AiNativeHistoryEntry(S(t, "sessionId"), Clip(S(t, "title"), 160), S(t, "cwd"),
                 DateTimeOffset.TryParse(S(t, "updatedAt"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var date) ? date.ToUnixTimeMilliseconds() : 0))
-                .Where(t => ValidOpenCodeSessionId(t.NativeId) && t.Directory.Length is > 0 and <= 4096).DistinctBy(t => t.NativeId).Take(4096).ToArray();
+                .Where(t => AcpAgentProfiles.IsValidSessionId(profile, t.NativeId) && t.Directory.Length is > 0 and <= 4096).DistinctBy(t => t.NativeId).Take(4096).ToArray();
+            return new(rows.Skip(offset).Take(30).ToArray(), offset + 30 < rows.Length ? (offset + 30).ToString(System.Globalization.CultureInfo.InvariantCulture) : "", rows.Length == 4096);
+        }
+        if (installation.Protocol == "zcode") {
+            var offset = 0;
+            if (cursor.Length > 0 && (!int.TryParse(cursor, out offset) || offset is < 0 or > 4096)) throw new AiOperationException("INVALID_CURSOR");
+            var listing = await probe.RpcAsync("session/list", new { limit = 64 });
+            var values = P(listing, "sessions");
+            if (values.ValueKind != JsonValueKind.Array) throw new AiOperationException("NATIVE_HISTORY_UNAVAILABLE");
+            var rows = values.EnumerateArray().Select(t => {
+                var ws = P(t, "workspace");
+                var dir = S(ws, "workspacePath"); if (dir.Length == 0) dir = S(ws, "workspaceKey");
+                var mappedMode = FromZcodeMode(S(t, "mode"));
+                return new AiNativeHistoryEntry(S(t, "sessionId"), Clip(S(t, "title"), 160), dir,
+                    P(t, "updatedAt").TryGetInt64Safe(), mappedMode.Length > 0 ? mappedMode : "ask", S(P(t, "model"), "modelId"));
+            }).Where(t => ValidZcodeSessionId(t.NativeId) && t.Directory.Length is > 0 and <= 4096).DistinctBy(t => t.NativeId).Take(4096).ToArray();
             return new(rows.Skip(offset).Take(30).ToArray(), offset + 30 < rows.Length ? (offset + 30).ToString(System.Globalization.CultureInfo.InvariantCulture) : "", rows.Length == 4096);
         }
         var response = await probe.RpcAsync("thread/list", new { cursor = cursor.Length == 0 ? null : cursor, limit = 30, sortKey = "updated_at", modelProviders = Array.Empty<string>(),
@@ -60,6 +78,41 @@ internal sealed partial class AiAgentSession
         return new(entries, S(response, "nextCursor"));
     }
     internal static bool ValidOpenCodeSessionId(string id) => id != null && id.StartsWith("ses_", StringComparison.Ordinal) && id.Length is > 4 and <= 100 && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+    internal static bool ValidZcodeSessionId(string id) => !string.IsNullOrWhiteSpace(id) && id.Length is >= 2 and <= 128 &&
+        !id.Contains("..", StringComparison.Ordinal) && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
+    private void LoadZcodeMessages(JsonElement snapshot)
+    {
+        var items = P(snapshot, "messages");
+        if (items.ValueKind != JsonValueKind.Array) return;
+        foreach (var entry in items.EnumerateArray().Take(120)) {
+            var info = P(entry, "info");
+            if (S(P(info, "semantics"), "uiVisibility") == "hidden") continue;
+            var role = S(info, "role") == "user" ? "user" : "assistant";
+            var msgId = S(info, "messageId"); if (msgId.Length == 0) msgId = S(entry, "id");
+            if (msgId.Length == 0) continue;
+            var parts = P(entry, "parts");
+            if (parts.ValueKind != JsonValueKind.Array) {
+                var fallbackText = S(entry, "content"); if (fallbackText.Length == 0) fallbackText = S(entry, "text");
+                if (fallbackText.Length > 0) Put(msgId, role, fallbackText);
+                continue;
+            }
+            var textBuf = new StringBuilder();
+            foreach (var part in parts.EnumerateArray().Take(64)) {
+                var pType = S(part, "type");
+                if (pType == "text") {
+                    if (P(part, "synthetic").ValueKind == JsonValueKind.True || P(part, "ignored").ValueKind == JsonValueKind.True) continue;
+                    var t = S(part, "text"); if (t.Length > 0) textBuf.Append(t);
+                } else if (pType == "reasoning") {
+                    var r = S(part, "text");
+                    if (r.Length > 0) Put(msgId + "/reasoning/" + (S(part, "partId").Length > 0 ? S(part, "partId") : "0"), "assistant", r, kind: "reasoning", status: "completed");
+                } else if (pType == "tool") {
+                    var callId = S(part, "callId");
+                    if (callId.Length > 0) PutTool("tool-" + callId, part, S(part, "tool"), S(P(part, "state"), "status") == "error" ? "failed" : S(P(part, "state"), "status") == "completed" ? "completed" : "running");
+                }
+            }
+            if (textBuf.Length > 0) Put(msgId, role, textBuf.ToString());
+        }
+    }
     internal static AiAgentSession Import(AiAgentInstallation installation, AiNativeHistoryEntry source, Guid caller, AiSessionArchive store)
     {
         var session = new AiAgentSession(installation, source.Directory, caller, source.Model, mode: source.PermissionMode.Length == 0 ? "ask" : source.PermissionMode) {

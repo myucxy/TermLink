@@ -8,14 +8,17 @@ using System.Threading.Tasks;
 
 namespace TermLink.Agent;
 
-// ACP transport is shared; Grok's model metadata and launch policy stay explicit.
+// ACP v1 transport is shared across official ACP agents via AcpAgentProfiles.
 // No vendor SDK, credential extraction, terminal scraping or automatic approval.
 internal sealed partial class AiAgentSession
 {
-    private bool acpLoadSession, acpImages, acpLoading, acpModelConfig, acpEffortConfig, acpCancelling;
+    private bool acpLoadSession, acpSessionList, acpSessionClose, acpImages, acpEmbeddedContext, acpLoading, acpModelConfig, acpEffortConfig, acpModeConfig, acpLegacyModes, acpCancelling;
     private string acpPromptId = "", acpChunkKind = "", acpChunkId = "";
+    private string acpModelConfigId = "model", acpEffortConfigId = "reasoning_effort", acpModeConfigId = "mode";
     private string acpTurnKey = "";
     private int acpChunkIndex;
+    private PermissionOption[] acpModes = Array.Empty<PermissionOption>();
+    private ReasoningOptions acpReasoning = UnknownReasoning();
     private readonly HashSet<string> acpTools = new(StringComparer.Ordinal);
 
     private async Task<JsonElement> InitializeAcpAsync()
@@ -26,8 +29,17 @@ internal sealed partial class AiAgentSession
         });
         if (P(result, "protocolVersion").ValueKind != JsonValueKind.Number || !P(result, "protocolVersion").TryGetInt32(out var version) || version != 1)
             throw new AiOperationException("AGENT_PROTOCOL_INCOMPATIBLE");
-        acpLoadSession = P(P(result, "agentCapabilities"), "loadSession").ValueKind == JsonValueKind.True;
-        acpImages = P(P(P(result, "agentCapabilities"), "promptCapabilities"), "image").ValueKind == JsonValueKind.True;
+        var capabilities = P(result, "agentCapabilities");
+        var sessions = P(capabilities, "sessionCapabilities");
+        if (sessions.ValueKind != JsonValueKind.Object) sessions = P(capabilities, "session_capabilities");
+        acpLoadSession = P(capabilities, "loadSession").ValueKind == JsonValueKind.True ||
+            P(capabilities, "load_session").ValueKind == JsonValueKind.True ||
+            P(sessions, "load").ValueKind == JsonValueKind.Object;
+        acpSessionList = P(sessions, "list").ValueKind == JsonValueKind.Object;
+        acpSessionClose = P(sessions, "close").ValueKind == JsonValueKind.Object;
+        var prompts = P(capabilities, "promptCapabilities");
+        acpImages = P(prompts, "image").ValueKind == JsonValueKind.True;
+        acpEmbeddedContext = P(prompts, "embeddedContext").ValueKind == JsonValueKind.True;
         ReadAcpCommands(P(P(result, "_meta"), "availableCommands"));
         return result;
     }
@@ -63,13 +75,14 @@ internal sealed partial class AiAgentSession
         var requestedModel = modelId; var requestedEffort = reasoningEffort;
         var loading = threadId.Length > 0;
         if (loading && !acpLoadSession) throw new AiOperationException("RESUME_UNAVAILABLE");
+        var profile = TermLink.Ai.AcpAgentProfiles.Find(agent.Id);
         var parameters = new Dictionary<string, object> { ["cwd"] = directory, ["mcpServers"] = Array.Empty<object>() };
-        if (agent.Id == "grok") parameters["_meta"] = new { yoloMode = permissionMode == "full-access", autoMode = false };
+        if (profile?.SupportsGrokMeta == true) parameters["_meta"] = new { yoloMode = permissionMode == "full-access", autoMode = false };
         if (loading) parameters["sessionId"] = threadId;
         JsonElement response;
         acpLoading = loading;
         try { response = await RpcAsync(loading ? "session/load" : "session/new", parameters); }
-        finally { acpLoading = false; }
+        finally { lock (sync) { acpLoading = false; acpTools.Clear(); } }
         if (!loading) threadId = S(response, "sessionId");
         if (!ValidOption(threadId, 512)) throw new AiOperationException("AGENT_PROTOCOL_INCOMPATIBLE");
         lock (sync) {
@@ -78,15 +91,43 @@ internal sealed partial class AiAgentSession
             if (defaultModelId.Length == 0) defaultModelId = modelId.Length > 0 ? modelId : modelOptions.FirstOrDefault(m => m.IsDefault)?.ModelId ?? "";
             if (modelId.Length == 0) modelId = defaultModelId;
         }
-        if (requestedModel.Length > 0 && requestedModel != modelId) await SetAcpOptionAsync("model", requestedModel);
+        if (requestedModel.Length > 0 && requestedModel != modelId) await SetAcpOptionAsync(acpModelConfigId, requestedModel, "model");
         if (requestedEffort.Length > 0 && requestedEffort != reasoningEffort) {
             if (!ReasoningFor(modelId).Options.Any(e => e.Value == requestedEffort)) throw new AiOperationException("INVALID_REASONING_EFFORT");
-            await SetAcpOptionAsync("reasoning_effort", requestedEffort);
+            await SetAcpOptionAsync(acpEffortConfigId, requestedEffort, "effort");
         }
     }
 
+    private static IEnumerable<JsonElement> FlattenAcpSelectOptions(JsonElement values)
+    {
+        if (values.ValueKind != JsonValueKind.Array) yield break;
+        var yielded = 0;
+        foreach (var entry in values.EnumerateArray()) {
+            if (yielded >= 200) yield break;
+            var nested = P(entry, "options");
+            if (nested.ValueKind == JsonValueKind.Array) {
+                foreach (var child in nested.EnumerateArray()) {
+                    if (yielded >= 200) yield break;
+                    yielded++;
+                    yield return child;
+                }
+            } else {
+                yielded++;
+                yield return entry;
+            }
+        }
+    }
+
+    private static bool IsSafeDefaultAcpMode(string modeId) =>
+        modeId.ToLowerInvariant() is "ask" or "default" or "plan" or "read-only" or "readonly" or "sandbox";
+
+    private bool UsesLaunchTimeAcpPermissions(TermLink.Ai.AcpAgentProfile profile) =>
+        profile?.SupportsGrokMeta == true || (agent.Id == "agy" && permissionMode is "sandbox" or "full-access");
+
     private void ReadAcpConfiguration(JsonElement response)
     {
+        var profile = TermLink.Ai.AcpAgentProfiles.Find(agent.Id);
+        var launchPermissionsOnly = UsesLaunchTimeAcpPermissions(profile);
         var models = P(response, "models");
         if (P(models, "availableModels").ValueKind == JsonValueKind.Array) {
             var listed = ParseAcpModels(models).Models;
@@ -96,39 +137,114 @@ internal sealed partial class AiAgentSession
                 ? m with { Reasoning = old.Reasoning } : m).ToArray();
         }
         if (ValidOption(S(models, "currentModelId"), 200)) modelId = S(models, "currentModelId");
+
         var options = P(response, "configOptions");
-        if (options.ValueKind != JsonValueKind.Array) return;
-        acpModelConfig = false; acpEffortConfig = false;
-        foreach (var option in options.EnumerateArray().Take(40)) {
-            var id = S(option, "id"); var current = S(option, "currentValue");
-            if (id == "model" && S(option, "type") == "select") {
-                acpModelConfig = true;
-                if (ValidOption(current, 200)) modelId = current;
+        if (options.ValueKind == JsonValueKind.Array) {
+            var hadLegacyModes = acpLegacyModes;
+            var previousModes = acpModes;
+            acpModelConfig = false; acpEffortConfig = false; acpModeConfig = false;
+            acpModelConfigId = "model"; acpEffortConfigId = "reasoning_effort"; acpModeConfigId = "mode";
+            acpModes = Array.Empty<PermissionOption>();
+            foreach (var option in options.EnumerateArray().Take(40)) {
+                var id = S(option, "id"); var category = S(option, "category"); var current = S(option, "currentValue");
+                if (S(option, "type") != "select" || !ValidOption(id, 100)) continue;
+                if (category == "model" || id == "model") {
+                    acpModelConfig = true; acpModelConfigId = id;
+                    if (ValidOption(current, 200)) modelId = current;
+                    var rawChoices = FlattenAcpSelectOptions(P(option, "options")).ToArray();
+                    if (rawChoices.Length > 0) {
+                        var parsed = new List<ModelOption>(); var seen = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var choice in rawChoices) {
+                            var val = S(choice, "value"); if (!ValidOption(val, 200) || !seen.Add(val)) continue;
+                            var label = S(choice, "name");
+                            var previous = modelOptions.FirstOrDefault(old => old.ModelId == val);
+                            parsed.Add(new(val, ValidOption(label, 200) ? label : val, IsDefault: val == current,
+                                Reasoning: previous?.Reasoning ?? UnknownReasoning()));
+                            if (parsed.Count >= 200) break;
+                        }
+                        if (parsed.Count > 0) modelOptions = parsed.ToArray();
+                    }
+                }
+            }
+            foreach (var option in options.EnumerateArray().Take(40)) {
+                var id = S(option, "id"); var category = S(option, "category");
+                if (S(option, "type") != "select" || !ValidOption(id, 100)) continue;
+                if (category == "thought_level" || id is "reasoning_effort" or "thought_level" or "thinking_level" or "effort") {
+                    var choices = FlattenAcpSelectOptions(P(option, "options")).ToArray();
+                    var efforts = choices.Select(e => new EffortOption(S(e, "value"), Clip(S(e, "description").Length > 0 ? S(e, "description") : S(e, "name"), 300)))
+                        .Where(e => ValidOption(e.Value)).DistinctBy(e => e.Value).Take(20).ToArray();
+                    var current = S(option, "currentValue");
+                    if (efforts.Length == 0 || !efforts.Any(e => e.Value == current)) continue;
+                    acpEffortConfig = true; acpEffortConfigId = id; reasoningEffort = current;
+                    acpReasoning = new("available", efforts, "");
+                    if (modelOptions.Any(m => m.ModelId == modelId)) {
+                        modelOptions = modelOptions.Select(m => m.ModelId == modelId ? m with { Reasoning = new("available", efforts,
+                            efforts.Any(e => e.Value == m.Reasoning?.DefaultValue) ? m.Reasoning.DefaultValue : "") } : m).ToArray();
+                    } else if (modelId.Length > 0) {
+                        modelOptions = modelOptions.Append(new(modelId, modelId, IsDefault: true, Reasoning: new("available", efforts, ""))).ToArray();
+                    }
+                } else if (!launchPermissionsOnly && (category == "mode" || id == "mode")) {
+                    var choices = FlattenAcpSelectOptions(P(option, "options")).ToArray();
+                    var modes = choices.Select(m => {
+                        var val = S(m, "value"); var label = S(m, "name"); var desc = Clip(S(m, "description"), 300);
+                        return new PermissionOption(val, ValidOption(label, 80) ? label : val, desc.Length > 0 ? desc : "由 Agent 原生 ACP 模式控制。", !IsSafeDefaultAcpMode(val));
+                    }).Where(m => ValidOption(m.Id, 80)).DistinctBy(m => m.Id).Take(16).ToArray();
+                    var current = S(option, "currentValue");
+                    if (modes.Length > 0 && modes.Any(m => m.Id == current)) {
+                        acpModeConfig = true; acpLegacyModes = false; acpModeConfigId = id; acpModes = modes; permissionMode = current;
+                    }
+                }
+            }
+            // Preserve legacy modes across config_option_update notifications that only update model/effort.
+            if (!acpModeConfig && hadLegacyModes && previousModes.Length > 0) acpModes = previousModes;
+            if (!acpEffortConfig) { reasoningEffort = ""; acpReasoning = UnknownReasoning(); }
+        }
+
+        // Standard ACP legacy modes fallback when configOptions does not advertise a mode selector.
+        var modesObject = P(response, "modes");
+        if (!acpModeConfig && !launchPermissionsOnly && modesObject.ValueKind == JsonValueKind.Object) {
+            var availableModes = P(modesObject, "availableModes");
+            var currentMode = S(modesObject, "currentModeId");
+            if (availableModes.ValueKind == JsonValueKind.Array && ValidOption(currentMode, 80)) {
+                var parsed = availableModes.EnumerateArray().Take(16).Select(m => {
+                    var id = S(m, "id"); var label = S(m, "name"); var desc = Clip(S(m, "description"), 300);
+                    return new PermissionOption(id, ValidOption(label, 80) ? label : id, desc.Length > 0 ? desc : "由 Agent 原生 ACP 模式控制。", !IsSafeDefaultAcpMode(id));
+                }).Where(m => ValidOption(m.Id, 80)).DistinctBy(m => m.Id).ToArray();
+                if (parsed.Length > 0 && parsed.Any(m => m.Id == currentMode)) {
+                    acpLegacyModes = true; acpModes = parsed; permissionMode = currentMode;
+                }
             }
         }
-        foreach (var option in options.EnumerateArray().Take(40)) {
-            if (S(option, "id") != "reasoning_effort" || S(option, "type") != "select") continue;
-            var values = P(option, "options"); if (values.ValueKind != JsonValueKind.Array) continue;
-            var efforts = values.EnumerateArray().Select(e => new EffortOption(S(e, "value"), Clip(S(e, "description"), 300)))
-                .Where(e => ValidOption(e.Value)).DistinctBy(e => e.Value).Take(20).ToArray();
-            var current = S(option, "currentValue");
-            if (efforts.Length == 0 || !efforts.Any(e => e.Value == current)) continue;
-            acpEffortConfig = true; reasoningEffort = current;
-            modelOptions = modelOptions.Select(m => m.ModelId == modelId ? m with { Reasoning = new("available", efforts,
-                efforts.Any(e => e.Value == m.Reasoning?.DefaultValue) ? m.Reasoning.DefaultValue : "") } : m).ToArray();
-        }
-        if (!acpEffortConfig) reasoningEffort = "";
     }
 
-    private async Task SetAcpOptionAsync(string configId, string value)
+    private async Task SetAcpOptionAsync(string configId, string value, string kind)
     {
-        if (!(configId == "model" ? acpModelConfig : acpEffortConfig)) throw new AiOperationException("CONFIGURE_UNSUPPORTED");
+        bool enabled; string activeThread;
+        lock (sync) {
+            enabled = kind switch { "model" => acpModelConfig, "effort" => acpEffortConfig, "mode" => acpModeConfig, _ => false };
+            activeThread = threadId;
+        }
+        if (!enabled) throw new AiOperationException("CONFIGURE_UNSUPPORTED");
         try {
-            var result = await RpcAsync("session/set_config_option", new { sessionId = threadId, configId, value });
+            var result = await RpcAsync("session/set_config_option", new { sessionId = activeThread, configId, value });
             lock (sync) {
                 ReadAcpConfiguration(result);
-                if ((configId == "model" ? modelId : reasoningEffort) != value) throw new AiOperationException("SETTINGS_OUTCOME_UNKNOWN");
+                var actual = kind switch { "model" => modelId, "effort" => reasoningEffort, "mode" => permissionMode, _ => "" };
+                if (actual != value) throw new AiOperationException("SETTINGS_OUTCOME_UNKNOWN");
             }
+        } catch (AiOperationException e) when (e.Code is "AGENT_TIMEOUT" or "SETTINGS_OUTCOME_UNKNOWN") {
+            Fail("SETTINGS_OUTCOME_UNKNOWN"); throw;
+        }
+    }
+
+    private async Task SetAcpLegacyModeAsync(string modeId)
+    {
+        bool enabled; string activeThread;
+        lock (sync) { enabled = acpLegacyModes; activeThread = threadId; }
+        if (!enabled) throw new AiOperationException("PERMISSION_REQUIRES_NEW_SESSION");
+        try {
+            await RpcAsync("session/set_mode", new { sessionId = activeThread, modeId });
+            lock (sync) { permissionMode = modeId; }
         } catch (AiOperationException e) when (e.Code is "AGENT_TIMEOUT" or "SETTINGS_OUTCOME_UNKNOWN") {
             Fail("SETTINGS_OUTCOME_UNKNOWN"); throw;
         }
@@ -136,20 +252,57 @@ internal sealed partial class AiAgentSession
 
     private async Task ConfigureAcpAsync(AiSessionManager.Request request)
     {
-        if (request.PermissionMode != permissionMode) throw new AiOperationException("PERMISSION_REQUIRES_NEW_SESSION");
+        string curPerm, curModel, curDefault, curEffort, modelCfgId, effortCfgId, modeCfgId;
+        bool hasModeCfg, hasLegacyModes;
+        PermissionOption[] curModes;
+        ReasoningOptions curReasoning;
+        lock (sync) {
+            curPerm = permissionMode; curModel = modelId; curDefault = defaultModelId; curEffort = reasoningEffort;
+            hasModeCfg = acpModeConfig; hasLegacyModes = acpLegacyModes; curModes = acpModes;
+            modelCfgId = acpModelConfigId; effortCfgId = acpEffortConfigId; modeCfgId = acpModeConfigId;
+            curReasoning = ReasoningFor(curModel);
+        }
+        var modeChanged = request.PermissionMode != curPerm;
+        if (modeChanged) {
+            if (!hasModeCfg && !hasLegacyModes) throw new AiOperationException("PERMISSION_REQUIRES_NEW_SESSION");
+            var targetMode = curModes.FirstOrDefault(m => m.Id == request.PermissionMode) ?? throw new AiOperationException("INVALID_PERMISSION_MODE");
+            if (targetMode.RequiresConfirmation && request.ConfirmedPermissionMode != targetMode.Id) throw new AiOperationException("PERMISSION_CONFIRMATION_REQUIRED");
+        }
         if (request.ModelId == null || request.ProviderId != "" || request.ModelId.Length > 200 || request.ModelId.Any(char.IsControl)) throw new AiOperationException("INVALID_MODEL");
-        var nextModel = request.ModelId.Length > 0 ? request.ModelId : defaultModelId;
-        if (nextModel.Length == 0) throw new AiOperationException("DEFAULT_MODEL_UNAVAILABLE");
+        var nextModel = request.ModelId.Length > 0 ? request.ModelId : (modeChanged && curDefault.Length == 0 ? curModel : curDefault);
+        var modelChanged = nextModel != curModel;
         var effort = request.ReasoningEffort;
         if (effort != null && (effort.Length > 100 || effort.Any(char.IsControl))) throw new AiOperationException("INVALID_REASONING_EFFORT");
-        if (nextModel != modelId && !string.IsNullOrEmpty(effort)) throw new AiOperationException("ONE_SETTING_AT_A_TIME");
-        if (nextModel != modelId) await SetAcpOptionAsync("model", nextModel);
+        var effortChanged = effort != null && effort != curEffort;
+        if (modeChanged && (modelChanged || effortChanged)) throw new AiOperationException("ONE_SETTING_AT_A_TIME");
+        if (modeChanged) {
+            if (hasModeCfg) await SetAcpOptionAsync(modeCfgId, request.PermissionMode, "mode");
+            else await SetAcpLegacyModeAsync(request.PermissionMode);
+            lock (sync) { settingsVersion++; settingsNotice = ""; SaveArchive(); }
+            return;
+        }
+        if (modelChanged && nextModel.Length == 0 || request.ModelId.Length == 0 && curModel.Length > 0 && curDefault.Length == 0)
+            throw new AiOperationException("DEFAULT_MODEL_UNAVAILABLE");
+        if (modelChanged && effortChanged) throw new AiOperationException("ONE_SETTING_AT_A_TIME");
+        if (modelChanged) await SetAcpOptionAsync(modelCfgId, nextModel, "model");
         else if (effort != null) {
-            effort = effort.Length > 0 ? effort : ReasoningFor(modelId).DefaultValue;
-            if (!ReasoningFor(modelId).Options.Any(e => e.Value == effort)) throw new AiOperationException("INVALID_REASONING_EFFORT");
-            if (effort != reasoningEffort) await SetAcpOptionAsync("reasoning_effort", effort);
+            effort = effort.Length > 0 ? effort : curReasoning.DefaultValue;
+            if (!curReasoning.Options.Any(e => e.Value == effort)) throw new AiOperationException("INVALID_REASONING_EFFORT");
+            if (effort != curEffort) await SetAcpOptionAsync(effortCfgId, effort, "effort");
         }
         lock (sync) { settingsVersion++; settingsNotice = ""; SaveArchive(); }
+    }
+
+    private async Task CloseAcpSessionAsync()
+    {
+        string activeThread; bool canClose;
+        lock (sync) { activeThread = threadId; canClose = acpSessionClose && !disposed && activeThread.Length > 0; }
+        if (canClose) {
+            var closeTask = RpcAsync("session/close", new { sessionId = activeThread });
+            _ = closeTask.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+            try { await closeTask.WaitAsync(TimeSpan.FromSeconds(2)); }
+            catch { /* Best-effort graceful close before process teardown. */ }
+        }
     }
 
     private async Task SendAcpPromptAsync(string text, Attachment[] attachments)
@@ -244,18 +397,43 @@ internal sealed partial class AiAgentSession
         }
         if (method != "session/update") return;
         lock (sync) {
+            if (kind == "config_option_update") { ReadAcpConfiguration(update); settingsVersion++; SaveArchive(); return; }
+            if (kind == "current_mode_update") {
+                var nextMode = S(update, "currentModeId");
+                if (ValidOption(nextMode, 80) && acpModes.Any(m => m.Id == nextMode)) { permissionMode = nextMode; settingsVersion++; SaveArchive(); }
+                return;
+            }
+            if (kind == "usage_update") {
+                var used = P(update, "used"); var size = P(update, "size");
+                if (used.ValueKind == JsonValueKind.Number && used.TryGetInt64(out var usedTokens) && usedTokens >= 0) {
+                    long? contextWindow = size.ValueKind == JsonValueKind.Number && size.TryGetInt64(out var win) && win > 0 ? win : null;
+                    usage = JsonSerializer.SerializeToElement(new { total = new { inputTokens = usedTokens }, modelContextWindow = contextWindow });
+                }
+                return;
+            }
+            if (kind == "available_commands_update") { CaptureAgentCapabilities(update); ReadAcpCommands(P(update, "availableCommands")); return; }
             if (acpLoading) {
-                if (importNative && agent.Id == "opencode" && (kind is "user_message_chunk" or "agent_message_chunk")) {
-                    var content = P(update, "content");
-                    if (S(content, "type") == "text" && S(content, "text").Length > 0) {
-                        if (kind != acpChunkKind) { acpChunkKind = kind; acpChunkId = "acp/native/" + ++acpChunkIndex; }
-                        Put(acpChunkId, kind == "user_message_chunk" ? "user" : "assistant", S(content, "text"), append: true, status: "completed");
+                if (importNative) {
+                    if (kind is "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk") {
+                        var content = P(update, "content");
+                        if (S(content, "type") == "text" && S(content, "text").Length > 0) {
+                            if (kind != acpChunkKind) { acpChunkKind = kind; acpChunkId = "acp/native/" + ++acpChunkIndex; }
+                            var role = kind == "user_message_chunk" ? "user" : "assistant";
+                            var msgKind = kind == "agent_thought_chunk" ? "reasoning" : "text";
+                            Put(acpChunkId, role, S(content, "text"), append: true, kind: msgKind, status: "completed");
+                        }
+                    } else if (kind is "tool_call" or "tool_call_update") {
+                        acpChunkKind = "";
+                        var toolId = S(update, "toolCallId");
+                        if (ValidOption(toolId, 512) && (acpTools.Contains(toolId) || acpTools.Count < 256)) {
+                            acpTools.Add(toolId);
+                            var replayStatus = S(update, "status");
+                            PutTool("acp/native/tool/" + toolId, update, "acp", replayStatus.Length > 0 ? replayStatus : (kind == "tool_call" ? "completed" : ""));
+                        }
                     }
                 }
                 return;
             }
-            if (kind == "config_option_update") { ReadAcpConfiguration(update); settingsVersion++; SaveArchive(); return; }
-            if (kind == "available_commands_update") { CaptureAgentCapabilities(update); ReadAcpCommands(P(update, "availableCommands")); return; }
             if (acpPromptId.Length == 0 || state != "running") return;
             if (kind is "agent_message_chunk" or "agent_thought_chunk") {
                 var content = P(update, "content"); if (S(content, "type") != "text") return;

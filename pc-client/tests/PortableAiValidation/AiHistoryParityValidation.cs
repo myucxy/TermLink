@@ -253,10 +253,21 @@ internal static class AiHistoryParityValidation
 
     private static void CapabilityBoundaries()
     {
-        var openCode = new AiAgentInstallation("opencode", "OpenCode", "fixture", "", "1", "acp", "available");
-        Require(AiAgentSession.SupportsNativeHistory(openCode), "OpenCode native session/list + session/load support was disabled");
+        foreach (var id in new[] { "opencode", "agy", "gemini", "copilot", "qwen", "kimi", "cursor", "kiro" }) {
+            var agent = new AiAgentInstallation(id, id, "fixture", "", "1", "acp", "available");
+            Require(AiAgentSession.SupportsNativeHistory(agent), id + " native session/list + session/load support was disabled");
+        }
         foreach (var (id, protocol) in new[] { ("grok", "acp"), ("zcode", "zcode") })
             Require(!AiAgentSession.SupportsNativeHistory(new(id, id, "fixture", "", "1", protocol, "available")), "Unavailable native history was advertised for " + id);
+        var agyProfile = TermLink.Ai.AcpAgentProfiles.Find("agy")!;
+        Require(TermLink.Ai.AcpAgentProfiles.IsValidSessionId(agyProfile, Guid.NewGuid().ToString("D")), "Antigravity UUID session ID rejected");
+        Require(!TermLink.Ai.AcpAgentProfiles.IsValidSessionId(agyProfile, "not-a-uuid"), "Non-UUID Antigravity session ID accepted");
+        var geminiProfile = TermLink.Ai.AcpAgentProfiles.Find("gemini")!;
+        Require(TermLink.Ai.AcpAgentProfiles.IsValidSessionId(geminiProfile, "conv_123:abc"), "Opaque ACP session ID rejected");
+        Require(!TermLink.Ai.AcpAgentProfiles.IsValidSessionId(geminiProfile, "../escape"), "Path-traversal ACP session ID accepted");
+        Require(AiAgentSession.SupportsNativeHistory(new("zcode", "ZCode", "fixture", "", "0.18.3", "zcode", "available")), "ZCode 0.18.3 native history was disabled");
+        Require(AiAgentSession.ValidZcodeSessionId("sess_0ef7a216-5acd-4da2-af64-1a4f76d2ad31"), "Valid ZCode session ID rejected");
+        Require(!AiAgentSession.ValidZcodeSessionId("../escape"), "Path-traversal ZCode session ID accepted");
     }
 
     private static (string Path, string Id) Transcript(string root)

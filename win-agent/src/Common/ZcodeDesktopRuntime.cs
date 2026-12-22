@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -18,9 +19,12 @@ public static class ZcodeDesktopRuntime
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Applications", "ZCode.app"),
         };
         foreach (var app in candidates) {
-            var agent = new AiAgentInstallation("zcode", "ZCode", Path.Combine(app, "Contents", "Resources", "glm", "zcode.cjs"),
-                Path.Combine(app, "Contents", "MacOS", "ZCode"), "", "zcode", "missing");
-            if (!File.Exists(agent.Path) || !File.Exists(agent.RuntimePath)) continue;
+            var script = Path.Combine(app, "Contents", "Resources", "glm", "zcode.cjs");
+            if (!File.Exists(script)) continue;
+            // Never launch Contents/MacOS/ZCode (Electron desktop binary) during macOS detection.
+            var node = FindExternalMacNode();
+            var agent = new AiAgentInstallation("zcode", "ZCode", script, node ?? "", "", "zcode", "missing");
+            if (string.IsNullOrEmpty(node)) return agent with { Status = "runtime_missing" };
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
             try {
@@ -33,6 +37,38 @@ public static class ZcodeDesktopRuntime
                 System.ComponentModel.Win32Exception or OperationCanceledException) { return agent with { Status = "probe_failed" }; }
         }
         return new("zcode", "ZCode", "", "", "", "zcode", "missing");
+    }
+
+    private static string FindExternalMacNode()
+    {
+        var dirs = new List<string>();
+        foreach (var entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            if (Path.IsPathFullyQualified(entry)) dirs.Add(entry);
+        dirs.AddRange(new[] { "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin" });
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (Path.IsPathFullyQualified(home)) {
+            var nvm = Path.Combine(home, ".nvm", "versions", "node");
+            if (Directory.Exists(nvm)) {
+                try {
+                    foreach (var versionDir in Directory.EnumerateDirectories(nvm).OrderByDescending(d => d, StringComparer.Ordinal).Take(16))
+                        dirs.Add(Path.Combine(versionDir, "bin"));
+                } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        foreach (var dir in dirs.Distinct(StringComparer.Ordinal)) {
+            foreach (var name in new[] { "node", "nodejs" }) {
+                var full = Path.Combine(dir, name);
+                if (!File.Exists(full) || full.Contains(".app/", StringComparison.OrdinalIgnoreCase)) continue;
+                try {
+                    if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()) {
+                        var mode = File.GetUnixFileMode(full);
+                        if ((mode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0) continue;
+                    }
+                    return Path.GetFullPath(full);
+                } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        return null;
     }
 
     internal static void Configure(ProcessStartInfo start, AiAgentInstallation agent, string[] arguments)

@@ -189,7 +189,7 @@
       <Grid x:Name="NoticeOverlay"
             Grid.Row="1"
             Panel.ZIndex="10"
-            Width="520"
+            MaxWidth="380"
             Margin="28,0,28,26"
             HorizontalAlignment="Right"
             VerticalAlignment="Bottom"
@@ -200,19 +200,19 @@
               <TextBlock Text="{Binding NoticeTitle}" FontWeight="SemiBold" />
               <TextBlock Text="{Binding NoticeDetail}" Classes="muted" TextWrapping="Wrap" IsVisible="{Binding !!NoticeDetail}" />
             </StackPanel>
-            <Button Grid.Column="1" Classes="ghost" Content="×" Command="{Binding DismissNoticeCommand}" AutomationProperties.Name="关闭通知" />
+            <Button Grid.Column="1" Classes="ghost" Content="×" Command="{Binding DismissNoticeCommand}" AutomationProperties.Name="{x:Static text:PresentationText.DismissNotice}" />
           </Grid>
         </Border>
         <Border Classes="notice success" IsVisible="{Binding IsSuccessNotice}">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
             <StackPanel><TextBlock Text="{Binding NoticeTitle}" FontWeight="SemiBold" /><TextBlock Text="{Binding NoticeDetail}" TextWrapping="Wrap" /></StackPanel>
-            <Button Grid.Column="1" Classes="ghost" Content="×" Command="{Binding DismissNoticeCommand}" AutomationProperties.Name="关闭通知" />
+            <Button Grid.Column="1" Classes="ghost" Content="×" Command="{Binding DismissNoticeCommand}" AutomationProperties.Name="{x:Static text:PresentationText.DismissNotice}" />
           </Grid>
         </Border>
         <Border Classes="notice warning" IsVisible="{Binding IsWarningNotice}">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
             <StackPanel><TextBlock Text="{Binding NoticeTitle}" FontWeight="SemiBold" /><TextBlock Text="{Binding NoticeDetail}" TextWrapping="Wrap" /></StackPanel>
-            <Button Grid.Column="1" Classes="ghost" Content="×" Command="{Binding DismissNoticeCommand}" AutomationProperties.Name="关闭通知" />
+            <Button Grid.Column="1" Classes="ghost" Content="×" Command="{Binding DismissNoticeCommand}" AutomationProperties.Name="{x:Static text:PresentationText.DismissNotice}" />
           </Grid>
         </Border>
         <Border Classes="notice error" IsVisible="{Binding IsErrorNotice}">
@@ -222,7 +222,7 @@
               <TextBlock Text="{Binding NoticeDetail}" TextWrapping="Wrap" />
               <TextBlock Text="{Binding NoticeCode}" Classes="mono" FontSize="11" Margin="0,5,0,0" Opacity="0.75" />
             </StackPanel>
-            <Button Grid.Column="1" Classes="ghost" Content="×" Command="{Binding DismissNoticeCommand}" AutomationProperties.Name="关闭通知" />
+            <Button Grid.Column="1" Classes="ghost" Content="×" Command="{Binding DismissNoticeCommand}" AutomationProperties.Name="{x:Static text:PresentationText.DismissNotice}" />
           </Grid>
         </Border>
       </Grid>
@@ -306,20 +306,23 @@
 
           <TextBlock Grid.Row="1" Text="{Binding Sessions.AiStatus}" IsVisible="{Binding !!Sessions.AiStatus}"
                      Classes="muted" FontSize="12" TextWrapping="Wrap" Margin="0,0,4,6" />
-          <ScrollViewer Grid.Row="2" Grid.ColumnSpan="2" MaxHeight="156" IsVisible="{Binding Sessions.HasAiSessions}"
+          <ScrollViewer Grid.Row="2" Grid.ColumnSpan="2" MaxHeight="220" IsVisible="{Binding Sessions.HasAiSessions}"
                         HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Visible" AllowAutoHide="False" Margin="0,0,0,8">
             <ItemsControl ItemsSource="{Binding Sessions.VisibleAiSessions}">
               <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="contracts:AiSessionSummary">
                   <Border Classes="card compact" Margin="0,0,4,8">
-                    <Grid ColumnDefinitions="3*,2*,168" ColumnSpacing="12">
+                    <Grid ColumnDefinitions="3*,2*,148" ColumnSpacing="12">
                       <StackPanel Spacing="3" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Title}" ToolTip.Tip="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                         <TextBlock Text="{Binding Directory}" ToolTip.Tip="{Binding Directory}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
                       </StackPanel>
                       <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Agent}" ToolTip.Tip="{Binding Agent}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding State}" ToolTip.Tip="{Binding State}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                          <Border Classes="status-dot online" VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding State}" ToolTip.Tip="{Binding State}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
                       </StackPanel>
                       <Button Grid.Column="2" Classes="subtle" Content="{x:Static text:PresentationText.OpenDirectory}" HorizontalAlignment="Right" VerticalAlignment="Center"
                               Command="{Binding $parent[Window].DataContext.OpenSessionDirectoryCommand}" CommandParameter="{Binding Directory}" />
@@ -392,8 +395,8 @@
         </Grid>
 
         <Grid x:Name="SettingsPageRoot" IsVisible="{Binding IsSettingsPageSelected}" RowDefinitions="Auto,*" MaxWidth="{DynamicResource TermLinkContentMaxWidth}" HorizontalAlignment="Stretch">
-          <StackPanel Margin="0,0,0,14">
-            <WrapPanel>
+          <ScrollViewer Margin="0,0,0,14" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+            <StackPanel Orientation="Horizontal" Spacing="2">
               <Button Classes="section-nav" Classes.selected="{Binding IsGeneralSettingsSelected}" Content="{x:Static text:PresentationText.General}" Command="{Binding SelectSettingsSectionCommand}" CommandParameter="general" />
               <Button Classes="section-nav" Classes.selected="{Binding IsAccountSettingsSelected}" Content="{x:Static text:PresentationText.Account}" Command="{Binding SelectSettingsSectionCommand}" CommandParameter="account" />
               <Button Classes="section-nav" Classes.selected="{Binding IsAgentsSettingsSelected}" Content="AI Agent" Command="{Binding SelectSettingsSectionCommand}" CommandParameter="agents" />
@@ -402,8 +405,8 @@
               <Button Classes="section-nav" Classes.selected="{Binding IsIntegrationSettingsSelected}" Content="{x:Static text:PresentationText.Integration}" Command="{Binding SelectSettingsSectionCommand}" CommandParameter="integration" />
               <Button Classes="section-nav" Classes.selected="{Binding IsDiagnosticsSettingsSelected}" Content="{x:Static text:PresentationText.Diagnostics}" Command="{Binding SelectSettingsSectionCommand}" CommandParameter="diagnostics" />
               <Button Classes="section-nav" Classes.selected="{Binding IsAboutSettingsSelected}" Content="{x:Static text:PresentationText.About}" Command="{Binding SelectSettingsSectionCommand}" CommandParameter="about" />
-            </WrapPanel>
-          </StackPanel>
+            </StackPanel>
+          </ScrollViewer>
 
           <ScrollViewer x:Name="SettingsContentScroll" Grid.Row="1" HorizontalScrollBarVisibility="Disabled" AllowAutoHide="False">
             <Grid x:Name="SettingsContentRoot" Margin="0,0,16,0">
@@ -526,54 +529,70 @@
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
-                <StackPanel Spacing="4">
-                  <TextBlock Text="AI Agent · 安装、协议、授权与远程接入" Classes="section-title" TextWrapping="Wrap" />
-                  <TextBlock Text="{Binding Settings.AgentDetectionStatus}" IsVisible="{Binding !Settings.AiAgents.Count}" Classes="muted" TextWrapping="Wrap" />
-                </StackPanel>
-                <ItemsControl ItemsSource="{Binding Settings.AiAgents}">
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="contracts:AiAgentCapability">
-                      <Border Classes="card" Margin="0,0,0,8">
-                        <StackPanel Spacing="4">
-                          <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                          <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding ProtocolSummary}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding DetectionSummary}" IsVisible="{Binding HasDetectionIssue}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding AuthenticationSummary}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding RemoteSummary}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding Path}" Classes="muted" TextWrapping="Wrap" FontSize="12" />
-                          <Button Content="{x:Static text:PresentationText.AgentSetupHelp}" AutomationProperties.Name="{Binding Name}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenAgentHelpCommand}" CommandParameter="{Binding Id}" />
-                        </StackPanel>
-                      </Border>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                <Border Classes="card compact">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
+                    <StackPanel Spacing="4" VerticalAlignment="Center">
+                      <TextBlock Text="AI Agent · 安装、协议、授权与远程接入" Classes="section-title" TextWrapping="Wrap" />
+                      <TextBlock Text="{Binding Settings.AgentDetectionStatus}" Classes="muted" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Classes="subtle" Content="前往 AI Agent 管理" VerticalAlignment="Center"
+                            Command="{Binding SelectSettingsSectionCommand}" CommandParameter="agents" />
+                  </Grid>
+                </Border>
               </StackPanel>
-              <Grid x:Name="AgentsSettingsRoot" IsVisible="{Binding IsAgentsSettingsSelected}" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8">
-                <Grid ColumnDefinitions="*,Auto">
-                  <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-                    <TextBlock Text="AI Agent" FontWeight="SemiBold" />
-                    <TextBlock Text="{x:Static text:PresentationText.DetectingAgents}" IsVisible="{Binding DetectAiAgentsCommand.IsRunning}" />
+              <Grid x:Name="AgentsSettingsRoot" IsVisible="{Binding IsAgentsSettingsSelected}" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="10">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <TextBlock Text="AI Agent" Classes="section-title" VerticalAlignment="Center" />
+                    <TextBlock Text="{x:Static text:PresentationText.DetectingAgents}" Classes="muted" VerticalAlignment="Center" IsVisible="{Binding DetectAiAgentsCommand.IsRunning}" />
                   </StackPanel>
-                  <Button Grid.Column="1" Content="{x:Static text:PresentationText.DetectAgain}" Command="{Binding DetectAiAgentsCommand}" />
+                  <Button Grid.Column="1" Classes="primary" Content="{x:Static text:PresentationText.DetectAgain}" Command="{Binding DetectAiAgentsCommand}" />
                 </Grid>
                 <StackPanel Grid.Row="1" Spacing="4">
                   <TextBlock Text="{Binding AiDetectionDetail}" TextWrapping="Wrap" />
                   <TextBlock Text="{Binding Settings.AgentDetectionStatus}" Classes="muted" TextWrapping="Wrap" />
                 </StackPanel>
-                <ItemsControl Grid.Row="2" ItemsSource="{Binding Settings.AiAgents}">
+                <Grid Grid.Row="2" ColumnDefinitions="Auto,*" ColumnSpacing="10" IsVisible="{Binding Settings.HasAiAgents}">
+                  <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                    <Button Classes="section-nav" Classes.selected="{Binding Settings.IsAllAiAgentsFilter}" Content="{Binding Settings.AllAiAgentsFilterText}" Command="{Binding SelectAiAgentFilterCommand}" CommandParameter="all" />
+                    <Button Classes="section-nav" Classes.selected="{Binding Settings.IsReadyAiAgentsFilter}" Content="{Binding Settings.ReadyAiAgentsFilterText}" Command="{Binding SelectAiAgentFilterCommand}" CommandParameter="ready" />
+                    <Button Classes="section-nav" Classes.selected="{Binding Settings.IsMissingAiAgentsFilter}" Content="{Binding Settings.MissingAiAgentsFilterText}" Command="{Binding SelectAiAgentFilterCommand}" CommandParameter="missing" />
+                  </StackPanel>
+                  <TextBox Grid.Column="1" Text="{Binding Settings.AiAgentSearch, Mode=TwoWay}" PlaceholderText="按名称、协议（codex / claude / zcode / acp）或状态筛选…" AutomationProperties.Name="筛选 AI Agent" />
+                </Grid>
+                <Border Grid.Row="3" Classes="card compact" IsVisible="{Binding Settings.HasNoFilteredAiAgents}">
+                  <TextBlock Text="当前筛选条件下没有匹配的 AI Agent。" Classes="muted" />
+                </Border>
+                <ItemsControl Grid.Row="4" ItemsSource="{Binding Settings.VisibleAiAgents}">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <WrapPanel Orientation="Horizontal" />
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="contracts:AiAgentCapability">
-                      <Border Classes="card compact" Margin="0,0,0,8">
-                        <StackPanel Spacing="4">
-                          <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                          <TextBlock Text="{Binding Detail}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding ProtocolSummary}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding DetectionSummary}" IsVisible="{Binding HasDetectionIssue}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding AuthenticationSummary}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding RemoteSummary}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding Path}" Classes="muted" TextWrapping="Wrap" FontSize="12" />
-                          <Button Content="{x:Static text:PresentationText.AgentSetupHelp}" AutomationProperties.Name="{Binding Name}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenAgentHelpCommand}" CommandParameter="{Binding Id}" />
+                      <Border Classes="card compact" Width="274" Margin="0,0,10,10" VerticalAlignment="Top">
+                        <StackPanel Spacing="6">
+                          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                            <Border Classes="agent-badge">
+                              <TextBlock Text="{Binding BrandInitial}" FontSize="11" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <TextBlock Grid.Column="1" Text="{Binding Name}" ToolTip.Tip="{Binding Name}" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                            <Border Grid.Column="2" Classes="status-pill" Classes.positive="{Binding IsReady}" Classes.warning="{Binding IsWarningStatus}" VerticalAlignment="Center">
+                              <TextBlock Text="{Binding StatusBadgeText}" FontSize="11" FontWeight="SemiBold" />
+                            </Border>
+                          </Grid>
+                          <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                          <TextBlock Text="{Binding ProtocolSummary}" FontSize="12" TextWrapping="Wrap" />
+                          <Expander Header="路径与授权详情" Padding="0,6,0,0" HorizontalAlignment="Stretch">
+                            <StackPanel Spacing="4">
+                              <TextBlock Text="{Binding DetectionSummary}" IsVisible="{Binding HasDetectionIssue}" Foreground="{DynamicResource TermLinkWarningBrush}" FontSize="12" TextWrapping="Wrap" />
+                              <TextBlock Text="{Binding AuthenticationSummary}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                              <TextBlock Text="{Binding RemoteSummary}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                              <TextBlock Text="{Binding Path}" IsVisible="{Binding HasPath}" Classes="muted mono" FontSize="11" TextWrapping="Wrap" />
+                            </StackPanel>
+                          </Expander>
+                          <Button Classes="subtle" Content="{x:Static text:PresentationText.AgentSetupHelp}" AutomationProperties.Name="{Binding Name}" HorizontalAlignment="Left" Command="{Binding $parent[Window].DataContext.OpenAgentHelpCommand}" CommandParameter="{Binding Id}" />
                         </StackPanel>
                       </Border>
                     </DataTemplate>
@@ -621,8 +640,8 @@
                   <Grid ColumnDefinitions="*,Auto" ColumnSpacing="18">
                     <StackPanel><TextBlock Classes="section-title" Text="Windows Terminal" /><TextBlock Text="{x:Static text:PresentationText.TerminalIntegrationDetail}" Classes="muted" /></StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                      <Button x:Name="ConfigureTerminalIntegrationButton" Classes="subtle" Content="{x:Static text:PresentationText.Configure}" AutomationProperties.Name="配置 Windows Terminal 集成" Command="{Binding OpenTerminalIntegrationSettingsCommand}" />
-                      <Button Classes="subtle" Content="{x:Static text:PresentationText.RepairTerminal}" AutomationProperties.Name="修复 Windows Terminal 集成" Command="{Binding RepairTerminalIntegrationCommand}" />
+                      <Button x:Name="ConfigureTerminalIntegrationButton" Classes="subtle" Content="{x:Static text:PresentationText.Configure}" AutomationProperties.Name="{x:Static text:PresentationText.ConfigureTerminalIntegration}" Command="{Binding OpenTerminalIntegrationSettingsCommand}" />
+                      <Button Classes="subtle" Content="{x:Static text:PresentationText.RepairTerminal}" AutomationProperties.Name="{x:Static text:PresentationText.RepairTerminalIntegration}" Command="{Binding RepairTerminalIntegrationCommand}" />
                     </StackPanel>
                   </Grid>
                 </Border>
@@ -700,12 +719,12 @@
       </Grid>
     </Grid>
 
-    <Border x:Name="TerminalDiagnosticOverlay" KeyboardNavigation.TabNavigation="Cycle" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding TerminalDiagnosticVisible}" ZIndex="106">
+    <Border x:Name="TerminalDiagnosticOverlay" AutomationProperties.Name="{x:Static text:PresentationText.TerminalProtocolDiagnostic}" KeyboardNavigation.TabNavigation="Cycle" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding TerminalDiagnosticVisible}" ZIndex="106">
       <Border Classes="card" MaxWidth="700" Margin="24" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="18">
         <StackPanel Spacing="10">
           <TextBlock Text="{x:Static text:PresentationText.TerminalProtocolDiagnostic}" FontSize="18" FontWeight="SemiBold" />
           <TextBlock Text="{x:Static text:PresentationText.TerminalProtocolDiagnosticContext}" TextWrapping="Wrap" Classes="muted" />
-          <TextBox x:Name="TerminalDiagnosticTextBox" Text="{Binding TerminalDiagnosticText, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="380" />
+          <TextBox x:Name="TerminalDiagnosticTextBox" AutomationProperties.Name="{x:Static text:PresentationText.TerminalProtocolDiagnostic}" Text="{Binding TerminalDiagnosticText, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="380" />
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
             <Button Content="{x:Static text:PresentationText.CopyTerminalDiagnostic}" Click="CopyTerminalDiagnostic" />
             <Button x:Name="CloseTerminalDiagnosticButton" Content="{x:Static text:PresentationText.CloseTerminalDiagnostic}" Command="{Binding CloseTerminalDiagnosticCommand}" />
@@ -714,7 +733,7 @@
       </Border>
     </Border>
 
-    <Border x:Name="ConfirmationOverlay" KeyboardNavigation.TabNavigation="Cycle" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding ConfirmationVisible}" ZIndex="100">
+    <Border x:Name="ConfirmationOverlay" AutomationProperties.Name="{Binding ConfirmationTitle}" KeyboardNavigation.TabNavigation="Cycle" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding ConfirmationVisible}" ZIndex="100">
       <Border Classes="card" Width="460" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24">
         <StackPanel Spacing="16">
           <StackPanel Spacing="6">
@@ -736,13 +755,13 @@
             <TextBlock Text="{x:Static text:PresentationText.DownloadingUpdate}" FontSize="20" FontWeight="SemiBold" />
             <TextBlock Text="{Binding UpdateProgressText}" Classes="muted" />
           </StackPanel>
-          <ProgressBar Minimum="0" Maximum="100" Value="{Binding UpdateProgressPercent}" Height="8" AutomationProperties.Name="更新下载进度" />
+          <ProgressBar x:Name="UpdateProgressBar" Focusable="{Binding IsInstallingUpdate}" Minimum="0" Maximum="100" Value="{Binding UpdateProgressPercent}" Height="8" AutomationProperties.Name="更新下载进度" />
           <Button x:Name="CancelUpdateDownloadButton" Classes="subtle" Content="{x:Static text:PresentationText.Cancel}" IsVisible="{Binding !IsInstallingUpdate}" Command="{Binding CancelUpdateDownloadCommand}" HorizontalAlignment="Right" />
         </StackPanel>
       </Border>
     </Border>
 
-    <Border x:Name="TerminalIntegrationEditor" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding Settings.TerminalIntegrationEditorOpen}" ZIndex="95">
+    <Border x:Name="TerminalIntegrationEditor" KeyboardNavigation.TabNavigation="Cycle" AutomationProperties.Name="{x:Static text:PresentationText.TerminalIntegrationOptions}" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding Settings.TerminalIntegrationEditorOpen}" ZIndex="95">
       <Border Classes="card" Width="560" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24">
         <StackPanel Spacing="16">
           <StackPanel Spacing="6">
@@ -750,27 +769,27 @@
             <TextBlock Text="{x:Static text:PresentationText.TerminalIntegrationOptionsDetail}" Classes="muted" TextWrapping="Wrap" />
             <TextBlock Text="{x:Static text:PresentationText.PackageManagedTerminalIntegration}" Classes="muted" TextWrapping="Wrap" IsVisible="{Binding !Settings.CanConfigureTerminalIntegration}" />
           </StackPanel>
-          <CheckBox x:Name="TerminalAddNoLogoCheckBox" IsChecked="{Binding Settings.TerminalAddNoLogo}" IsEnabled="{Binding Settings.CanConfigureTerminalIntegration}" AutomationProperties.Name="添加 -NoLogo">
+          <CheckBox x:Name="TerminalAddNoLogoCheckBox" IsChecked="{Binding Settings.TerminalAddNoLogo}" IsEnabled="{Binding Settings.CanConfigureTerminalIntegration}" AutomationProperties.Name="{x:Static text:PresentationText.AddNoLogo}">
             <StackPanel>
               <TextBlock Text="{x:Static text:PresentationText.AddNoLogo}" FontWeight="SemiBold" />
               <TextBlock Text="{x:Static text:PresentationText.AddNoLogoDetail}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
             </StackPanel>
           </CheckBox>
-          <CheckBox x:Name="TerminalAddNoProfileCheckBox" IsChecked="{Binding Settings.TerminalAddNoProfile}" IsEnabled="{Binding Settings.CanConfigureTerminalIntegration}" AutomationProperties.Name="添加 -NoProfile">
+          <CheckBox x:Name="TerminalAddNoProfileCheckBox" IsChecked="{Binding Settings.TerminalAddNoProfile}" IsEnabled="{Binding Settings.CanConfigureTerminalIntegration}" AutomationProperties.Name="{x:Static text:PresentationText.AddNoProfile}">
             <StackPanel>
               <TextBlock Text="{x:Static text:PresentationText.AddNoProfile}" FontWeight="SemiBold" />
               <TextBlock Text="{x:Static text:PresentationText.AddNoProfileDetail}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
             </StackPanel>
           </CheckBox>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-            <Button Classes="subtle" Content="{x:Static text:PresentationText.Cancel}" Command="{Binding CancelTerminalIntegrationSettingsCommand}" />
+            <Button x:Name="CancelTerminalIntegrationButton" Classes="subtle" Content="{x:Static text:PresentationText.Cancel}" Command="{Binding CancelTerminalIntegrationSettingsCommand}" />
             <Button x:Name="SaveTerminalIntegrationButton" Classes="primary" Content="{x:Static text:PresentationText.Save}" Command="{Binding SaveTerminalIntegrationSettingsCommand}" IsEnabled="{Binding Settings.CanConfigureTerminalIntegration}" />
           </StackPanel>
         </StackPanel>
       </Border>
     </Border>
 
-    <Border KeyboardNavigation.TabNavigation="Cycle" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding Settings.CommandEditorOpen}" ZIndex="90">
+    <Border AutomationProperties.Name="{Binding Settings.CommandEditorTitle}" KeyboardNavigation.TabNavigation="Cycle" Grid.ColumnSpan="2" Background="{DynamicResource TermLinkScrimBrush}" IsVisible="{Binding Settings.CommandEditorOpen}" ZIndex="90">
       <Border Classes="card" Width="580" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Margin="24">
         <ScrollViewer HorizontalScrollBarVisibility="Disabled">
           <StackPanel Spacing="14">
@@ -779,9 +798,9 @@
               <TextBlock Text="{Binding NoticeTitle}" Foreground="{DynamicResource TermLinkDangerBrush}" FontWeight="SemiBold" TextWrapping="Wrap" />
               <TextBlock Text="{Binding NoticeDetail}" Classes="muted" TextWrapping="Wrap" />
             </StackPanel>
-            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandDisplayName}" /><TextBox x:Name="NewCommandName" Text="{Binding Settings.NewCommandName}" AutomationProperties.Name="命令显示名称" /></StackPanel>
-            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandExecutable}" /><TextBox Text="{Binding Settings.NewExecutable}" AutomationProperties.Name="命令可执行文件" /></StackPanel>
-            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandArguments}" /><TextBox Text="{Binding Settings.NewArguments}" AutomationProperties.Name="命令参数" /></StackPanel>
+            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandDisplayName}" /><TextBox x:Name="NewCommandName" Text="{Binding Settings.NewCommandName}" AutomationProperties.Name="{x:Static text:PresentationText.CommandDisplayName}" /></StackPanel>
+            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandExecutable}" /><TextBox Text="{Binding Settings.NewExecutable}" AutomationProperties.Name="{x:Static text:PresentationText.CommandExecutable}" /></StackPanel>
+            <StackPanel Spacing="5"><TextBlock Text="{x:Static text:PresentationText.CommandArguments}" /><TextBox Text="{Binding Settings.NewArguments}" AutomationProperties.Name="{x:Static text:PresentationText.CommandArguments}" /></StackPanel>
             <TextBlock Text="{Binding CommandArgumentsHelp}" IsVisible="{Binding UsesPosixCommandArguments}" TextWrapping="Wrap" Classes="muted" />
             <CheckBox x:Name="NewCommandEnabledToggle" Content="{x:Static text:PresentationText.CommandEnabled}" IsChecked="{Binding Settings.NewCommandEnabled}" IsVisible="{Binding UsesPosixCommandArguments}" />
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">

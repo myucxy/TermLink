@@ -13,22 +13,38 @@ using TermLink.Platform.Unix;
 namespace TermLink.Agent.AI;
 
 /// <summary>
-/// Discovers public Claude Code, OpenCode and Grok Build CLIs. An available
-/// protocol is not verified authentication: each account must configure/login
-/// in its own runtime. No credentials or user configuration are imported.
+/// Discovers public Claude Code and official ACP CLIs (OpenCode, Grok Build,
+/// Antigravity, Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI, Cursor Agent,
+/// Kiro CLI). An available protocol is not verified authentication: each account
+/// uses an isolated runtime directory (OS keychain sign-in scope still applies
+/// where the CLI relies on native OS credential stores).
 /// </summary>
 internal sealed class PortableAdditionalAiDiscovery
 {
-    // Documented directory contracts, checked 2026-11-11:
+    // Documented directory contracts:
     // https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts
     // https://platform.claude.com/docs/en/manage-claude/wif-reference#configuration-directory
     // https://github.com/anomalyco/opencode/blob/dev/packages/util/src/global-roots.ts
     // https://docs.x.ai/build/settings/reference#paths-and-auth
-    private static readonly (string Id, string Name, string Protocol)[] Agents =
+    // https://antigravity.google/docs/cli/reference (--gemini-dir / --app-data-dir)
+    // https://geminicli.com/docs/get-started/installation/ (GEMINI_CLI_HOME)
+    // https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli (XDG)
+    // https://github.com/QwenLM/qwen-code (XDG)
+    // https://github.com/MoonshotAI/kimi-cli (KIMI_CODE_HOME / KIMI_HOME)
+    // https://cursor.com/docs/cli/overview (XDG)
+    // https://kiro.dev/docs/cli/ (KIRO_HOME / KIRO_AGENT_CONFIG_DIR / KIRO_RUNTIME_DIR)
+    private static readonly (string Id, string Name, string Protocol, string Executable)[] Agents =
     {
-        ("claude", "Claude Code", "claude"),
-        ("opencode", "OpenCode", "acp"),
-        ("grok", "Grok Build", "acp"),
+        ("claude", "Claude Code", "claude", "claude"),
+        ("opencode", "OpenCode", "acp", "opencode"),
+        ("grok", "Grok Build", "acp", "grok"),
+        ("agy", "Antigravity", "acp", "agy"),
+        ("gemini", "Gemini CLI", "acp", "gemini"),
+        ("copilot", "GitHub Copilot", "acp", "copilot"),
+        ("qwen", "Qwen Code", "acp", "qwen"),
+        ("kimi", "Kimi CLI", "acp", "kimi"),
+        ("cursor", "Cursor Agent", "acp", "cursor-agent"),
+        ("kiro", "Kiro CLI", "acp", "kiro-cli"),
     };
     private static readonly HashSet<string> ProcessEnvironment = new(StringComparer.Ordinal)
     {
@@ -53,24 +69,39 @@ internal sealed class PortableAdditionalAiDiscovery
     internal async Task<AiAgentInstallation[]> DiscoverAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        return await Task.WhenAll(Agents.Select(agent => DiscoverAsync(agent.Id, agent.Name, agent.Protocol, token)))
+        return await Task.WhenAll(Agents.Select(agent => DiscoverAsync(agent.Id, agent.Name, agent.Protocol, agent.Executable, token)))
             .ConfigureAwait(false);
     }
 
-    private async Task<AiAgentInstallation> DiscoverAsync(string id, string name, string protocol, CancellationToken token)
+    private async Task<AiAgentInstallation> DiscoverAsync(string id, string name, string protocol, string executableName, CancellationToken token)
     {
         var candidate = new AiAgentInstallation(id, name, "", "", "", protocol, "missing", "native");
         if (!supportedPlatform) return candidate;
         var runtime = Path.Combine(accountDirectory, id + "-runtime");
-        var configuration = id == "opencode" ? Path.Combine(runtime, "config", "opencode") : runtime;
-        var data = id == "opencode" ? Path.Combine(runtime, "data", "opencode") : runtime;
+        var configuration = id switch
+        {
+            "opencode" => Path.Combine(runtime, "config", "opencode"),
+            "gemini" => Path.Combine(runtime, ".gemini"),
+            "copilot" => Path.Combine(runtime, "config", "copilot"),
+            "qwen" => Path.Combine(runtime, "config", "qwen"),
+            "cursor" => Path.Combine(runtime, "config", "cursor"),
+            _ => runtime,
+        };
+        var data = id switch
+        {
+            "opencode" => Path.Combine(runtime, "data", "opencode"),
+            "copilot" => Path.Combine(runtime, "data", "copilot"),
+            "qwen" => Path.Combine(runtime, "data", "qwen"),
+            "cursor" => Path.Combine(runtime, "data", "cursor"),
+            _ => runtime,
+        };
         candidate = candidate with { ConfigurationDataDirectory = configuration, SessionDataDirectory = data };
         try
         {
             // One provider per discovery gives probes the same isolated environment
             // as the later launcher, without inspecting another provider's files.
             var local = new PosixAiAgentDiscovery(
-                executableLookup: executable => executable == id || executable is "node" or "nodejs" or "bun" ? find(executable) : null,
+                executableLookup: executable => executable == executableName || executable is "node" or "nodejs" or "bun" ? find(executable) : null,
                 desktopApplicationExists: _ => false,
                 configureStartInfo: start => Configure(start, id, runtime));
             var capability = (await local.DiscoverAsync(token).ConfigureAwait(false)).Single(agent => agent.Id == id);
@@ -135,6 +166,9 @@ internal sealed class PortableAdditionalAiDiscovery
                 start.Environment["ANTHROPIC_CONFIG_DIR"] = PrivateDirectory(Path.Combine(runtime, "anthropic"));
                 break;
             case "opencode":
+            case "copilot":
+            case "qwen":
+            case "cursor":
                 foreach (var (variable, child) in new[]
                 {
                     ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
@@ -142,7 +176,7 @@ internal sealed class PortableAdditionalAiDiscovery
                 })
                 {
                     var directory = PrivateDirectory(Path.Combine(runtime, child));
-                    PrivateDirectory(Path.Combine(directory, "opencode"));
+                    PrivateDirectory(Path.Combine(directory, id));
                     start.Environment[variable] = directory;
                 }
                 break;
@@ -156,6 +190,31 @@ internal sealed class PortableAdditionalAiDiscovery
                 foreach (var product in new[] { "CURSOR", "CLAUDE" })
                     foreach (var kind in new[] { "SKILLS", "RULES", "AGENTS", "MCPS", "HOOKS" })
                         start.Environment["GROK_" + product + "_" + kind + "_ENABLED"] = "false";
+                break;
+            case "agy":
+                // Antigravity CLI isolates trajectories/settings/logs via --gemini-dir
+                // and --app-data-dir passed by AcpAgentProfiles.LaunchArguments.
+                PrivateDirectory(Path.Combine(runtime, "antigravity-cli"));
+                foreach (var (variable, child) in new[]
+                {
+                    ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
+                    ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"),
+                })
+                    start.Environment[variable] = PrivateDirectory(Path.Combine(runtime, child));
+                break;
+            case "gemini":
+                PrivateDirectory(Path.Combine(runtime, ".gemini"));
+                start.Environment["GEMINI_CLI_HOME"] = runtime;
+                break;
+            case "kimi":
+                start.Environment["KIMI_CODE_HOME"] = runtime;
+                start.Environment["KIMI_HOME"] = runtime;
+                start.Environment["KIMI_DISABLE_TELEMETRY"] = "1";
+                break;
+            case "kiro":
+                start.Environment["KIRO_HOME"] = runtime;
+                start.Environment["KIRO_AGENT_CONFIG_DIR"] = PrivateDirectory(Path.Combine(runtime, "agents"));
+                start.Environment["KIRO_RUNTIME_DIR"] = PrivateDirectory(Path.Combine(runtime, "runtime"));
                 break;
         }
     }
