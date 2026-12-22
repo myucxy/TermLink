@@ -10,75 +10,178 @@
   <script src="/assets/theme-init.js?v=01b-v11"></script>
   <link rel="stylesheet" href="/assets/site.css?v=step-up-v2">
   <link rel="stylesheet" href="/assets/admin.css?v=01b-v17">
-  <link rel="stylesheet" href="/assets/portal-dashboard.css?v=workspace-v3">
-  <script src="/assets/theme.js?v=theme-sync-v1" defer></script>
+  <link rel="stylesheet" href="/assets/portal-dashboard.css?v=workspace-v9">
+  <script src="/assets/theme.js?v=workspace-enrollment-v1" defer></script>
+  {{if .BrowserEnrollment}}<script type="module" src="/assets/workspace.mjs?v=7"></script>{{end}}
 </head>
-<body class="admin-body portal-body">
+<body class="admin-body portal-body workspace-body">
   <header class="site-header workspace-header">
-    <a class="brand" href="/" aria-label="TermLink 首页">
-      <img class="brand-mark" src="/assets/termlink-app-icon.svg" alt="">
-      <strong>TermLink</strong>
-    </a>
+    <div class="workspace-header-start">
+      <button class="button button-quiet workspace-drawer-toggle" type="button" data-workspace-drawer-toggle aria-controls="workspace-drawer" aria-expanded="true" aria-label="展开或收起侧边导航">侧边栏</button>
+      <a class="brand" href="/" aria-label="TermLink 首页">
+        <img class="brand-mark" src="/assets/termlink-app-icon.svg" alt="">
+        <strong>TermLink</strong>
+      </a>
+      <span id="workspace-tab-count" class="portal-state workspace-tab-badge" hidden>0 个活动标签</span>
+    </div>
     <div class="site-header-actions">
       <button class="button button-quiet theme-toggle" type="button" data-theme-toggle aria-label="切换主题">主题</button>
       <a class="button button-quiet" href="/account">个人中心</a>
     </div>
   </header>
-  <main class="workspace-main portal-user-content">
-    <header class="admin-topbar">
-      <div>
-        <h1>工作台</h1>
-        <p class="portal-muted">浏览器远程操作正在开发。</p>
-      </div>
-      <a class="button button-quiet" href="/app/">刷新状态</a>
-    </header>
 
-    <section class="portal-card" aria-labelledby="workspace-computers">
-      <div class="portal-card-heading"><h2 id="workspace-computers">电脑</h2></div>
-      {{if .PCs}}
-      <div class="portal-table-wrap" role="region" aria-labelledby="workspace-computers" tabindex="0">
-        <table class="portal-table">
-          <thead><tr><th scope="col">名称</th><th scope="col">平台</th><th scope="col">连接状态</th><th scope="col">远程访问</th></tr></thead>
-          <tbody>
-            {{range .PCs}}
-            <tr>
-              <td><strong>{{.Name}}</strong></td>
-              <td>{{.Platform}} {{.Architecture}}</td>
-              <td>{{if .Online}}<span class="portal-state state-ACTIVE">在线</span>{{else}}<span class="portal-state">离线</span>{{end}}</td>
-              <td>{{if not .AgentAuthorized}}不可用{{else if .RemoteRoutingEnabled}}已开启{{else}}已关闭{{end}}</td>
-            </tr>
-            {{end}}
-          </tbody>
-        </table>
-      </div>
-      {{else}}<div class="portal-empty-state">当前账号还没有已登记的电脑。请在电脑上启动 TermLink Agent 并登录同一账号。</div>{{end}}
-    </section>
+  <main class="workspace-main portal-user-content workspace-shell" data-terminal-enabled="{{.BrowserTerminal}}" data-relay-enabled="{{.BrowserRelay}}" data-drawer-open="true">
+    <div class="workspace-drawer-backdrop" data-workspace-drawer-backdrop hidden></div>
 
-    <section class="portal-card" aria-labelledby="workspace-sessions">
-      <div class="portal-card-heading"><h2 id="workspace-sessions">最近的终端会话</h2></div>
-      {{if .Sessions}}
-      <div class="portal-table-wrap" role="region" aria-labelledby="workspace-sessions" tabindex="0">
-        <table class="portal-table">
-          <thead><tr><th scope="col">电脑</th><th scope="col">会话</th><th scope="col">状态</th><th scope="col">创建时间</th></tr></thead>
-          <tbody>
-            {{range .Sessions}}
-            <tr>
-              <td><strong>{{.PCName}}</strong></td>
-              <td>{{shortID .ID}}</td>
-              <td>
-                {{if eq .State "RUNNING"}}
-                  {{if .Online}}<span class="portal-state state-ACTIVE">运行中</span>{{else}}<span class="portal-state state-WARNING">状态待同步</span>{{end}}
-                {{else if eq .State "EXITED"}}<span class="portal-state">已结束</span>
-                {{else if eq .State "INTERRUPTED"}}<span class="portal-state state-WARNING">已中断</span>
-                {{else}}<span class="portal-state">{{.State}}</span>{{end}}
-              </td>
-              <td>{{formatTime .CreatedAt}}</td>
-            </tr>
-            {{end}}
-          </tbody>
-        </table>
+    <aside id="workspace-drawer" class="workspace-drawer" aria-label="主机与会话导航">
+      <div class="workspace-drawer-head">
+        <button type="button" class="workspace-drawer-nav-item is-active" data-workspace-nav-overview>
+          <span class="workspace-drawer-nav-title">工作台总览</span>
+          <span class="portal-muted" id="workspace-drawer-device-pill">{{if .BrowserEnrollment}}检查浏览器设备…{{else}}只读概览{{end}}</span>
+        </button>
       </div>
-      {{else}}<div class="portal-empty-state">当前账号还没有终端会话。</div>{{end}}
+
+      <div class="workspace-drawer-section">
+        <div class="workspace-drawer-section-head">
+          <h2>我的电脑</h2>
+          <span class="portal-muted">{{len .PCs}}</span>
+        </div>
+        {{if .PCs}}
+        <div class="workspace-drawer-hosts" data-workspace-drawer-hosts>
+          {{range .PCs}}
+          <section class="workspace-drawer-host" data-drawer-host="{{.ID}}" data-computer="{{.Name}}" data-online="{{.Online}}">
+            <div class="workspace-drawer-host-row">
+              <div class="workspace-drawer-host-meta">
+                <span class="workspace-status-dot{{if .Online}} is-live{{end}}" aria-hidden="true"></span>
+                <strong class="workspace-drawer-host-name">{{.Name}}</strong>
+              </div>
+              <span class="workspace-drawer-host-platform">{{.Platform}}</span>
+            </div>
+            {{if and $.BrowserRelay .Online .AgentAuthorized .RemoteRoutingEnabled}}
+            <div class="workspace-drawer-host-actions">
+              <button type="button" class="button button-quiet workspace-mini-btn" data-drawer-host-sessions="{{.ID}}" data-computer="{{.Name}}" disabled aria-expanded="false">终端会话</button>
+              <button type="button" class="button button-primary workspace-mini-btn" data-workspace-ai="{{.ID}}" data-computer="{{.Name}}" disabled>AI 工作区</button>
+            </div>
+            <div class="workspace-drawer-sessions" data-drawer-host-list="{{.ID}}" hidden>
+              <div class="workspace-drawer-sessions-toolbar">
+                <span class="portal-muted" data-drawer-host-status role="status"></span>
+                <div class="workspace-drawer-sessions-btns">
+                  <button type="button" class="button button-quiet workspace-mini-btn" data-drawer-host-refresh>刷新</button>
+                  <button type="button" class="button button-quiet workspace-mini-btn" data-drawer-host-cleanup hidden>清理历史</button>
+                </div>
+              </div>
+              <div class="workspace-drawer-session-items" data-drawer-host-items></div>
+            </div>
+            {{else}}
+            <p class="workspace-drawer-host-hint">{{if not .Online}}主机离线{{else if not .AgentAuthorized}}Agent 未授权{{else if not .RemoteRoutingEnabled}}远程访问未开启{{else}}未启用中继{{end}}</p>
+            {{end}}
+          </section>
+          {{end}}
+        </div>
+        {{else}}
+        <p class="portal-muted workspace-drawer-empty">暂无已登记电脑。</p>
+        {{end}}
+      </div>
+
+      <div class="workspace-drawer-footer">
+        <a class="button button-quiet workspace-mini-btn" href="/account?section=devices">设备授权</a>
+        <a class="button button-quiet workspace-mini-btn" href="/app/">重新同步</a>
+      </div>
+    </aside>
+
+    <section class="workspace-stage" aria-label="多会话标签工作区">
+      <div class="workspace-tabbar-wrap">
+        <div id="workspace-tabbar" class="workspace-tabbar" role="tablist" aria-label="已打开的会话标签">
+          <button type="button" class="workspace-tab is-active" role="tab" id="tab-overview" data-tab-id="overview" aria-selected="true" aria-controls="panel-overview">
+            <span class="workspace-tab-icon" aria-hidden="true">⊞</span>
+            <span class="workspace-tab-label">总览</span>
+          </button>
+        </div>
+        <div class="workspace-tabbar-actions">
+          <button type="button" class="button button-quiet workspace-mini-btn" data-workspace-close-all-tabs hidden>关闭全部会话</button>
+        </div>
+      </div>
+
+      <div id="workspace-panels" class="workspace-panels">
+        <section id="panel-overview" class="workspace-panel workspace-panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-tab-panel="overview">
+          <header class="admin-topbar">
+            <div>
+              <h1>工作台</h1>
+              <p class="portal-muted">在左侧展开主机终端或打开多个 AI 工作区标签，支持多会话并行切换与端到端加密控制。</p>
+            </div>
+            <a class="button button-quiet" href="/app/">刷新状态</a>
+          </header>
+
+          {{if .BrowserEnrollment}}
+          <section class="portal-card" aria-labelledby="workspace-device-title">
+            <div class="portal-card-heading"><h2 id="workspace-device-title">浏览器设备</h2></div>
+            <p class="portal-muted">密钥保存在本浏览器。仅在你信任的设备上登记，可在个人中心撤销。</p>
+            <form id="workspace-device" method="post" action="/app/device/register" data-account="{{.AccountID}}" data-async-sensitive-action>
+              <input name="csrf" type="hidden" value="{{.CSRF}}">
+              <button class="button button-primary" type="submit" disabled>登记此浏览器</button>
+              <a class="button button-quiet" href="/account?section=devices">管理设备</a>
+            </form>
+            <p id="workspace-device-status" class="portal-muted" role="status">正在检查浏览器设备。</p>
+          </section>
+          {{end}}
+
+          <section class="portal-card" aria-labelledby="workspace-computers">
+            <div class="portal-card-heading"><h2 id="workspace-computers">电脑</h2></div>
+            {{if .PCs}}
+            <div class="portal-table-wrap" role="region" aria-labelledby="workspace-computers" tabindex="0">
+              <table class="portal-table">
+                <thead><tr><th scope="col">名称</th><th scope="col">平台</th><th scope="col">连接状态</th><th scope="col">远程访问</th>{{if .BrowserRelay}}<th scope="col">会话</th>{{end}}</tr></thead>
+                <tbody>
+                  {{range .PCs}}
+                  <tr>
+                    <td><strong>{{.Name}}</strong></td>
+                    <td>{{.Platform}} {{.Architecture}}</td>
+                    <td>{{if .Online}}<span class="portal-state state-ACTIVE">在线</span>{{else}}<span class="portal-state">离线</span>{{end}}</td>
+                    <td>{{if not .AgentAuthorized}}不可用{{else if .RemoteRoutingEnabled}}已开启{{else}}已关闭{{end}}</td>
+                    {{if $.BrowserRelay}}<td>{{if and .Online .AgentAuthorized .RemoteRoutingEnabled}}<div class="workspace-pc-actions"><button type="button" class="button button-quiet" data-workspace-catalog="{{.ID}}" data-computer="{{.Name}}" disabled>查看会话</button><button type="button" class="button button-primary" data-workspace-ai="{{.ID}}" data-computer="{{.Name}}" disabled>AI 工作区</button></div>{{else}}—{{end}}</td>{{end}}
+                  </tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </div>
+            {{else}}<div class="portal-empty-state">当前账号还没有已登记的电脑。请在电脑上启动 TermLink Agent 并登录同一账号。</div>{{end}}
+          </section>
+
+          <section class="portal-card" aria-labelledby="workspace-sessions">
+            <div class="portal-card-heading"><h2 id="workspace-sessions">终端会话</h2></div>
+            {{if .Sessions}}
+            <div class="portal-table-wrap" role="region" aria-labelledby="workspace-sessions" tabindex="0">
+              <table class="portal-table">
+                <thead><tr><th scope="col">电脑</th><th scope="col">会话</th><th scope="col">状态</th><th scope="col">创建时间</th></tr></thead>
+                <tbody>
+                  {{range .Sessions}}
+                  <tr>
+                    <td><strong>{{.PCName}}</strong></td>
+                    <td>{{shortID .ID}}</td>
+                    <td>
+                      {{if eq .State "RUNNING"}}
+                        {{if .Online}}<span class="portal-state state-ACTIVE">运行中</span>{{else}}<span class="portal-state state-WARNING">状态待同步</span>{{end}}
+                      {{else if eq .State "EXITED"}}<span class="portal-state">已结束</span>
+                      {{else if eq .State "INTERRUPTED"}}<span class="portal-state state-WARNING">已中断</span>
+                      {{else}}<span class="portal-state">{{.State}}</span>{{end}}
+                    </td>
+                    <td>{{formatTime .CreatedAt}}</td>
+                  </tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </div>
+            {{else if .HasSessionCursor}}<div class="portal-empty-state">没有更多会话。</div>
+            {{else}}<div class="portal-empty-state">当前账号还没有终端会话。</div>{{end}}
+            {{if or .HasSessionCursor .NextSessionsURL}}
+            <nav aria-label="终端会话分页">
+              {{if .HasSessionCursor}}<a class="button button-quiet" href="/app/#workspace-sessions">返回会话首页</a>{{end}}
+              {{if .NextSessionsURL}}<a class="button button-quiet" rel="next" href="{{.NextSessionsURL}}">下一页</a>{{end}}
+            </nav>
+            {{end}}
+          </section>
+        </section>
+      </div>
     </section>
   </main>
 </body>

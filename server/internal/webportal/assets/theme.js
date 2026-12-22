@@ -281,9 +281,8 @@
   });
 
   const sensitiveForms = [...document.querySelectorAll("form")].filter((form) => {
-    return form.method.toLowerCase() === "post"
-      && form.querySelector('[name="idempotency_key"]')
-      && form.querySelector('[name="reason"]');
+    return form.method.toLowerCase() === "post" && (form.matches("[data-async-sensitive-action]") ||
+      (form.querySelector('[name="idempotency_key"]') && form.querySelector('[name="reason"]')));
   });
   if (sensitiveForms.length > 0 && typeof HTMLDialogElement !== "undefined") {
     const stepUpCopy = isChineseUI ? {
@@ -337,6 +336,10 @@
 
     const submitSensitiveForm = (form) => {
       if (submitting || !form?.isConnected) return;
+      if (form.matches("[data-async-sensitive-action]")) {
+        form.dispatchEvent(new Event("termlink:sensitive-form-verified"));
+        return;
+      }
       submitting = true;
       HTMLFormElement.prototype.submit.call(form);
     };
