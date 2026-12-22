@@ -113,7 +113,7 @@ internal fun RemoteFileBrowserPage(
     } == true
     Column(modifier = modifier.fillMaxSize()) {
         if (onReturnToAi != null) Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(highlightedFile?.substringAfterLast('\\').orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(highlightedFile?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             TextButton(onClick = onReturnToAi) { Text(stringResource(R.string.ai_directory_return)) }
         }
         PrimaryTabRow(

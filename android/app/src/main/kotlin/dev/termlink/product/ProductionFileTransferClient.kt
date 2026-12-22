@@ -130,6 +130,8 @@ internal class ProductionFileTransferClient(
             } ?: false,
         )
         var retryDelay = 250L
+        var consecutiveRetries = 0
+        val maxRetries = 12
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -144,6 +146,8 @@ internal class ProductionFileTransferClient(
                     logStage("welcome", "waiting")
                     awaitWelcome(connection)
                     logStage("welcome", "received")
+                    consecutiveRetries = 0
+                    retryDelay = 250L
                     val result = receiveOnSocket(
                         connection = connection,
                         pairwiseKey = pairwiseKey,
@@ -180,6 +184,12 @@ internal class ProductionFileTransferClient(
                 } finally {
                     connection?.socket?.cancel()
                     connection?.events?.close()
+                }
+                if (++consecutiveRetries > maxRetries) {
+                    throw RemoteFileTransferException(
+                        "File transfer disconnected repeatedly / 文件传输多次中断，请稍后重试。",
+                        retryable = false,
+                    )
                 }
                 delay(retryDelay)
                 retryDelay = (retryDelay * 2).coerceAtMost(15_000L)
@@ -403,7 +413,7 @@ internal class ProductionFileTransferClient(
     }
 
     private fun openSocket(): Connection {
-        val events = Channel<SocketEvent>(capacity = 16)
+        val events = Channel<SocketEvent>(capacity = 64)
         val target = URI(websocketUrl).rawPath
         val proof = DeviceProof.create(identity, localDeviceId.toString(), "GET", target, ByteArray(0))
         val request = Request.Builder()
@@ -416,6 +426,13 @@ internal class ProductionFileTransferClient(
             .header("Sec-WebSocket-Protocol", "termlink.file-transfer.v2")
             .build()
         val socket = httpClient.newWebSocket(request, object : WebSocketListener() {
+            private fun offerOrFail(webSocket: WebSocket, event: SocketEvent) {
+                if (events.trySend(event).isFailure) {
+                    webSocket.cancel()
+                    events.close(IllegalStateException("File transfer receive queue overflowed"))
+                }
+            }
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val hello = buildJsonObject {
                     put("role", "android")
@@ -427,20 +444,25 @@ internal class ProductionFileTransferClient(
                     }
                 }
                 if (!webSocket.send(Json.encodeToString(JsonObject.serializer(), hello))) {
-                    events.trySend(SocketEvent.Failed(IllegalStateException("ClientHello was rejected")))
+                    offerOrFail(webSocket, SocketEvent.Failed(IllegalStateException("ClientHello was rejected")))
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                events.trySend(SocketEvent.Text(text))
+                offerOrFail(webSocket, SocketEvent.Text(text))
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: OkioByteString) {
-                events.trySend(SocketEvent.Binary(bytes.toByteArray()))
+                offerOrFail(webSocket, SocketEvent.Binary(bytes.toByteArray()))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                events.trySend(SocketEvent.Failed(t))
+                val failure = if (response?.code == 401 || response?.code == 403) {
+                    RemoteFileTransferException("File transfer authorization expired / 文件传输授权已过期，请重新下载。", retryable = false, cause = t)
+                } else {
+                    t
+                }
+                events.trySend(SocketEvent.Failed(failure))
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {

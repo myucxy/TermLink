@@ -9,6 +9,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 import java.security.MessageDigest
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -101,10 +102,6 @@ internal class RemoteFileDownloader(
     internal fun cleanupIncompleteDocument(uri: Uri) {
         cleanupIncompleteRemoteDocument(contentResolver, uri)
     }
-
-    internal fun releasePersistedPermission(uri: Uri) {
-        releaseRemoteDocumentPermission(contentResolver, uri)
-    }
 }
 
 /** Deletes an incomplete SAF document, or truncates it when its provider cannot delete. */
@@ -117,12 +114,97 @@ internal fun cleanupIncompleteRemoteDocument(contentResolver: ContentResolver, u
     }
 }
 
-/** A terminal download no longer needs a durable grant; releasing it never deletes the document. */
-internal fun releaseRemoteDocumentPermission(contentResolver: ContentResolver, uri: Uri) {
-    listOf(Intent.FLAG_GRANT_READ_URI_PERMISSION, Intent.FLAG_GRANT_WRITE_URI_PERMISSION).forEach { flag ->
-        runCatching { contentResolver.releasePersistableUriPermission(uri, flag) }
-    }
+internal fun releaseRemoteDocumentWritePermission(contentResolver: ContentResolver, uri: Uri) {
+    runCatching { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
 }
+
+internal fun releaseRemoteDocumentPermission(contentResolver: ContentResolver, uri: Uri) {
+    releaseRemoteDocumentWritePermission(contentResolver, uri)
+    runCatching { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+}
+
+/**
+ * SAF grants belong to the app, not a task. Only downgrade a URI after the durable record
+ * change and after checking both download lists. Never read Compose state on an IO thread.
+ */
+internal class RemoteDocumentGrants(
+    private val resolver: ContentResolver,
+    initialRemote: List<RemoteDownloadRecord>,
+    waitForAiRestore: Boolean = false,
+) {
+    private var remote = initialRemote
+    private var ai: List<RemoteDownloadRecord>? = if (waitForAiRestore) null else emptyList()
+    private val pending = mutableSetOf<String>()
+
+    // Recover a process stop between committing a terminal record and dropping its grant.
+    @Synchronized
+    fun reconcileRestored(records: Collection<RemoteDownloadRecord>) {
+        val targets = records.mapTo(hashSetOf()) { it.targetUri }
+        if (targets.isEmpty()) return
+        runCatching { resolver.persistedUriPermissions.toList() }.getOrDefault(emptyList()).forEach { grant ->
+            if (grant.uri.toString() !in targets) return@forEach
+            if (grant.isWritePermission || references(grant.uri).none()) releaseUnused(grant.uri)
+        }
+    }
+
+    @Synchronized
+    fun replaceRemote(records: List<RemoteDownloadRecord>) {
+        val previous = remote
+        remote = records
+        reconcile(previous, records)
+    }
+
+    @Synchronized
+    fun replaceAi(records: Collection<RemoteDownloadRecord>) {
+        val previous = ai.orEmpty()
+        val current = records.toList()
+        ai = current
+        reconcile(previous, current)
+    }
+
+    private fun reconcile(previous: List<RemoteDownloadRecord>, current: List<RemoteDownloadRecord>) {
+        val byId = current.associateBy { it.id }
+        for (record in previous) {
+            val next = byId[record.id]
+            if (next == null || next.targetUri != record.targetUri || next.documentAccess() != record.documentAccess()) {
+                pending += record.targetUri
+            }
+        }
+        // The encrypted AI list is restored by AiDownloads when the workspace attaches.
+        if (ai == null) return
+        for (target in pending) releaseUnused(Uri.parse(target))
+        pending.clear()
+    }
+
+    @Synchronized
+    fun releaseUnused(uri: Uri) {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return
+        if (ai == null) {
+            pending += uri.toString()
+            return
+        }
+        val access = references(uri).maxOfOrNull { it.documentAccess() } ?: RemoteDocumentAccess.NONE
+        when (access) {
+            RemoteDocumentAccess.READ_WRITE -> Unit
+            RemoteDocumentAccess.READ -> releaseRemoteDocumentWritePermission(resolver, uri)
+            RemoteDocumentAccess.NONE -> releaseRemoteDocumentPermission(resolver, uri)
+        }
+    }
+
+    @Synchronized
+    fun discardIncomplete(uri: Uri, recordId: UUID? = null) {
+        if (ai == null || uri.scheme != ContentResolver.SCHEME_CONTENT) return
+        if (references(uri).any { it.id != recordId || !it.status.isActive }) return
+        cleanupIncompleteRemoteDocument(resolver, uri)
+    }
+
+    private fun references(uri: Uri) = (remote.asSequence() + ai.orEmpty().asSequence())
+        .filter { it.targetUri == uri.toString() && it.documentAccess() != RemoteDocumentAccess.NONE }
+}
+
+internal fun ProductRepository.downloadGrants(resolver: ContentResolver): RemoteDocumentGrants =
+    (this as? ProductionProductRepository)?.documentGrants
+        ?: RemoteDocumentGrants(resolver, snapshot.value.remoteDownloads)
 
 internal suspend fun copyRemoteDownloadAndVerify(
     input: InputStream,

@@ -35,5 +35,5 @@ internal fun sanitizeAiWebState(value: JSONObject, session: AiConversation): JSO
 }
 
 internal fun aiQuestionSchema(p: AiPending): String = JSONArray().apply {
-    p.questions.forEach { q -> put(JSONArray().put(q.id).put(q.text).put(JSONArray(q.options)).put(q.multiSelect)) }
+    p.questions.forEach { q -> put(JSONArray().put(q.id).put(q.text).put(JSONArray(q.options)).put(q.multiSelect).put(q.required)) }
 }.toString()

@@ -130,6 +130,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
@@ -1122,7 +1123,7 @@ internal class ProductionProductRepository(
     private val storedRemoteDownloads = remoteDownloadStore.load()
     private val interruptedRemoteDownloads = storedRemoteDownloads
         .filter { it.status.isActive }
-    private val restoredRemoteDownloads = restoreRemoteDownloadRecords(storedRemoteDownloads).also {
+    private val restoredRemoteDownloads = boundedRemoteDownloads(restoreRemoteDownloadRecords(storedRemoteDownloads)).also {
         remoteDownloadStore.save(it)
     }
     private val fileTransferCache = FileTransferCache(context)
@@ -1259,7 +1260,6 @@ internal class ProductionProductRepository(
     private val deletedSessionIds = ConcurrentHashMap.newKeySet<UUID>()
     private val newlyLaunchedSessionIds = ConcurrentHashMap.newKeySet<UUID>()
     private val remoteDownloadJobs = ConcurrentHashMap<UUID, Job>()
-    private val remoteDownloadStateLock = Any()
     private val liveSessionLock = Any()
     private val accessStateLock = Mutex()
     private val refreshStateLock = Mutex()
@@ -1326,7 +1326,14 @@ internal class ProductionProductRepository(
     @Volatile private var closed = false
     private var directProductE2EBridgeRegistration: Closeable? = null
     private val updateArchitecture = Build.SUPPORTED_ABIS.firstOrNull()?.takeIf { it.isNotBlank() } ?: "universal"
-    private val updateRequestKey = "$PRODUCT_APPSHIP_SLUG|android|$updateArchitecture|stable|${BuildConfig.VERSION_CODE}"
+    private val updates = ProductUpdateRepository(
+        preferences = updatePreferences,
+        http = http,
+        architecture = updateArchitecture,
+        currentBuild = BuildConfig.VERSION_CODE.toLong(),
+        appShipUrl = BuildConfig.TERMLINK_APPSHIP_BASE_URL,
+        explicitOverride = BuildConfig.TERMLINK_APPSHIP_EXPLICIT_OVERRIDE,
+    )
     private val updateDownloader = ProductUpdateDownloader(
         context = context,
         client = http,
@@ -1356,6 +1363,15 @@ internal class ProductionProductRepository(
         ),
     )
     override val snapshot: StateFlow<ProductSnapshot> = mutableSnapshot.asStateFlow()
+    internal val documentGrants = RemoteDocumentGrants(
+        context.contentResolver,
+        storedRemoteDownloads,
+        waitForAiRestore = context.getSharedPreferences("ai-views-${aiAccountKey(snapshot.value)}", Context.MODE_PRIVATE)
+            .contains("downloads"),
+    ).also { grants ->
+        grants.replaceRemote(restoredRemoteDownloads)
+        grants.reconcileRestored(restoredRemoteDownloads)
+    }
     private val catalogRefreshRequests = Channel<Unit>(Channel.CONFLATED)
 
     override fun onAppBackgrounded(elapsedRealtimeMillis: Long) {
@@ -1410,7 +1426,7 @@ internal class ProductionProductRepository(
 
     private val billingStateJob = scope.launch {
         billing.snapshot.collect { state ->
-            mutableSnapshot.value = mutableSnapshot.value.copy(billing = state)
+            mutableSnapshot.update { current -> current.copy(billing = state) }
         }
     }
     private val sessionCatalogPollJob = scope.launch {
@@ -1528,11 +1544,11 @@ internal class ProductionProductRepository(
         check(!closed) { "Repository is closed" }
         val authenticationGeneration = beginAuthenticationTransition()
         check(authenticationLifecycle.runIfCurrent(authenticationGeneration) {
-            mutableSnapshot.value = mutableSnapshot.value.copy(
+            mutableSnapshot.update { current -> current.copy(
                 authenticationState = ProductAuthenticationState.NATIVE_CREDENTIALS,
                 connectionState = ProductConnectionState.CONFIGURED,
                 connectionError = null,
-            )
+            ) }
         }) { "Authentication lifecycle changed" }
         try {
             val configuration = loadOidcConfiguration()
@@ -1547,11 +1563,11 @@ internal class ProductionProductRepository(
             authenticationLifecycle.runIfCurrent(authenticationGeneration, predicate = { !closed }) {
                 publishFailure(error)
                 if (error.interactiveFallbackAvailable) {
-                    mutableSnapshot.value = mutableSnapshot.value.copy(
+                    mutableSnapshot.update { current -> current.copy(
                         authenticationState = ProductAuthenticationState.EMBEDDED_SETUP_REQUIRED,
                         connectionState = ProductConnectionState.ERROR,
                         connectionError = null,
-                    )
+                    ) }
                 }
             }
             throw error
@@ -1567,109 +1583,7 @@ internal class ProductionProductRepository(
 
     override suspend fun checkForUpdate(force: Boolean): ProductUpdateStatus = updateCheckLock.withLock {
         withContext(Dispatchers.IO) {
-            val baseUrl = BuildConfig.TERMLINK_APPSHIP_BASE_URL.trim().trimEnd('/')
-            if (baseUrl.isBlank()) {
-                return@withContext publishUpdateStatus(
-                    ProductUpdateStatus(
-                        decision = ProductUpdateDecision.NOT_CONFIGURED,
-                        message = "Update service is not configured",
-                        checkedAt = Instant.now(),
-                    ),
-                )
-            }
-
-            val cached = cachedUpdateStatus(baseUrl)
-            val lastCheckedAt = updatePreferences.getLong(UPDATE_CHECKED_AT_KEY, 0L)
-            if (
-                !force &&
-                cached != null &&
-                isUpdateCacheFresh(
-                    lastCheckedAt,
-                    System.currentTimeMillis(),
-                    intervalMs = UPDATE_CACHE_INTERVAL_MILLIS,
-                )
-            ) {
-                return@withContext publishCheckedUpdateStatus(
-                    cached.copy(fromCache = true, checkedAt = Instant.now()),
-                    force = false,
-                )
-            }
-
-            val status = try {
-                val checkUrl = AppShipUpdateProtocol.buildCheckUrl(
-                    baseUrl = baseUrl,
-                    slug = PRODUCT_APPSHIP_SLUG,
-                    architecture = updateArchitecture,
-                    channel = UPDATE_CHANNEL,
-                    buildNumber = BuildConfig.VERSION_CODE.toLong(),
-                )
-                val request = Request.Builder()
-                    .url(checkUrl)
-                    .get()
-                    .header("Accept", "application/json")
-                    .header("Cache-Control", "no-cache")
-                    .apply {
-                        // Do not send an ETag from another build/ABI/channel.
-                        // NuanYa only revalidates when the request-key-bound
-                        // cached response is available; otherwise a 304
-                        // cannot be safely interpreted by this client.
-                        if (cached != null) {
-                            updatePreferences.getString(UPDATE_ETAG_KEY, null)?.let { header("If-None-Match", it) }
-                        }
-                    }
-                    .build()
-                http.newCall(request).execute().use { response ->
-                    when (response.code) {
-                        200 -> {
-                            val body = readLimitedText(response.body?.byteStream())
-                            val decision = AppShipUpdateProtocol.parseAndValidate(
-                                body = body,
-                                baseUrl = baseUrl,
-                                expectedSlug = PRODUCT_APPSHIP_SLUG,
-                                expectedChannel = UPDATE_CHANNEL,
-                                expectedArchitecture = updateArchitecture,
-                                currentBuild = BuildConfig.VERSION_CODE.toLong(),
-                            )
-                            saveUpdateCache(body, response.header("ETag"))
-                            decision.copy(fromCache = false, checkedAt = Instant.now())
-                        }
-                        304 -> {
-                            val cachedDecision = cached
-                                ?: throw AppShipUpdateException("更新缓存已失效，请重新检测")
-                            updatePreferences.edit()
-                                .putLong(UPDATE_CHECKED_AT_KEY, System.currentTimeMillis())
-                                .commit()
-                            cachedDecision.copy(fromCache = true, checkedAt = Instant.now())
-                        }
-                        404 -> throw AppShipUpdateException("更新服务尚未发布 TermLink 版本")
-                        422 -> throw AppShipUpdateException("当前应用的更新参数配置无效")
-                        429 -> throw AppShipUpdateException("更新检测过于频繁，请稍后重试")
-                        in 500..599 -> throw AppShipUpdateException("更新服务暂时不可用，请稍后重试")
-                        else -> throw AppShipUpdateException("更新检测失败（HTTP ${response.code}）")
-                    }
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: AppShipUpdateException) {
-                ProductUpdateStatus(
-                    decision = ProductUpdateDecision.ERROR,
-                    message = error.message?.take(160) ?: "Update check failed",
-                    checkedAt = Instant.now(),
-                )
-            } catch (error: java.io.IOException) {
-                ProductUpdateStatus(
-                    decision = ProductUpdateDecision.ERROR,
-                    message = "Unable to connect to update service",
-                    checkedAt = Instant.now(),
-                )
-            } catch (error: Throwable) {
-                ProductUpdateStatus(
-                    decision = ProductUpdateDecision.ERROR,
-                    message = error.message?.take(160) ?: "Update check failed",
-                    checkedAt = Instant.now(),
-                )
-            }
-            publishCheckedUpdateStatus(status, force)
+            publishCheckedUpdateStatus(updates.check(force), force)
         }
     }
 
@@ -1682,9 +1596,9 @@ internal class ProductionProductRepository(
 
     private suspend fun performUpdateDownload() = updateDownloadLock.withLock {
         val update = mutableSnapshot.value.updateStatus
-        val build = update.buildNumber
+        update.buildNumber
             ?: return@withLock publishUpdateDownloadState(
-                expectedBuild = null,
+                expected = update,
                 state = ProductUpdateDownloadState.Failed(
                     "Update metadata is incomplete / 更新信息不完整",
                 ),
@@ -1693,7 +1607,7 @@ internal class ProductionProductRepository(
             return@withLock
         }
         publishUpdateDownloadState(
-            build,
+            update,
             ProductUpdateDownloadState.Downloading(0L, update.artifactSizeBytes ?: 0L),
         )
         try {
@@ -1701,21 +1615,21 @@ internal class ProductionProductRepository(
                 update = update,
                 onProgress = { downloaded, total ->
                     publishUpdateDownloadState(
-                        build,
+                        update,
                         ProductUpdateDownloadState.Downloading(downloaded, total),
                     )
                 },
                 onVerifying = {
-                    publishUpdateDownloadState(build, ProductUpdateDownloadState.Verifying)
+                    publishUpdateDownloadState(update, ProductUpdateDownloadState.Verifying)
                 },
             )
-            publishUpdateDownloadState(build, ProductUpdateDownloadState.Ready(file.absolutePath))
+            publishUpdateDownloadState(update, ProductUpdateDownloadState.Ready(file.absolutePath))
         } catch (error: CancellationException) {
-            publishUpdateDownloadState(build, ProductUpdateDownloadState.Idle)
+            publishUpdateDownloadState(update, ProductUpdateDownloadState.Idle)
             throw error
         } catch (error: Throwable) {
             publishUpdateDownloadState(
-                build,
+                update,
                 ProductUpdateDownloadState.Failed(
                     error.message?.take(240) ?: "APK download failed / APK 下载失败",
                 ),
@@ -1742,9 +1656,9 @@ internal class ProductionProductRepository(
                 authenticationGeneration,
                 predicate = { !closed && authState == null },
             ) {
-                mutableSnapshot.value = mutableSnapshot.value.copy(
+                mutableSnapshot.update { current -> current.copy(
                     authenticationState = ProductAuthenticationState.EMBEDDED_SETUP_REQUIRED,
-                )
+                ) }
                 authState = AuthState(configuration.serviceConfiguration)
                 pendingInteractiveAuthenticationGeneration = authenticationGeneration
             }
@@ -1879,14 +1793,14 @@ internal class ProductionProductRepository(
                         }
                         authState = cleanState
                         sessionStore.saveAuthState(cleanState)
-                        mutableSnapshot.value = mutableSnapshot.value.copy(
+                        mutableSnapshot.update { current -> current.copy(
                             signedIn = true,
                             configured = true,
                             authenticationState = ProductAuthenticationState.AUTHENTICATED,
                             connectionState = ProductConnectionState.CONNECTING,
                             connectionError = null,
                             lastSyncedAt = null,
-                        )
+                        ) }
                     }
                     check(committed) { "Authentication lifecycle changed" }
                     bootstrapAuthenticatedSession(authenticationGeneration)
@@ -1998,20 +1912,20 @@ internal class ProductionProductRepository(
             api.post("/v1/devices/self/trust", buildJsonObject { })
             val self = ProductResponseParser.self(api.get("/v1/devices/self").jsonObject)
             if (self.trustState == DeviceTrustState.REVOKED) {
-                mutableSnapshot.value = mutableSnapshot.value.copy(
+                mutableSnapshot.update { current -> current.copy(
                     enrollmentState = ProductEnrollmentState.REVOKED,
                     enrollmentConfirmationRequired = false,
                     devices = listOf(self),
-                )
+                ) }
                 return@withAuthenticatedApi
             }
             check(self.trustState == DeviceTrustState.TRUSTED) { "The server did not trust this device" }
-            mutableSnapshot.value = mutableSnapshot.value.copy(
+            mutableSnapshot.update { current -> current.copy(
                 enrollmentState = ProductEnrollmentState.TRUSTED,
                 enrollmentConfirmationRequired = false,
                 accountLabel = accountDisplayLabel(),
                 devices = listOf(self),
-            )
+            ) }
             refreshWithApiPublished(api, authenticationGeneration)
         }
     }
@@ -2045,7 +1959,7 @@ internal class ProductionProductRepository(
             expiresAt = result.optionalInstant("expires_at"),
             targetName = result["target"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull,
         )
-        mutableSnapshot.value = mutableSnapshot.value.copy(
+        mutableSnapshot.update { current -> current.copy(
             pairingChallenge = PairingChallengeState(
                 challengeId = challenge.challengeId,
                 code = challenge.code,
@@ -2053,7 +1967,7 @@ internal class ProductionProductRepository(
                 expiresAt = challenge.expiresAt,
                 targetName = challenge.targetName,
             ),
-        )
+        ) }
         appendActivity(
             context.getString(R.string.activity_pairing_challenge_created),
             context.getString(
@@ -2078,7 +1992,7 @@ internal class ProductionProductRepository(
                 put("challenge_nonce", input.challengeNonce)
             },
         )
-        mutableSnapshot.value = mutableSnapshot.value.copy(pairingChallenge = null)
+        mutableSnapshot.update { current -> current.copy(pairingChallenge = null) }
         appendActivity(
             context.getString(R.string.activity_device_pairing_completed),
             context.getString(R.string.activity_device_pairing_completed_detail),
@@ -4055,7 +3969,6 @@ internal class ProductionProductRepository(
                             error = null,
                         ) }
                         runCatching { fileTransferCache.cleanup(operationId!!) }
-                        releaseRemoteDocumentPermission(destination)
                         return
                     }
                     else -> {
@@ -4188,15 +4101,13 @@ internal class ProductionProductRepository(
                 )
             }
             runCatching { fileTransferCache.cleanup(transferId) }
-            releaseRemoteDocumentPermission(destination)
             logRemoteDownloadStage(recordId, transferId, "download", "completed")
         } catch (error: CancellationException) {
             logRemoteDownloadStage(recordId, operationId, "download", "cancelled", error)
             if (!closed) {
                 cancelRemoteFileOperationBestEffort(recordId, initial.pcId)
                 operationId?.let { runCatching { fileTransferCache.cleanup(it) } }
-                discardIncompleteRemoteDocument(destination)
-                releaseRemoteDocumentPermission(destination)
+                discardIncompleteRemoteDocument(destination, recordId)
                 updateRemoteDownload(recordId) { record ->
                     if (record.status == RemoteDownloadStatus.COMPLETED) record else record.copy(
                         status = RemoteDownloadStatus.CANCELLED,
@@ -4214,8 +4125,7 @@ internal class ProductionProductRepository(
                     cancelKnownRemoteFileOperationBestEffort(initial.pcId, failedOperationId)
                     runCatching { fileTransferCache.cleanup(failedOperationId) }
                 }
-                discardIncompleteRemoteDocument(destination)
-                releaseRemoteDocumentPermission(destination)
+                discardIncompleteRemoteDocument(destination, recordId)
             }
             updateRemoteDownload(recordId) { record ->
                 if (record.status == RemoteDownloadStatus.COMPLETED) record else record.copy(
@@ -4230,15 +4140,9 @@ internal class ProductionProductRepository(
         }
     }
 
-    private suspend fun discardIncompleteRemoteDocument(destination: Uri) {
+    private suspend fun discardIncompleteRemoteDocument(destination: Uri, recordId: UUID) {
         withContext(NonCancellable + Dispatchers.IO) {
-            cleanupIncompleteRemoteDocument(context.contentResolver, destination)
-        }
-    }
-
-    private suspend fun releaseRemoteDocumentPermission(destination: Uri) {
-        withContext(NonCancellable + Dispatchers.IO) {
-            releaseRemoteDocumentPermission(context.contentResolver, destination)
+            documentGrants.discardIncomplete(destination, recordId)
         }
     }
 
@@ -4282,15 +4186,12 @@ internal class ProductionProductRepository(
         persist: Boolean = true,
         transform: (List<RemoteDownloadRecord>) -> List<RemoteDownloadRecord>,
     ) {
-        synchronized(remoteDownloadStateLock) {
-            mutableSnapshot.update { current ->
-                current.copy(
-                    remoteDownloads = transform(current.remoteDownloads)
-                        .sortedByDescending(RemoteDownloadRecord::createdAt)
-                        .take(MAX_REMOTE_DOWNLOAD_RECORDS),
-                )
-            }
-            if (persist) remoteDownloadStore.save(mutableSnapshot.value.remoteDownloads)
+        synchronized(documentGrants) {
+            val records = boundedRemoteDownloads(transform(mutableSnapshot.value.remoteDownloads))
+            if (persist) remoteDownloadStore.save(records)
+            mutableSnapshot.update { it.copy(remoteDownloads = records) }
+            // Includes both completion paths, cancellation, retry with a new URI, removal and eviction.
+            if (persist) documentGrants.replaceRemote(records)
         }
     }
 
@@ -4300,9 +4201,10 @@ internal class ProductionProductRepository(
         for (job in jobs) job.join()
         remoteDownloadJobs.clear()
         if (clearMetadata) {
-            synchronized(remoteDownloadStateLock) {
+            synchronized(documentGrants) {
                 remoteDownloadStore.clear()
-                mutableSnapshot.value = mutableSnapshot.value.copy(remoteDownloads = emptyList())
+                mutableSnapshot.update { current -> current.copy(remoteDownloads = emptyList()) }
+                documentGrants.replaceRemote(emptyList())
             }
         }
     }
@@ -4447,16 +4349,16 @@ internal class ProductionProductRepository(
         Log.i("TermLinkProduct", "refresh_started")
         val authenticationGeneration = authenticationLifecycle.capture()
         authenticationLifecycle.runIfCurrent(authenticationGeneration, predicate = { !closed }) {
-            mutableSnapshot.value = mutableSnapshot.value.copy(
-                connectionState = if (mutableSnapshot.value.signedIn) {
+            mutableSnapshot.update { current -> current.copy(
+                connectionState = if (current.signedIn) {
                     ProductConnectionState.CONNECTING
-                } else if (mutableSnapshot.value.configured) {
+                } else if (current.configured) {
                     ProductConnectionState.CONFIGURED
                 } else {
                     ProductConnectionState.SIGNED_OUT
                 },
                 connectionError = null,
-            )
+            ) }
         }
         try {
             withAuthenticatedApi(expectedGeneration = authenticationGeneration) { api, generation ->
@@ -4620,7 +4522,7 @@ internal class ProductionProductRepository(
         check(pc.online && pc.remoteRoutingEnabled)
         val slots = aiRequestSlots.getOrPut(pcId) { AiRequestSlots() }
         val action = org.json.JSONObject(body).optString("action")
-        val read = action in setOf("catalog", "models", "directories", "files", "message", "history", "poll", "changes", "watch", "search", "artifacts", "artifact.read", "diff.read", "native-history") || action.startsWith("attachment.")
+        val read = action in setOf("catalog", "models", "directories", "files", "message", "history", "poll", "changes", "watch", "search", "artifacts", "artifact.read", "diff.read", "native-history", "agent.features", "history.actions") || action.startsWith("attachment.")
         return (if (read) slots.reads else slots.commands).withPermit {
             try { requestAiWithCurrentIdentity(pcId, body) }
             catch (error: dev.termlink.network.production.HostDeviceConnectionChangedException) {
@@ -5169,7 +5071,7 @@ internal class ProductionProductRepository(
             authState = sanitized
             sessionStore.saveAuthState(sanitized)
             sessionStore.accountLogin = accountLogin
-            mutableSnapshot.value = mutableSnapshot.value.copy(
+            mutableSnapshot.update { current -> current.copy(
                 signedIn = true,
                 configured = true,
                 accountLabel = accountLogin,
@@ -5177,7 +5079,7 @@ internal class ProductionProductRepository(
                 connectionState = ProductConnectionState.CONNECTING,
                 connectionError = null,
                 lastSyncedAt = null,
-            )
+            ) }
         }
         check(committed) { "Authentication lifecycle changed" }
     }
@@ -5235,17 +5137,20 @@ internal class ProductionProductRepository(
     private suspend fun establishAccountScope(
         nextScope: String,
         authenticationGeneration: Long,
-    ) = authenticationStateMutationLock.withLock {
-        authenticationAccountScopeLock.withLock {
-            val previousScope = authenticationLifecycle.capture { currentGeneration ->
-                check(!closed && currentGeneration == authenticationGeneration) {
-                    "Authentication lifecycle changed"
-                }
-                accountScope
+    ) = authenticationAccountScopeLock.withLock {
+        val previousScope = authenticationLifecycle.capture { currentGeneration ->
+            check(!closed && currentGeneration == authenticationGeneration) {
+                "Authentication lifecycle changed"
             }
-            val accountChanged = previousScope != null && previousScope != nextScope
+            accountScope
+        }
+        val accountChanged = previousScope != null && previousScope != nextScope
+        // A sign-in following session expiry may switch accounts without an explicit sign-out.
+        // Cancellation can itself need the authentication state lock.
+        if (accountChanged) cancelRemoteDownloadsAndJoin(clearMetadata = true)
+        authenticationStateMutationLock.withLock {
+            requireCurrentAuthentication(authenticationGeneration)
             if (accountChanged) {
-                requireCurrentAuthentication(authenticationGeneration)
                 clearRoomCache()
                 requireCurrentAuthentication(authenticationGeneration)
                 billing.reset()
@@ -5360,84 +5265,22 @@ internal class ProductionProductRepository(
         }
     }
 
-    private fun publishUpdateStatus(status: ProductUpdateStatus): ProductUpdateStatus {
-        mutableSnapshot.value = mutableSnapshot.value.copy(updateStatus = status)
-        return status
-    }
-
     private fun publishCheckedUpdateStatus(
         status: ProductUpdateStatus,
         force: Boolean,
-    ): ProductUpdateStatus {
-        val previous = mutableSnapshot.value.updateStatus
-        val available = status.decision == ProductUpdateDecision.OPTIONAL ||
-            status.decision == ProductUpdateDecision.REQUIRED
-        val sameBuild = status.buildNumber != null && status.buildNumber == previous.buildNumber
-        return publishUpdateStatus(
-            status.copy(
-                dialogVisible = available && (force || !sameBuild || previous.dialogVisible),
-                downloadState = if (sameBuild) previous.downloadState else ProductUpdateDownloadState.Idle,
-            ),
-        )
-    }
+    ): ProductUpdateStatus = mutableSnapshot.updateAndGet { current ->
+        current.copy(updateStatus = status.checkedAgainst(current.updateStatus, force))
+    }.updateStatus
 
     private fun publishUpdateDownloadState(
-        expectedBuild: Long?,
+        expected: ProductUpdateStatus,
         state: ProductUpdateDownloadState,
     ) {
         mutableSnapshot.update { snapshot ->
             val update = snapshot.updateStatus
-            if (expectedBuild != null && update.buildNumber != expectedBuild) return@update snapshot
-            snapshot.copy(
-                updateStatus = update.copy(
-                    dialogVisible = update.dialogVisible,
-                    downloadState = state,
-                ),
-            )
+            if (update !== expected && !update.sameArtifact(expected)) return@update snapshot
+            snapshot.copy(updateStatus = update.copy(downloadState = state))
         }
-    }
-
-    private fun cachedUpdateStatus(baseUrl: String): ProductUpdateStatus? {
-        if (updatePreferences.getString(UPDATE_REQUEST_KEY, null) != updateRequestKey) return null
-        val body = updatePreferences.getString(UPDATE_BODY_KEY, null) ?: return null
-        return runCatching {
-            AppShipUpdateProtocol.parseAndValidate(
-                body = body,
-                baseUrl = baseUrl,
-                expectedSlug = PRODUCT_APPSHIP_SLUG,
-                expectedChannel = UPDATE_CHANNEL,
-                expectedArchitecture = updateArchitecture,
-                currentBuild = BuildConfig.VERSION_CODE.toLong(),
-            )
-        }.getOrNull()
-    }
-
-    private fun saveUpdateCache(body: String, etag: String?) {
-        updatePreferences.edit()
-            .putString(UPDATE_REQUEST_KEY, updateRequestKey)
-            .putString(UPDATE_BODY_KEY, body)
-            .putString(UPDATE_ETAG_KEY, etag)
-            .putLong(UPDATE_CHECKED_AT_KEY, System.currentTimeMillis())
-            .commit()
-    }
-
-    private fun readLimitedText(input: java.io.InputStream?): String {
-        if (input == null) throw AppShipUpdateException("更新服务返回了空响应")
-        val output = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(8 * 1024)
-        var total = 0
-        input.use { stream ->
-            while (true) {
-                val count = stream.read(buffer)
-                if (count < 0) break
-                total += count
-                if (total > UPDATE_MAX_RESPONSE_BYTES) {
-                    throw AppShipUpdateException("更新服务响应过大")
-                }
-                output.write(buffer, 0, count)
-            }
-        }
-        return output.toString(Charsets.UTF_8.name())
     }
 
     private fun appendActivity(title: String, detail: String, severity: Severity) {
@@ -5453,10 +5296,10 @@ internal class ProductionProductRepository(
         val expiredMessage = context.getString(R.string.failure_authentication_expired)
         if (shouldPreserveAuthenticationExpiredFailure(mutableSnapshot.value, expiredMessage)) return
         val message = safeFailureMessage(error)
-        mutableSnapshot.value = mutableSnapshot.value.copy(
+        mutableSnapshot.update { current -> current.copy(
             connectionState = ProductConnectionState.ERROR,
             connectionError = message,
-        )
+        ) }
         appendActivity(context.getString(R.string.activity_connection_failed), message, Severity.ERROR)
     }
 
@@ -6185,13 +6028,13 @@ internal class ProductionProductRepository(
         val retired = synchronized(liveSessionLock) {
             detachRealtimeRuntimeLocked()
         }
-        mutableSnapshot.value = mutableSnapshot.value.copy(
+        mutableSnapshot.update { current -> current.copy(
             pcCarrierStates = emptyMap(),
             sessionCarrierStates = emptyMap(),
             sessionStates = emptyMap(),
             sessionOpenFailures = emptyMap(),
             sessionTitles = emptyMap(),
-        )
+        ) }
         return retired
     }
 
@@ -8505,13 +8348,6 @@ internal class ProductionProductRepository(
         private val HOST_HISTORY_RESTORE_ATTEMPTS = AtomicInteger()
         private const val MAX_HISTORY_FAILURE_CLASS_CHARS = 128
         const val UPDATE_PREFERENCES = "update_service"
-        const val UPDATE_CHANNEL = "stable"
-        const val UPDATE_REQUEST_KEY = "cache_request"
-        const val UPDATE_BODY_KEY = "cache_body"
-        const val UPDATE_ETAG_KEY = "cache_etag"
-        const val UPDATE_CHECKED_AT_KEY = "cache_checked_at"
-        const val UPDATE_CACHE_INTERVAL_MILLIS = 60_000L
-        const val UPDATE_MAX_RESPONSE_BYTES = 1_048_576
         const val LIVE_TOKEN_REFRESH_INTERVAL_MILLIS = 15_000L
         const val LIVE_TOKEN_REFRESH_RETRY_MILLIS = 45_000L
         const val SESSION_CATALOG_POLL_INTERVAL_MILLIS = 2_000L

@@ -52,6 +52,38 @@ Copyright (c) 2023 LobeHub. The pinned repository's MIT license matches the exis
 white on dark surfaces. Product names and trademarks remain with their respective owners.
 The assets identify integrations only. No runtime icon download or new dependency is used.
 
+## Antigravity, Gemini CLI, GitHub Copilot, Qwen Code, Kimi CLI, Cursor Agent and Kiro CLI
+
+Source revision: `5034719d101444e1e5931831bdc1a858c9111f8a` (checked 2026-12-03).
+
+- Antigravity (`agy`): https://github.com/lobehub/lobe-icons/blob/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/antigravity.svg
+  → `res/drawable/ai_agent_agy.xml`.
+  Source SHA-256: `43f551fd125c17fb54c8c74eb461924fb97f32bb64ac89f73bb73852753a6461`.
+- Gemini CLI (`gemini`): https://github.com/lobehub/lobe-icons/blob/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/geminicli.svg
+  → `res/drawable/ai_agent_gemini.xml`.
+  Source SHA-256: `bc9b0199cb4c5deee25d6cf49d6e7d60a891171ccbc5520f657d3047b84e5d2e`.
+- GitHub Copilot (`copilot`): https://github.com/lobehub/lobe-icons/blob/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/githubcopilot.svg
+  → `res/drawable/ai_agent_copilot.xml`.
+  Source SHA-256: `bbc7fddc13448236e5edea8c399d2072dc40aa5da5bca07f7a2f412405c500a3`.
+- Qwen Code (`qwen`): https://github.com/lobehub/lobe-icons/blob/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/qwen.svg
+  → `res/drawable/ai_agent_qwen.xml`.
+  Source SHA-256: `b2c16efc3bd32b88a941842d41222e1e1e0e40441222218b725afc0aef6d9a36`.
+- Kimi CLI (`kimi`): https://github.com/lobehub/lobe-icons/blob/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/kimi.svg
+  → `res/drawable/ai_agent_kimi.xml`.
+  Source SHA-256: `ed08131b46acf70e6e2144eceb775e74098b58ea65fa21eaee04be7b05cfe63b`.
+- Cursor Agent (`cursor`): https://github.com/lobehub/lobe-icons/blob/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/cursor.svg
+  → `res/drawable/ai_agent_cursor.xml`.
+  Source SHA-256: `0cb51bddf264ae108926fd554c063ef40fc1aac3c5c921ddb39ad184e4e5d0ef`.
+- Kiro CLI (`kiro`): https://github.com/lobehub/lobe-icons/blob/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/kiro.svg
+  → `res/drawable/ai_agent_kiro.xml`.
+  Source SHA-256: `1e56073e35799b0d7075d5376ca2d99c3d3bbf51a000a1ec3d4b0df7612c91d6`.
+
+Copyright (c) 2023 LobeHub. The pinned repository's MIT license matches the existing
+`lobe-icons-LICENSE.txt` shipped in this directory. Conversion preserves the original
+24×24 geometry and fill rules; monochrome marks render black on light surfaces and
+white on dark surfaces. Product names and trademarks remain with their respective owners.
+The assets identify integrations only. No runtime icon download or new dependency is used.
+
 ## ZCode
 
 Source: https://github.com/zai-org/ZCode/blob/29628c9acdb81b703bbd4080c207a0e7ce5e276e/packages/desktop/build/icons/64x64.png

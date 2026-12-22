@@ -758,12 +758,7 @@ class RemoteTerminalSession(
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            mutex.withLock {
-                if (mutableState.value !is RemoteSessionState.Exited) {
-                    mutableState.value = RemoteSessionState.Reconnecting(lastAckedSequence, "input transport failed")
-                    engine.setReadOnly(true)
-                }
-            }
+            markReconnecting("input transport failed")
             InputSubmission.DeliveryUnknown(input.inputId)
         }
     }

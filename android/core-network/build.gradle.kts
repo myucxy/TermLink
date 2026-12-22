@@ -250,10 +250,16 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
 }
 
-tasks.named("preBuild").configure {
-    dependsOn(
-        buildTermlinkDirectNative,
-        verifyTermlinkDirectNativeAlignment,
-        verifyTermlinkDirectNativeExports,
-    )
+val buildDirectNativeByDefault = providers.gradleProperty("termlinkBuildDirectNative")
+    .map(String::toBoolean)
+    .orElse(org.gradle.internal.os.OperatingSystem.current().isWindows)
+
+if (buildDirectNativeByDefault.get()) {
+    tasks.named("preBuild").configure {
+        dependsOn(
+            buildTermlinkDirectNative,
+            verifyTermlinkDirectNativeAlignment,
+            verifyTermlinkDirectNativeExports,
+        )
+    }
 }

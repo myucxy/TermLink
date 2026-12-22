@@ -6,24 +6,24 @@
     "package.json": "533e0e9750162fdb656b532738867507dbef4b56f14d462acd4ebe2bb3ecca3c",
     "scripts/assets.mjs": "447d5203bc011bccc3f9c5320e9fe369ec9df4a6d0a386a398c1217bbec81e6e",
     "src/AgentFeatures.tsx": "5201dee10e81179a4738b480d4a3e630386d17506239eb29c80677d6a166c434",
-    "src/CodeBlock.tsx": "2f640cb3242900b222c31d36abba754c7fb1a28db244bdb143f4c6af6384378b",
+    "src/CodeBlock.tsx": "e93b0cb2552d947174442e469cdef83b16bf33aeb4605db9a45433cc5b177598",
     "src/HistoryActions.tsx": "caa41ca4bf697564dce0b69a3f2232c1636794bb5f3ec934baa23711e1e9fccf",
     "src/ToolCard.tsx": "bd88a3e5dd3685661d355194c7e89266d04ecd316ab9d26e6c3796f97e808cde",
-    "src/bridge.ts": "3759d865fa0363a7bfc29f63e576b47b93fe76ed93190d7bf895402599b2573a",
+    "src/bridge.ts": "e1899e5cd1a4fb83f4dc9d88999507ccdd46e8827948f61330134ea9fa1ddafa",
     "src/highlight.ts": "d3290f0cc5d19b13d478c02a6ce7ff2c732c4e854c738272c6c5fa3b9679a2e4",
     "src/i18n.ts": "f172d16083155865aacaf8af03502a70b6be4c9e93684858e84a6091cd2a50e8",
-    "src/main.tsx": "101b3c7c53fcfb7ea8c6a654d48d37c32da4b30c3d7c4ea66e8f5f3ab3426836",
-    "src/style.css": "7f9b3d43c3de8c5f51917b75614d048908af6b9abdb3e69e9851d8e410a29d0d",
+    "src/main.tsx": "af3c05104ab2c20e37c01592c500e71b9273905e224981da43c6a7a17b32ad56",
+    "src/style.css": "daa629b6f3f77f85ff1053e1a227f7b730bfe65706d153d8ad3f2b131fcc0147",
     "src/timeline.ts": "8156c9780d79137b3d0dc963ffc551f991b95c6147568df9ac93149ec39388df",
     "src/toolPresentation.ts": "71fe2321784fd31f41a45b4a0efc4ae48dca5ab4edd037ef05f5b7049f10da67",
     "tsconfig.json": "a6d8b129c87f7f56a52414f7f498ab207ceea37b0e4d626b1f574a57f42e300d",
     "vite.config.ts": "639cb32ada9eb235607e017db14590e60e86c9f7f10e647d9888c799cb0bc9ae"
   },
   "files": {
-    "assets/highlight-C4yTaOWV.js": "07c62bf4aa490fe9326157881e21b208f15ae42b05cfd80a09f398dd187e786f",
-    "assets/index-BGbp9p3n.js": "a4f507a9a75b1bd885a562477b91ec8023d55e1d8c9d1345309ac757f4c2d27f",
-    "assets/index-C6XxgySN.css": "1d2061ee19e17572159bc21b6280f82fdd6b293c4bcf372a30a2893ba5e295ad",
-    "index.html": "c28b7ba51c930ea058a800cc1cb7b6a2e5e88783d0a067934adb982bad641d94",
+    "assets/highlight-DwTI_Zfd.js": "733e8d3821ae36e32cbe245fc80ef5013ccfc0631e86bbb500327897ba0c667c",
+    "assets/index-CHChvC7f.css": "903dc881023e8f1a4eb130066319058e6cfdca24c9c16db375da6b12093aa2c4",
+    "assets/index-D37VAq9b.js": "d7238c793830d926a64cd647879c3c494488ea80a2cf3eb246002eb1fbe7a2ed",
+    "index.html": "36afc534eb13d1a40eb2bcb3df7781f4667bc3b6a151f63901a631b7d8c3100b",
     "third-party-notices.txt": "71f508572762ef7b712af2c53a30d23ad4bb65124b46f358ffc38025ce3bfe72"
   }
 }

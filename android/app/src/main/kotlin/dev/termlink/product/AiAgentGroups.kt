@@ -22,6 +22,13 @@ internal fun aiAgentId(id: String, name: String = id): String =
         "claude code", "claude-code" -> "claude"
         "grok build", "grok-build" -> "grok"
         "open code", "open-code" -> "opencode"
+        "antigravity", "antigravity cli", "antigravity-cli" -> "agy"
+        "gemini cli", "gemini-cli" -> "gemini"
+        "github copilot", "github-copilot", "copilot cli", "copilot-cli" -> "copilot"
+        "qwen code", "qwen-code" -> "qwen"
+        "kimi cli", "kimi-cli", "kimi code", "kimi-code" -> "kimi"
+        "cursor agent", "cursor-agent" -> "cursor"
+        "kiro cli", "kiro-cli" -> "kiro"
         "" -> "ai"
         else -> value
     }
@@ -34,6 +41,13 @@ internal val aiAgentBrands = mapOf(
     "zcode" to AiAgentBrand("ZCode", R.drawable.ai_agent_zcode),
     "grok" to AiAgentBrand("Grok Build", R.drawable.ai_agent_grok),
     "opencode" to AiAgentBrand("OpenCode", R.drawable.ai_agent_opencode),
+    "agy" to AiAgentBrand("Antigravity", R.drawable.ai_agent_agy),
+    "gemini" to AiAgentBrand("Gemini CLI", R.drawable.ai_agent_gemini),
+    "copilot" to AiAgentBrand("GitHub Copilot", R.drawable.ai_agent_copilot),
+    "qwen" to AiAgentBrand("Qwen Code", R.drawable.ai_agent_qwen),
+    "kimi" to AiAgentBrand("Kimi CLI", R.drawable.ai_agent_kimi),
+    "cursor" to AiAgentBrand("Cursor Agent", R.drawable.ai_agent_cursor),
+    "kiro" to AiAgentBrand("Kiro CLI", R.drawable.ai_agent_kiro),
 )
 
 internal fun aiAgentName(id: String): String = aiAgentBrands[aiAgentId(id)]?.name ?: id.ifBlank { "AI" }

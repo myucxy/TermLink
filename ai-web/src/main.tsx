@@ -1,5 +1,5 @@
 import {t, setLanguage} from './i18n';
-import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -40,7 +40,7 @@ function App() {
   const [fullDiff,setFullDiff]=useState<string>();const [diffBusy,setDiffBusy]=useState(false);
   const [hits,setHits] = useState<Message[]>([]); const [preview,setPreview] = useState<Preview>();
   const [nextHit,setNextHit]=useState(-1);const [searching,setSearching]=useState(false);const [searched,setSearched]=useState(false);const [searchTruncated,setSearchTruncated]=useState(false);const searchVersion=useRef(0);
-  const [bottom,setBottom] = useState(true); const list = useRef<VirtuosoHandle>(null); const [now,setNow] = useState(Date.now());
+  const [bottom,setBottom] = useState(true); const list = useRef<VirtuosoHandle>(null);
   useEffect(()=>{
     window.termlinkBack=()=>{if(preview)setPreview(undefined);else setPanel(null);};
     void request('back-state',{canGoBack:!!preview||panel!==null}).catch(()=>{});
@@ -49,14 +49,25 @@ function App() {
   const currentId = useRef('');
   const readingTimer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
   useEffect(()=>()=>clearTimeout(readingTimer.current),[]);
+  const flushTimer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined);
+  const scheduleFlush=useCallback(()=>{
+    if(flushTimer.current!==undefined)return;
+    flushTimer.current=setTimeout(()=>{
+      flushTimer.current=undefined;
+      if(dirty.current&&currentId.current){
+        dirty.current=false;
+        void request('ui-state',{state:uiRef.current}).catch(()=>{dirty.current=true;});
+      }
+    },250);
+  },[]);
   const saveUi=useCallback((next:UiState)=>{const value={...uiRef.current,...next};uiRef.current=value;setUi(value);
     // Question input is sent immediately, so navigating away cannot drop the debounce window.
-    const owner=currentId.current;void request('ui-state',{state:value}).catch(()=>{if(owner===currentId.current){dirty.current=true;setError(t('页面状态尚未保存，请保留当前页面并重试'));}});
-  },[]);
+    const owner=currentId.current;void request('ui-state',{state:value}).catch(()=>{if(owner===currentId.current){dirty.current=true;scheduleFlush();setError(t('页面状态尚未保存，请保留当前页面并重试'));}});
+  },[scheduleFlush]);
   useEffect(()=>{
-    const flush=()=>{if(dirty.current&&currentId.current){dirty.current=false;void request('ui-state',{state:uiRef.current}).catch(()=>{dirty.current=true;});}};
-    const timer=setInterval(flush,250);document.addEventListener('visibilitychange',flush);window.addEventListener('pagehide',flush);
-    return()=>{flush();clearInterval(timer);document.removeEventListener('visibilitychange',flush);window.removeEventListener('pagehide',flush);};
+    const flush=()=>{clearTimeout(flushTimer.current);flushTimer.current=undefined;if(dirty.current&&currentId.current){dirty.current=false;void request('ui-state',{state:uiRef.current}).catch(()=>{dirty.current=true;});}};
+    document.addEventListener('visibilitychange',flush);window.addEventListener('pagehide',flush);
+    return()=>{flush();document.removeEventListener('visibilitychange',flush);window.removeEventListener('pagehide',flush);};
   },[]);
   useEffect(() => {
     window.termlinkUpdate = (u: Update) => {
@@ -90,7 +101,6 @@ function App() {
     void request('ready').catch(e => setError(e.message));
     return () => { window.termlinkUpdate = undefined; };
   },[]);
-  useEffect(() => { if(session?.state !== 'running') return; const timer=setInterval(()=>setNow(Date.now()),1000); return ()=>clearInterval(timer); },[session?.state]);
   useEffect(() => () => { if(preview?.url) URL.revokeObjectURL(preview.url); },[preview?.url]);
   useEffect(()=>{setFullDiff(undefined);},[session?.diff,session?.diffLength,session?.id]);
   useEffect(()=>{if(!restoreAnchor)return;const at=rows.findIndex(r=>r.messages.some(m=>m.id===restoreAnchor.id));
@@ -135,7 +145,7 @@ function App() {
     finally{if(version===searchVersion.current)setSearching(false);}
   };
   const changeQuery=(value:string)=>{searchVersion.current++;setQuery(value);setHits([]);setNextHit(-1);setSearched(false);setSearching(false);};
-  const expand=(id:string,open:boolean)=>{const values=new Set(uiRef.current.expanded||[]);open?values.add(id):values.delete(id);saveUi({expanded:[...values].slice(-128)});};
+  const expand=useCallback((id:string,open:boolean)=>{const values=new Set(uiRef.current.expanded||[]);open?values.add(id):values.delete(id);saveUi({expanded:[...values].slice(-128)});},[saveUi]);
   const recordReading=(element:EventTarget)=>{if(!(element instanceof HTMLElement)||!element.hasAttribute('data-virtuoso-scroller'))return;
     clearTimeout(readingTimer.current);const owner=currentId.current;
     readingTimer.current=setTimeout(()=>{
@@ -144,7 +154,7 @@ function App() {
       const row=[...element.querySelectorAll<HTMLElement>('[data-row-id]')].find(r=>r.getBoundingClientRect().bottom>top&&r.getBoundingClientRect().top<top+element.clientHeight);
       const tail=element.scrollHeight-element.scrollTop-element.clientHeight<24;
       if(!row&&!tail)return; // Virtual rows may not have mounted during the scroll event.
-      uiRef.current={...uiRef.current,tail,anchor:row?{id:row.dataset.rowId!,offset:Math.min(0,Math.round(row.getBoundingClientRect().top-top))}:uiRef.current.anchor};dirty.current=true;
+      uiRef.current={...uiRef.current,tail,anchor:row?{id:row.dataset.rowId!,offset:Math.min(0,Math.round(row.getBoundingClientRect().top-top))}:uiRef.current.anchor};dirty.current=true;scheduleFlush();
     },100);
   };
   const loadDiff=async()=>{setDiffBusy(true);const owner=currentId.current;let text='',offset=0,version='';
@@ -156,8 +166,8 @@ function App() {
     }catch(e){if(owner===currentId.current)setError((e as Error).message);}finally{setDiffBusy(false);}
   };
   const openFiles = async() => {setPanel('files'); const value=await act('artifacts'); if(value){setFiles(value.files);if(value.truncated)setError(t('仅显示工作目录内的部分文件，可输入名称筛选'));}};
+  const timelineContext=useMemo(()=>session?{session,act,ui,save:saveUi}:undefined,[session,act,ui,saveUi]);
   if(!session) return <main className="empty">{t('正在连接会话…')}{error&&<p role="alert">{error}</p>}</main>;
-  const elapsed=session.turnStartedAtMs>0?Math.max(0,Math.floor((now-session.turnStartedAtMs)/1000)):0;
   return <main>
     <nav className="tools" aria-label={t('会话工具')}>
       <div className="tool-links">
@@ -170,7 +180,7 @@ function App() {
       </div>
       {session.state==='running'&&<button className="danger" disabled={!session.canControl||session.busy||session.uncertain} onClick={()=>act('interrupt')}>{t('停止')}</button>}
     </nav>
-    {(session.state==='running'||session.pending.length>0)&&<div className="status" role="status"><i className={session.pending.length?'dot':'dot pulse'}/><span>{session.pending.length?`${t('等待处理')} · ${session.pending.length} ${t('项')}`:t(labels[session.phase])||t('正在生成')}</span>{session.state==='running'&&<time>{Math.floor(elapsed/60)}:{String(elapsed%60).padStart(2,'0')}</time>}</div>}
+    {(session.state==='running'||session.pending.length>0)&&<div className="status" role="status"><i className={session.pending.length?'dot':'dot pulse'}/><span>{session.pending.length?`${t('等待处理')} · ${session.pending.length} ${t('项')}`:t(labels[session.phase])||t('正在生成')}</span>{session.state==='running'&&<TurnTimer startedAtMs={session.turnStartedAtMs}/>}</div>}
     {session.plan?.length>0&&<details className="plan"><summary>{t('计划')} · {session.plan.filter(s=>s.status==='completed').length}/{session.plan.length}</summary>{session.plan.map((s,i)=><p key={i}><span>{s.status==='completed'?'✓':s.status==='in_progress'?'◉':'○'}</span> {s.step}</p>)}</details>}
     {error&&<div role="alert" className="error" onClick={()=>setError('')}>{error} ×</div>}
     {restoreAnchor&&<div className="status"><span>{t('阅读位置在更早的历史中')}</span>{session.historyBefore>0?<button onClick={()=>act('history')}>{t('加载并恢复')}</button>:<span>{t('当前历史中已不可用')}</span>}<button onClick={()=>{restoring.current=false;setRestoreAnchor(undefined);saveUi({tail:true});}}>{t('回到最新')}</button></div>}
@@ -188,11 +198,11 @@ function App() {
     </section>}
     <div className="timeline" onScrollCapture={e=>recordReading(e.target)}><Virtuoso key={session.id} ref={list} data={rows} computeItemKey={(_,r)=>r.id} firstItemIndex={firstIndex}
       atBottomStateChange={setBottom} followOutput={atBottom=>atBottom?'auto':false} initialTopMostItemIndex={initial}
-      components={timelineComponents} context={{session,act,ui,save:saveUi}}
-      itemContent={(_,row)=><div data-row-id={row.id}>{row.messages.length>1?<details className="tool-group" open={ui.expanded?.includes('tools:'+row.id)||false} onToggle={e=>{if(e.target===e.currentTarget)expand('tools:'+row.id,e.currentTarget.open);}}>
+      components={timelineComponents} context={timelineContext}
+      itemContent={(_,row)=><div data-row-id={row.id}>{row.messages.length>1?<details className="tool-group" open={ui.expanded?.includes('tools:'+row.id)||false} onToggle={e=>{const wanted=ui.expanded?.includes('tools:'+row.id)||false;if(e.target===e.currentTarget&&e.currentTarget.open!==wanted)expand('tools:'+row.id,e.currentTarget.open);}}>
         <summary>{t('工具')} · {row.messages.length} {t('项')} <small>{row.messages.filter(m=>m.status==='running').length} {t('执行中')} · {row.messages.filter(m=>m.status==='failed').length} {t('失败')}</small></summary>
-        {row.messages.map(m=><MessageCard key={m.id} message={m} agent={session.agent} pathStyle={session.pathStyle} onAction={act} onPreview={previewHtml} open={ui.expanded?.includes(m.id)||false} onExpand={open=>expand(m.id,open)}/>)}</details>:
-        <MessageCard message={row.messages[0]} agent={session.agent} pathStyle={session.pathStyle} onAction={act} onPreview={previewHtml} open={ui.expanded?.includes(row.id)||false} onExpand={open=>expand(row.id,open)}/>}</div>}/>
+        {row.messages.map(m=><MessageCard key={m.id} message={m} agent={session.agent} pathStyle={session.pathStyle} onAction={act} onPreview={previewHtml} open={ui.expanded?.includes(m.id)||false} onToggleExpand={expand}/>)}</details>:
+        <MessageCard message={row.messages[0]} agent={session.agent} pathStyle={session.pathStyle} onAction={act} onPreview={previewHtml} open={ui.expanded?.includes(row.id)||false} onToggleExpand={expand}/>}</div>}/>
       {!bottom&&<button className="latest" onClick={()=>list.current?.scrollToIndex({index:'LAST',align:'end',behavior:'auto'})}>{session.pending.length?t('查看待处理'):t('↓ 最新')}</button>}
       {messages.length===0&&session.pending.length===0&&<div className="empty-overlay">{t('描述要完成的任务')}</div>}
     </div>
@@ -200,11 +210,21 @@ function App() {
   </main>;
 }
 
-const MessageCard=memo(function MessageCard({message:m,agent,pathStyle,onAction,onPreview,open,onExpand}:{message:Message;agent:string;pathStyle?:string;onAction:(action:string,args?:Record<string,unknown>)=>Promise<any>;onPreview:(text:string)=>void;open:boolean;onExpand:(open:boolean)=>void}) {
+function TurnTimer({startedAtMs}:{startedAtMs:number}) {
+  const [now,setNow]=useState(Date.now);
+  useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[]);
+  const elapsed=startedAtMs>0?Math.max(0,Math.floor((now-startedAtMs)/1000)):0;
+  return <time>{Math.floor(elapsed/60)}:{String(elapsed%60).padStart(2,'0')}</time>;
+}
+
+const REMARK_PLUGINS = [remarkGfm];
+
+const MessageCard=memo(function MessageCard({message:m,agent,pathStyle,onAction,onPreview,open,onToggleExpand}:{message:Message;agent:string;pathStyle?:string;onAction:(action:string,args?:Record<string,unknown>)=>Promise<any>;onPreview:(text:string)=>void;open:boolean;onToggleExpand:(id:string,open:boolean)=>void}) {
+  const handleExpand=useCallback((next:boolean)=>{if(next!==open)onToggleExpand(m.id,next);},[m.id,open,onToggleExpand]);
   const content=<RichText text={m.text} onAction={onAction} onPreview={onPreview}/>;
   return <article className={`message ${m.role}`} data-message-id={m.id} aria-label={m.role==='user'?t('你'):undefined}>
-    {m.kind==='error'?<ErrorCard text={m.text}/>:m.kind==='reasoning'?<details className="reasoning" open={open} onToggle={e=>onExpand(e.currentTarget.open)}><summary><i className={m.status==='running'?'dot pulse':'dot'}/>{t('思考摘要')}</summary>{content}</details>:
-      m.role==='tool'?<ToolCard pathStyle={pathStyle} message={m} open={open} onExpand={onExpand} onAction={onAction}/>:
+    {m.kind==='error'?<ErrorCard text={m.text}/>:m.kind==='reasoning'?<details className="reasoning" open={open} onToggle={e=>{if(e.currentTarget.open!==open)onToggleExpand(m.id,e.currentTarget.open);}}><summary><i className={m.status==='running'?'dot pulse':'dot'}/>{t('思考摘要')}</summary>{content}</details>:
+      m.role==='tool'?<ToolCard pathStyle={pathStyle} message={m} open={open} onExpand={handleExpand} onAction={onAction}/>:
       m.role==='user'?<><div className="user-bubble">{content}</div><div className="message-actions"><button aria-label={t('复制')} title={t('复制')} onClick={()=>onAction('copy',{text:m.text})}><MessageActionIcon/></button><button aria-label={t('追加到草稿')} title={t('追加到草稿')} onClick={()=>onAction('edit',{text:m.text})}><MessageActionIcon append/></button></div></>:
       <><div className="message-head"><span>{agent}</span><button onClick={()=>onAction('copy',{text:m.text})}>{t('复制')}</button><button onClick={()=>onAction('quote',{text:m.text})}>{t('引用')}</button></div>{content}</>}
     {m.role!=='tool'&&m.fullLength>m.text.length&&<button onClick={async()=>{const text=await onAction('message',{messageId:m.id});if(text)await onAction('show-text',{text});}}>{t('查看完整内容')}</button>}
@@ -220,15 +240,16 @@ function MessageActionIcon({append=false}:{append?:boolean}) {
     {append?<path d="M13 3H5v18h14V9Z M13 3v6h6 M12 12v6 M9 15h6"/>:<><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></>}
   </svg>;
 }
-function RichText({text,onAction,onPreview}:{text:string;onAction:(action:string,args?:Record<string,unknown>)=>Promise<any>;onPreview:(text:string)=>void}) {
-  return <Markdown remarkPlugins={[remarkGfm]} components={{
-    a:({href,children})=><button className="link" onClick={()=>onAction('open-link',{url:href})}>{children}</button>,
-    img:({alt,src})=><button className="link" onClick={()=>onAction('open-file',{path:src})}>▧ {alt||t('查看图片')}</button>,
-    pre:({children})=>{ const element=React.Children.toArray(children)[0] as React.ReactElement<{children?:React.ReactNode;className?:string}>;
+const RichText=memo(function RichText({text,onAction,onPreview}:{text:string;onAction:(action:string,args?:Record<string,unknown>)=>Promise<any>;onPreview:(text:string)=>void}) {
+  const components=useMemo(()=>({
+    a:({href,children}:{href?:string;children?:React.ReactNode})=><button className="link" onClick={()=>onAction('open-link',{url:href})}>{children}</button>,
+    img:({alt,src}:{alt?:string;src?:string})=><button className="link" onClick={()=>onAction('open-file',{path:src})}>▧ {alt||t('查看图片')}</button>,
+    pre:({children}:{children?:React.ReactNode})=>{ const element=React.Children.toArray(children)[0] as React.ReactElement<{children?:React.ReactNode;className?:string}>;
       const value=String(element?.props?.children||'').replace(/\n$/,''); const language=element?.props?.className?.replace('language-','')||'';
       return <CodeBlock value={value} language={language} onCopy={()=>onAction('copy',{text:value})} onPreview={()=>onPreview(value)}/>; },
-  }}>{text}</Markdown>;
-}
+  }),[onAction,onPreview]);
+  return <Markdown remarkPlugins={REMARK_PLUGINS} components={components}>{text}</Markdown>;
+});
 function Interaction({value:p,disabled,onAnswer,draft,onDraft}:{value:Pending;disabled:boolean;onAnswer:(d:string,a:Record<string,string[]>)=>void;draft?:QuestionDraft;onDraft:(d:QuestionDraft)=>void}) {
   const saved=draft?.schema===questionSchema(p)?draft:undefined;
   const answers:Record<string,string[]>=Object.create(null);const extra:Record<string,string>=Object.create(null);

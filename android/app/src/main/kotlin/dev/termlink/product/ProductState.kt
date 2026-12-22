@@ -90,6 +90,8 @@ const val PRODUCT_DEFAULT_ANDROID_PERMISSION = "MANAGE"
 /** Public AppShip identity for Android update checks. */
 const val PRODUCT_APPSHIP_SLUG = "termlink-android"
 
+enum class ProductUpdateSource { APPSHIP, GITHUB_RELEASES }
+
 enum class ProductUpdateDecision {
     NOT_CONFIGURED,
     NO_UPDATE,
@@ -120,6 +122,7 @@ data class ProductUpdateStatus(
     val fromCache: Boolean = false,
     val dialogVisible: Boolean = false,
     val downloadState: ProductUpdateDownloadState = ProductUpdateDownloadState.Idle,
+    val source: ProductUpdateSource = ProductUpdateSource.APPSHIP,
 )
 
 /**
@@ -1013,7 +1016,7 @@ interface ProductRepository : Closeable {
     suspend fun signIn(username: String, password: CharArray): Unit = signIn()
     /** Legacy no-argument entry point retained for settings/fakes; it never opens a browser. */
     suspend fun signIn(): Unit = error("Enter a username and password to sign in")
-    /** Checks the public AppShip update decision without an account token. */
+    /** Checks public update metadata without an account token. */
     suspend fun checkForUpdate(force: Boolean = true): ProductUpdateStatus = ProductUpdateStatus()
     /** Downloads and verifies the APK selected by [checkForUpdate]. */
     suspend fun downloadUpdate() = Unit

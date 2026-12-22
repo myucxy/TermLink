@@ -32,7 +32,7 @@ export function request<T = any>(action: string, args: Record<string, unknown> =
     const id = String(++nextId);
     const timer = setTimeout(() => { pending.delete(id); reject(new Error(t('请求结果尚未确认，请检查连接'))); }, 45_000);
     pending.set(id, {resolve, reject, timer});
-    window.TermLink.postMessage(JSON.stringify({id, action, ...args}));
+    window.TermLink.postMessage(JSON.stringify({...args, id, action}));
   });
 }
 

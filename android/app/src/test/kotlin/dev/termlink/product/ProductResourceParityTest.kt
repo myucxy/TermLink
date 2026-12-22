@@ -30,9 +30,16 @@ class ProductResourceParityTest {
     @Test
     fun productUiUsesLocalizedPublicErrorsInsteadOfRawDiagnostics() {
         val resourceRoot = locateResourceRoot()
-        val activity = Files.newBufferedReader(
-            resourceRoot.parent.resolve("kotlin/dev/termlink/product/ProductActivity.kt"),
-        ).use { it.readText() }
+        val productDir = resourceRoot.parent.resolve("kotlin/dev/termlink/product")
+        val activity = listOf(
+            "ProductActivity.kt",
+            "ProductDevicesPage.kt",
+            "ProductSessionsPage.kt",
+            "ProductSettingsPage.kt",
+            "ProductTailFirstBridge.kt",
+        ).joinToString("\n") { name ->
+            Files.newBufferedReader(productDir.resolve(name)).use { it.readText() }
+        }
 
         listOf(
             "progress.errorDetail",

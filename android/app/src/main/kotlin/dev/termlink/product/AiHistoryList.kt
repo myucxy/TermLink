@@ -34,14 +34,21 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 internal fun aiNativeHistoryId(agentId: String, id: String): String {
-    if (agentId == "opencode") {
+    val canonical = aiAgentId(agentId)
+    if (canonical == "opencode") {
         require(id.length in 5..100 && id.startsWith("ses_") && id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' })
         return id
     }
-    return UUID.fromString(id).toString()
+    if (canonical in setOf("codex", "claude", "agy")) {
+        return UUID.fromString(id).toString()
+    }
+    require(id.length in 1..200 && !id.contains("..") && id.all {
+        it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in setOf('-', '_', '.', ':')
+    })
+    return id
 }
 internal fun aiEntryAgent(entry: AiOpened, session: AiConversation?): String = session?.agent?.takeIf { it.isNotBlank() }
-    ?: when (entry.agentId) { "codex" -> "Codex"; "claude" -> "Claude Code"; "zcode" -> "ZCode"; "opencode" -> "OpenCode"; else -> "AI" }
+    ?: aiAgentName(entry.agentId)
 
 internal fun aiVisibleEntries(opened: List<AiOpened>, sessions: Map<String, AiConversation>, devices: Map<UUID, String>, query: String, attention: Boolean) =
     opened.filter { entry ->

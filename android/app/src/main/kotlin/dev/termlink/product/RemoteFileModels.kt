@@ -360,6 +360,26 @@ internal fun restoreRemoteDownloadRecords(
     }
 }
 
+/** Do not evict the destination of a transfer that is still writing. */
+internal fun boundedRemoteDownloads(records: List<RemoteDownloadRecord>): List<RemoteDownloadRecord> {
+    val sorted = records.sortedByDescending(RemoteDownloadRecord::createdAt)
+    if (sorted.size <= MAX_REMOTE_DOWNLOAD_RECORDS) return sorted
+    val activeCount = sorted.count { it.status.isActive }
+    check(activeCount <= MAX_REMOTE_DOWNLOAD_RECORDS) { "Too many active downloads" }
+    val retained = sorted.asSequence().filter { it.status.isTerminal }
+        .take(MAX_REMOTE_DOWNLOAD_RECORDS - activeCount).map { it.id }.toSet()
+    return sorted.filter { it.status.isActive || it.id in retained }
+}
+
+internal enum class RemoteDocumentAccess { NONE, READ, READ_WRITE }
+
+internal fun RemoteDownloadRecord.documentAccess(): RemoteDocumentAccess = when {
+    status.isActive || (status == RemoteDownloadStatus.FAILED && operationId != null) ->
+        RemoteDocumentAccess.READ_WRITE
+    status == RemoteDownloadStatus.COMPLETED -> RemoteDocumentAccess.READ
+    else -> RemoteDocumentAccess.NONE
+}
+
 /** Metadata-only removal. The SAF document named by targetUri is deliberately untouched. */
 internal fun removeRemoteDownloadRecord(
     records: List<RemoteDownloadRecord>,
@@ -500,7 +520,9 @@ internal class SharedPreferencesRemoteDownloadRecordStore(context: Context) : Re
     }
 
     override fun clear() {
-        preferences.edit().remove(REMOTE_DOWNLOAD_RECORDS_KEY).commit()
+        check(preferences.edit().remove(REMOTE_DOWNLOAD_RECORDS_KEY).commit()) {
+            "Remote download metadata could not be persisted"
+        }
     }
 
     private companion object {

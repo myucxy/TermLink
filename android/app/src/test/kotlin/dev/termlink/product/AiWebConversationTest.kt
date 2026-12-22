@@ -205,6 +205,8 @@ class AiWebConversationTest {
     @Test fun uiStateOnlyRestoresCurrentQuestions() {
         val q = AiQuestion("q", "范围", listOf("测试", "全部"), false)
         val p = AiPending("request", "question", "", listOf(q), true)
+        assertEquals("""[["q","范围",["测试","全部"],false,true]]""", aiQuestionSchema(p))
+        assertEquals("""[["q","范围",["测试","全部"],false,false]]""", aiQuestionSchema(p.copy(questions = listOf(q.copy(required = false)))))
         val current = session().copy(pending = listOf(p))
         val draft = org.json.JSONObject().put("schema", aiQuestionSchema(p)).put("answers", org.json.JSONObject().put("q", org.json.JSONArray(listOf("未知", "测试", "全部"))))
             .put("extra", org.json.JSONObject().put("q", "保留 CLI"))

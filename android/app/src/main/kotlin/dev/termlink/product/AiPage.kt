@@ -115,7 +115,7 @@ internal fun AiPage(workspace: AiWorkspace, snapshot: ProductSnapshot, foregroun
     LaunchedEffect(selected, foreground, snapshot.signedIn, routeOnline, nativeUpgradeRequired, pcs.map { Triple(it.id, it.online, it.remoteRoutingEnabled) }) {
         if (foreground && snapshot.signedIn) while (true) {
             if (selected != null && routeOnline) workspace.refresh(checkNotNull(pc).id, selected.takeUnless { nativeUpgradeRequired })
-            else pcs.filter { it.online && it.remoteRoutingEnabled }.forEach { workspace.refresh(it.id) }
+            else workspace.refreshOnlinePcs(pcs.filter { it.online && it.remoteRoutingEnabled }.map { it.id })
             delay(if (selected == null || nativeUpgradeRequired) 6_000 else if (workspace.conversations[selected]?.capabilities?.watch == true && workspace.unavailable[pc?.id] != true) 100 else 1_000)
         }
     }
@@ -229,7 +229,7 @@ private fun AiConversationList(workspace: AiWorkspace, snapshot: ProductSnapshot
             Text(if (workspace.listPc == null) stringResource(R.string.ai_phone_opened) else stringResource(R.string.ai_including_pc, snapshot.pcs.firstOrNull { it.id == workspace.listPc }?.name.orEmpty()),
                 Modifier.weight(1f).padding(start = 4.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
-            if (workspace.listPc != null) IconButton(onClick = { workspace.listPc = null; workspace.listTarget = null }, Modifier.size(40.dp)) {
+            if (workspace.listPc != null) IconButton(onClick = { workspace.listPc = null; workspace.listTarget = null }, Modifier.size(48.dp)) {
                 Icon(Icons.Default.Close, stringResource(R.string.ai_phone_only), Modifier.size(18.dp))
             }
         }
@@ -696,22 +696,23 @@ private fun AiCreateSheet(workspace: AiWorkspace, pcs: List<PcSummary>, initialP
                 }
                 if (workspace.error.isNotEmpty()) Text(workspace.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 if (workspace.uncertain) AiAction(stringResource(R.string.ai_ui_query_create), enabled = !workspace.busy, onClick = workspace::retryUncertain)
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    AiAction(stringResource(R.string.ai_ui_refresh), Icons.Default.Refresh, enabled = editable, onClick = { scope.launch { workspace.refresh(pcId) } })
-                    Spacer(Modifier.weight(1f))
-                    AiAction(if (workspace.busy) "正在创建…" else "创建对话", Icons.AutoMirrored.Filled.ArrowForward, filled = true,
-                        enabled = ready && editable && agent != null && ((managed || directory.isNotBlank()) &&
-                            (agent.id != "zcode" || model.isBlank() == provider.isBlank())), onClick = {
-                            agent?.let {
-                                workspace.mutate(pcId, "create", extra = JSONObject().put("agentId", it.id).put("directory", directory.trim())
-                                    .put("directoryMode", if (managed) "managed" else "custom")
-                                    .put("permissionMode", mode)
-                                    .put("modelId", model.trim()).put("providerId", provider.trim())
-                                    .put("reasoningEffort", reasoningEffort)
-                                    .apply { if (confirmedMode == mode && mode.isNotBlank()) put("confirmedPermissionMode", mode) })
-                            }
-                        })
-                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                AiAction(stringResource(R.string.ai_ui_refresh), Icons.Default.Refresh, enabled = editable, onClick = { scope.launch { workspace.refresh(pcId) } })
+                Spacer(Modifier.weight(1f))
+                AiAction(if (workspace.busy) "正在创建…" else "创建对话", Icons.AutoMirrored.Filled.ArrowForward, filled = true,
+                    enabled = ready && editable && agent != null && ((managed || directory.isNotBlank()) &&
+                        (agent.id != "zcode" || model.isBlank() == provider.isBlank())), onClick = {
+                        agent?.let {
+                            workspace.mutate(pcId, "create", extra = JSONObject().put("agentId", it.id).put("directory", directory.trim())
+                                .put("directoryMode", if (managed) "managed" else "custom")
+                                .put("permissionMode", mode)
+                                .put("modelId", model.trim()).put("providerId", provider.trim())
+                                .put("reasoningEffort", reasoningEffort)
+                                .apply { if (confirmedMode == mode && mode.isNotBlank()) put("confirmedPermissionMode", mode) })
+                        }
+                    })
             }
             if (workspace.busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
         }
@@ -739,6 +740,14 @@ private fun AiAgentChoice(id: String, name: String, selected: Boolean, enabled: 
         "claude" -> if (dark) Color(0xFFFFB595) else Color(0xFF954727)
         "zcode" -> if (dark) Color(0xFFCBB8FF) else Color(0xFF6248A8)
         "grok" -> if (dark) Color(0xFF9BCBFF) else Color(0xFF305F96)
+        "opencode" -> if (dark) Color(0xFFD0D5DD) else Color(0xFF344054)
+        "agy" -> if (dark) Color(0xFF8CC5FF) else Color(0xFF1A56C4)
+        "gemini" -> if (dark) Color(0xFF9DB8FF) else Color(0xFF2F54B8)
+        "copilot" -> if (dark) Color(0xFFB3C7FF) else Color(0xFF3B4F8C)
+        "qwen" -> if (dark) Color(0xFFC3B5FF) else Color(0xFF5A3EC8)
+        "kimi" -> if (dark) Color(0xFF9AD8FF) else Color(0xFF1F6698)
+        "cursor" -> if (dark) Color(0xFFC8D1DC) else Color(0xFF2D3748)
+        "kiro" -> if (dark) Color(0xFFD5B4FF) else Color(0xFF6F36B8)
         else -> MaterialTheme.colorScheme.primary
     }
     val color = accent.copy(alpha = if (enabled) 1f else .5f)

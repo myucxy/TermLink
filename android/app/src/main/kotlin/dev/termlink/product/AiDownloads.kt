@@ -23,6 +23,7 @@ internal class AiDownloads(
     private val currentSession: (pcId: UUID, hostId: String, sessionId: String) -> AiConversation? = { _, _, _ -> null },
 ) {
     private val resolver = context.applicationContext.contentResolver
+    private val grants = repository.downloadGrants(resolver)
     private data class Source(val host: String, val session: String, val file: String, val version: String, val directory: String? = null)
     private val sources = mutableMapOf<UUID, Source>()
     val records = mutableStateMapOf<UUID, RemoteDownloadRecord>()
@@ -31,7 +32,7 @@ internal class AiDownloads(
 
     init {
         runCatching {
-            val items = JSONArray(unseal(preferences.getString("downloads", null) ?: return@runCatching))
+            val items = preferences.getString("downloads", null)?.let { JSONArray(unseal(it)) } ?: JSONArray()
             repeat(minOf(items.length(), MAX_REMOTE_DOWNLOAD_RECORDS)) { index ->
                 val item = items.getJSONObject(index)
                 val id = UUID.fromString(item.getString("id"))
@@ -45,18 +46,33 @@ internal class AiDownloads(
                     createdAt = Instant.parse(item.getString("created")),
                     error = if (status.isActive) "下载已中断，请重试。" else item.optString("error").takeIf { it.isNotBlank() })
             }
+            grants.replaceAi(records.values)
+            grants.reconcileRestored(records.values)
         }
     }
 
     fun start(session: AiConversation, host: String, pcName: String, file: AiArtifactDownload, uri: Uri) {
-        check(!retired && jobs.size < 3 && records.size < MAX_REMOTE_DOWNLOAD_RECORDS) { "请先完成当前下载或清理下载记录" }
+        check(!retired && jobs.size < 3) { "请先完成当前下载或清理下载记录" }
         val artifactId = aiArtifactRelativePath(session.directory, file.id, session.capabilities.pathStyle)
-        retainDocument(uri)
         val id = UUID.randomUUID()
-        sources[id] = Source(host, session.id, artifactId, file.version, session.directory)
-        records[id] = RemoteDownloadRecord(id, session.pcId, repository.snapshot.value.pcs.firstOrNull { it.id == session.pcId }?.name ?: pcName, "${session.title.ifBlank { session.agent }} · ${file.name}",
-            file.name, false, RemoteDownloadStatus.PREPARING, uri.toString())
-        try { persist() } catch (error: Exception) { records.remove(id); sources.remove(id); throw error }
+        val record = RemoteDownloadRecord(id, session.pcId, repository.snapshot.value.pcs.firstOrNull { it.id == session.pcId }?.name ?: pcName,
+            "${session.title.ifBlank { session.agent }} · ${file.name}", file.name, false, RemoteDownloadStatus.PREPARING, uri.toString())
+        withDocument(uri) {
+            sources[id] = Source(host, session.id, artifactId, file.version, session.directory)
+            records[id] = record
+            val evicted = if (records.size > MAX_REMOTE_DOWNLOAD_RECORDS) {
+                records.values.filter { it.status.isTerminal }.minBy { it.createdAt }.also { records.remove(it.id) }
+            } else null
+            try {
+                persist()
+                if (evicted != null) sources.remove(evicted.id)
+            } catch (error: Exception) {
+                records.remove(id)
+                sources.remove(id)
+                if (evicted != null) records[evicted.id] = evicted
+                throw error
+            }
+        }
         launch(id)
     }
 
@@ -69,24 +85,49 @@ internal class AiDownloads(
         // Legacy records have no style/directory: validate against the current, exactly matched host session.
         val artifactId = aiArtifactRelativePath(session.directory, source.file, session.capabilities.pathStyle)
         check(artifactId == source.file) { "文件路径规则已变化，请重新选择文件。" }
-        retainDocument(uri)
-        update(id) { it.copy(status = RemoteDownloadStatus.PREPARING, targetUri = uri.toString(), downloadedBytes = 0, error = null) }
+        withDocument(uri) {
+            update(id) { it.copy(status = RemoteDownloadStatus.PREPARING, targetUri = uri.toString(), downloadedBytes = 0, error = null) }
+        }
         launch(id)
     }
 
-    fun cancel(id: UUID) { jobs[id]?.cancel() }
-    private fun retainDocument(uri: Uri) {
+    fun cancel(id: UUID) {
+        val job = jobs[id] ?: return
+        job.cancel()
+        // A queued coroutine can be cancelled before it enters its try/finally.
+        scope.launch {
+            job.join()
+            if (!retired && jobs[id] === job) {
+                jobs.remove(id)
+                update(id) { it.copy(status = RemoteDownloadStatus.CANCELLED, error = null) }
+            }
+        }
+    }
+    private fun withDocument(uri: Uri, register: () -> Unit) = synchronized(grants) {
         require(uri.scheme == "content")
         // SAF providers may only grant temporary access; saving still works for those providers.
         runCatching { resolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+        try {
+            register()
+        } catch (error: Exception) {
+            grants.releaseUnused(uri)
+            throw error
+        }
     }
     fun remove(id: UUID) {
-        check(records[id]?.status?.isActive != true)
-        records.remove(id); sources.remove(id); persist()
+        val record = records[id] ?: return
+        check(!record.status.isActive)
+        records.remove(id)
+        try { persist() } catch (error: Exception) { records[id] = record; throw error }
+        sources.remove(id)
     }
     fun retire(clear: Boolean) {
         retired = true; jobs.values.toList().forEach { it.cancel() }; jobs.clear()
-        if (clear) { records.clear(); sources.clear(); preferences.edit().remove("downloads").commit() }
+        if (clear) {
+            records.clear()
+            sources.clear()
+            if (preferences.edit().remove("downloads").commit()) grants.replaceAi(emptyList())
+        }
     }
 
     private fun launch(id: UUID) {
@@ -143,6 +184,7 @@ internal class AiDownloads(
                 .put("host", s.host).put("session", s.session).put("file", s.file).put("version", s.version).put("directory", s.directory))
         }
         check(preferences.edit().putString("downloads", seal(items.toString())).commit()) { "无法保存下载记录" }
+        grants.replaceAi(records.values)
     }
 }
 

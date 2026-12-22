@@ -14,11 +14,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 
-/** Downloads an AppShip APK and treats every network and archive field as untrusted. */
+/** Downloads an update APK and treats every network and archive field as untrusted. */
 internal class ProductUpdateDownloader(
     context: Context,
     client: OkHttpClient,
@@ -50,17 +51,20 @@ internal class ProductUpdateDownloader(
             throw ProductUpdateDownloadException("Update metadata is invalid / 更新元数据无效")
         }
 
+        val source = update.source
+        if (source == ProductUpdateSource.GITHUB_RELEASES) GitHubReleaseUpdateProtocol.validateUrl(downloadUrl)
         val updateDirectory = File(appContext.cacheDir, UPDATE_DIRECTORY).apply { mkdirs() }
         if (!updateDirectory.isDirectory) {
             throw ProductUpdateDownloadException("Cannot create update cache / 无法创建更新缓存目录")
         }
-        val partialFile = File(updateDirectory, "termlink-$expectedBuild.apk.part")
-        val finalFile = File(updateDirectory, "termlink-$expectedBuild.apk")
+        val filename = updateApkFilename(source, expectedBuild, expectedSha256)
+        val partialFile = File(updateDirectory, "$filename.part")
+        val finalFile = File(updateDirectory, filename)
 
         if (finalFile.exists()) {
             onVerifying()
             if (runCatching {
-                    validateDownloadedApk(finalFile, expectedSize, expectedSha256, expectedBuild)
+                    validateDownloadedApk(finalFile, expectedSize, expectedSha256, expectedBuild, source)
                 }.isSuccess
             ) {
                 return@withContext finalFile
@@ -68,61 +72,39 @@ internal class ProductUpdateDownloader(
             finalFile.delete()
         }
 
-        openWithRedirects(downloadUrl, "HEAD").use { head ->
-            if (head.code != 200) {
-                throw ProductUpdateDownloadException(
-                    "Cannot read APK metadata (HTTP ${head.code}) / 无法读取 APK 信息",
-                )
+        val supportsRanges = openWithRedirects(downloadUrl, "HEAD", source).use { head ->
+            try {
+                validateUpdateHead(source, head.code, head.headers, expectedSize, expectedSha256)
+            } catch (error: ProductUpdateDownloadException) {
+                if (head.code == 200) partialFile.delete()
+                throw error
             }
-            val headLength = head.header("Content-Length")?.toLongOrNull()
-            val headDigest = head.header("X-Checksum-SHA256")?.lowercase(Locale.ROOT)
-            if (headLength != expectedSize || headDigest != expectedSha256) {
-                partialFile.delete()
-                throw ProductUpdateDownloadException(
-                    "Server APK metadata does not match / 服务端 APK 校验信息不一致",
-                )
-            }
-            val supportsRanges = head.header("Accept-Ranges")
-                ?.contains("bytes", ignoreCase = true) == true
-            if (!supportsRanges && partialFile.exists()) partialFile.delete()
         }
 
-        var completed = partialFile.takeIf(File::exists)?.length() ?: 0L
-        if (completed > expectedSize) {
-            partialFile.delete()
-            completed = 0L
-        }
+        var completed = if (supportsRanges) partialFile.length() else 0L
+        if (completed > expectedSize) completed = 0L
+        if (completed == 0L) partialFile.delete()
         onProgress(completed, expectedSize)
 
         if (completed < expectedSize) {
-            var response = openDownload(downloadUrl, completed)
-            if (completed > 0L && response.code == 200) {
-                response.close()
-                partialFile.delete()
-                completed = 0L
-                onProgress(0L, expectedSize)
-                response = openDownload(downloadUrl, 0L)
-            }
-            response.use { download ->
+            openDownload(downloadUrl, completed, source).use { download ->
+                if (completed > 0L && download.code == 200) {
+                    // Range ignored. The response is already a full GET, overwrite from byte zero.
+                    completed = 0L
+                    onProgress(0L, expectedSize)
+                }
                 if (download.code != 200 && download.code != 206) {
                     throw ProductUpdateDownloadException(
                         "APK download failed (HTTP ${download.code}) / APK 下载失败",
                     )
                 }
-                if (completed > 0L) {
-                    val contentRange = download.header("Content-Range").orEmpty()
-                    if (download.code != 206 || !contentRange.startsWith("bytes $completed-")) {
-                        throw ProductUpdateDownloadException(
-                            "Invalid resume response / APK 断点续传响应无效",
-                        )
-                    }
+                if (download.code == 206 || completed > 0L) {
+                    validateUpdateContentRange(download.headers("Content-Range").singleOrNull(), completed, expectedSize)
                 }
-                download.header("X-Checksum-SHA256")?.lowercase(Locale.ROOT)?.let { digest ->
-                    if (digest != expectedSha256) {
-                        throw ProductUpdateDownloadException(
-                            "APK checksum header does not match / APK 下载校验头不一致",
-                        )
-                    }
+                if (download.headers("X-Checksum-SHA256").any { !it.equals(expectedSha256, true) }) {
+                    throw ProductUpdateDownloadException(
+                        "APK checksum header does not match / APK 下载校验头不一致",
+                    )
                 }
                 val body = download.body
                     ?: throw ProductUpdateDownloadException("APK response is empty / APK 下载响应为空")
@@ -172,7 +154,7 @@ internal class ProductUpdateDownloader(
             throw ProductUpdateDownloadException("Cannot save verified APK / 无法保存已校验的 APK")
         }
         try {
-            verifier.verify(finalFile, expectedBuild)
+            verifier.verify(finalFile, expectedBuild, source)
         } catch (error: Throwable) {
             finalFile.delete()
             if (error is ProductUpdateDownloadException) throw error
@@ -190,24 +172,29 @@ internal class ProductUpdateDownloader(
         expectedSize: Long,
         expectedSha256: String,
         expectedBuild: Long,
+        source: ProductUpdateSource,
     ) {
         validateUpdateFileIntegrity(file, expectedSize, expectedSha256)
-        verifier.verify(file, expectedBuild)
+        verifier.verify(file, expectedBuild, source)
     }
 
-    private suspend fun openDownload(url: String, completed: Long): Response = openWithRedirects(
+    private suspend fun openDownload(url: String, completed: Long, source: ProductUpdateSource): Response = openWithRedirects(
         initialUrl = url,
         method = "GET",
+        source = source,
         headers = if (completed > 0L) mapOf("Range" to "bytes=$completed-") else emptyMap(),
     )
 
     private suspend fun openWithRedirects(
         initialUrl: String,
         method: String,
+        source: ProductUpdateSource,
         headers: Map<String, String> = emptyMap(),
     ): Response {
         var currentUrl = initialUrl
-        repeat(MAX_REDIRECTS + 1) { redirectCount ->
+        val gitHub = source == ProductUpdateSource.GITHUB_RELEASES
+        val limit = if (gitHub) GitHubReleaseUpdateProtocol.MAX_REDIRECTS else MAX_REDIRECTS
+        repeat(limit + 1) { redirectCount ->
             val request = Request.Builder()
                 .url(currentUrl)
                 .method(method, null)
@@ -220,15 +207,16 @@ internal class ProductUpdateDownloader(
             currentCoroutineContext().ensureActive()
             val response = call.execute()
             if (response.code !in REDIRECT_CODES) return response
-            val location = response.header("Location")
+            val location = response.headers("Location").singleOrNull()
             response.close()
             if (location == null) {
                 throw ProductUpdateDownloadException("Redirect has no location / APK 重定向缺少地址")
             }
-            if (redirectCount == MAX_REDIRECTS) {
+            if (redirectCount == limit) {
                 throw ProductUpdateDownloadException("Too many APK redirects / APK 重定向次数过多")
             }
-            currentUrl = AppShipUpdateProtocol.validateHttpsRedirect(currentUrl, location)
+            currentUrl = if (gitHub) GitHubReleaseUpdateProtocol.validateRedirect(currentUrl, location)
+                else AppShipUpdateProtocol.validateHttpsRedirect(currentUrl, location)
         }
         throw ProductUpdateDownloadException("Too many APK redirects / APK 重定向次数过多")
     }
@@ -242,8 +230,46 @@ internal class ProductUpdateDownloader(
     }
 }
 
+internal fun updateApkFilename(source: ProductUpdateSource, build: Long, digest: String): String =
+    "termlink-${source.name.lowercase()}-$build-${digest.take(16).lowercase()}.apk"
+
+/** Returns whether an existing partial download can be resumed. */
+internal fun validateUpdateHead(
+    source: ProductUpdateSource,
+    code: Int,
+    headers: Headers,
+    expectedSize: Long,
+    expectedSha256: String,
+): Boolean {
+    val gitHub = source == ProductUpdateSource.GITHUB_RELEASES
+    if (gitHub && (code == 405 || code == 501)) return false
+    if (code != 200) {
+        throw ProductUpdateDownloadException("Cannot read APK metadata (HTTP $code) / 无法读取 APK 信息")
+    }
+    val lengths = headers.values("Content-Length")
+    val digests = headers.values("X-Checksum-SHA256")
+    if ((!gitHub && (lengths.isEmpty() || digests.isEmpty())) ||
+        lengths.any { it.toLongOrNull() != expectedSize } ||
+        digests.any { !it.equals(expectedSha256, true) }
+    ) {
+        throw ProductUpdateDownloadException("Server APK metadata does not match / 服务端 APK 校验信息不一致")
+    }
+    return headers["Accept-Ranges"]?.split(',')?.any { it.trim().equals("bytes", true) } == true
+}
+
+internal fun validateUpdateContentRange(header: String?, offset: Long, expectedSize: Long) {
+    // The request is open-ended, so the last byte and total must both describe the complete APK.
+    if (offset !in 0L until expectedSize || header != "bytes $offset-${expectedSize - 1}/$expectedSize") {
+        throw ProductUpdateDownloadException("Invalid resume response / APK 断点续传响应无效")
+    }
+}
+
+internal fun validateGitHubSignerDigests(archiveSigners: Set<String>) {
+    validateProductSignerDigests(setOf(GitHubReleaseUpdateProtocol.ANDROID_SIGNER_SHA256), archiveSigners)
+}
+
 internal class ProductApkVerifier(private val context: Context) {
-    fun verify(apk: File, expectedBuild: Long) {
+    fun verify(apk: File, expectedBuild: Long, source: ProductUpdateSource) {
         val packageManager = context.packageManager
         val archive = packageManager.getPackageArchiveInfo(apk.absolutePath, signatureQueryFlags())
             ?: throw ProductUpdateDownloadException("Downloaded file is not an APK / 下载文件不是有效 APK")
@@ -255,7 +281,9 @@ internal class ProductApkVerifier(private val context: Context) {
             throw ProductUpdateDownloadException("APK build does not match / APK 构建号与更新信息不一致")
         }
         val installed = installedPackageInfo(packageManager, context.packageName)
-        validateProductSignerDigests(signerDigests(installed), signerDigests(archive))
+        val archiveSigners = signerDigests(archive)
+        validateProductSignerDigests(signerDigests(installed), archiveSigners)
+        if (source == ProductUpdateSource.GITHUB_RELEASES) validateGitHubSignerDigests(archiveSigners)
     }
 
     private fun currentBuild(): Long {

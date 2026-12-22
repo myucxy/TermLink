@@ -109,6 +109,9 @@ internal fun aiPermissionDetail(mode: AiPermissionMode): String = mode.descripti
     "由 ${mode.id} Agent 原生处理。TermLink 不会代替 Agent 扩大权限。"
 }
 
+internal fun aiReferenceDisplayName(path: String): String =
+    path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }.take(28)
+
 @Composable
 internal fun AiEnhancedComposer(workspace: AiWorkspace, session: AiConversation) {
     val context = LocalContext.current
@@ -141,11 +144,11 @@ internal fun AiEnhancedComposer(workspace: AiWorkspace, session: AiConversation)
                 files.forEach { file ->
                     InputChip(selected = false, onClick = { inspect = file }, label = {
                         Text(file.name.take(18) + " · " + when (file.status) { "ready" -> "就绪"; "failed" -> "重试"; "uploading" -> "${file.sent * 100 / file.size.coerceAtLeast(1)}%"; else -> "准备中" }, style = MaterialTheme.typography.labelSmall)
-                    }, trailingIcon = { IconButton(onClick = { workspace.removeUpload(session, file) }, Modifier.size(32.dp)) { Icon(Icons.Default.Close, "移除 ${file.name}", Modifier.size(14.dp)) } })
+                    }, trailingIcon = { IconButton(onClick = { workspace.removeUpload(session, file) }, Modifier.size(40.dp)) { Icon(Icons.Default.Close, "移除 ${file.name}", Modifier.size(16.dp)) } })
                 }
             }
             if (references.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                references.forEach { path -> InputChip(false, { workspace.fileReferences[session.id] = references - path }, label = { Text("@" + path.substringAfterLast('\\').take(28), style = MaterialTheme.typography.labelSmall) }, trailingIcon = { Icon(Icons.Default.Close, "移除电脑文件引用", Modifier.size(14.dp)) }) }
+                references.forEach { path -> InputChip(false, { workspace.fileReferences[session.id] = references - path }, label = { Text("@" + aiReferenceDisplayName(path), style = MaterialTheme.typography.labelSmall) }, trailingIcon = { Icon(Icons.Default.Close, "移除电脑文件引用", Modifier.size(16.dp)) }) }
             }
             Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.background, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                 Column {

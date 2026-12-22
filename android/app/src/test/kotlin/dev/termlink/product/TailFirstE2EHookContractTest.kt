@@ -95,7 +95,7 @@ class TailFirstE2EHookContractTest {
     @Test
     fun productStateResponseContainsRequiredFieldsAndNoSensitiveFieldNames() {
         val productSource = readText(
-            locateAppRoot().resolve("src/main/kotlin/dev/termlink/product/ProductActivity.kt"),
+            locateAppRoot().resolve("src/main/kotlin/dev/termlink/product/ProductTailFirstBridge.kt"),
         )
         val stateResponse = productSource
             .substringAfter("private suspend fun tailFirstStateResponse(")
@@ -118,7 +118,7 @@ class TailFirstE2EHookContractTest {
     @Test
     fun productBridgeRefreshesForANewSessionAndOpensHistoryIdempotently() {
         val productSource = readText(
-            locateAppRoot().resolve("src/main/kotlin/dev/termlink/product/ProductActivity.kt"),
+            locateAppRoot().resolve("src/main/kotlin/dev/termlink/product/ProductTailFirstBridge.kt"),
         )
         val sessionWait = productSource
             .substringAfter("private suspend fun awaitNewTailFirstSession(")

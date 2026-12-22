@@ -3,6 +3,7 @@ package dev.termlink.product
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -10,6 +11,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteFileDownloaderTest {
+    @Test
+    fun onlyActiveAndResumableRecordsNeedDurableWriteAccess() {
+        val record = RemoteDownloadRecord(UUID.randomUUID(), UUID.randomUUID(), "pc", "/file", "file", false,
+            RemoteDownloadStatus.PREPARING, "content://provider/document/file")
+        for (status in RemoteDownloadStatus.entries.filter { it.isActive }) {
+            assertEquals(RemoteDocumentAccess.READ_WRITE, record.copy(status = status).documentAccess())
+        }
+        assertEquals(RemoteDocumentAccess.READ, record.copy(status = RemoteDownloadStatus.COMPLETED).documentAccess())
+        val failed = record.copy(status = RemoteDownloadStatus.FAILED)
+        assertEquals(RemoteDocumentAccess.NONE, failed.documentAccess())
+        val resumable = failed.copy(operationId = UUID.randomUUID())
+        assertEquals(RemoteDocumentAccess.READ_WRITE, resumable.documentAccess())
+        assertEquals(RemoteDocumentAccess.NONE, resumable.copy(status = RemoteDownloadStatus.CANCELLED).documentAccess())
+    }
+
     @Test
     fun zeroByteDownloadIsWrittenAndVerified() = runBlocking {
         val output = ByteArrayOutputStream()

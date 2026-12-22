@@ -20,7 +20,14 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -145,17 +152,27 @@ internal class AiWorkspace(
     var fileLocation by mutableStateOf<AiFileLocation?>(null)
 
     // Account-scoped preferences and the existing Keystore envelope also protect question drafts.
+    private val webUiStateCache = mutableMapOf<String, Pair<String, JSONObject>>()
     fun webUiState(session: AiConversation): JSONObject = runCatching {
         val host = catalogs[session.pcId]?.hostId.orEmpty()
+        val scopeKey = "$host:${session.pcId}"
+        webUiStateCache[session.id]?.let { (cachedScope, cachedState) ->
+            if (cachedScope == scopeKey) return sanitizeAiWebState(cachedState, session)
+            webUiStateCache.remove(session.id)
+        }
         val stored = JSONObject(unseal(preferences.getString("web:${session.id}", null) ?: return JSONObject()))
         if (stored.optString("host") != host || stored.optString("pc") != session.pcId.toString()) return JSONObject()
-        sanitizeAiWebState(stored.getJSONObject("state"), session)
+        val state = stored.getJSONObject("state")
+        webUiStateCache[session.id] = scopeKey to state
+        sanitizeAiWebState(state, session)
     }.getOrElse { JSONObject() }
 
     fun saveWebUiState(session: AiConversation, value: JSONObject) {
         check(!retired && selected == session.id)
+        val host = catalogs[session.pcId]?.hostId.orEmpty()
         val safe = sanitizeAiWebState(value, session)
-        val stored = JSONObject().put("host", catalogs[session.pcId]?.hostId.orEmpty()).put("pc", session.pcId.toString()).put("state", safe)
+        webUiStateCache[session.id] = "$host:${session.pcId}" to safe
+        val stored = JSONObject().put("host", host).put("pc", session.pcId.toString()).put("state", safe)
         preferences.edit().putString("web:${session.id}", seal(stored.toString())).apply()
     }
     val attachments = mutableStateMapOf<String, List<AiUpload>>()
@@ -168,6 +185,38 @@ internal class AiWorkspace(
     var notifyAttention: ((AiConversation, String) -> Unit)? = null
     var clearAttention: ((String) -> Unit)? = null
     private var attentionJob: kotlinx.coroutines.Job? = null
+    private val refreshPermits = Semaphore(3)
+
+    suspend fun refreshOnlinePcs(pcIds: List<UUID>) {
+        refreshPcs(pcIds.distinct()) { pcId -> refreshPc(pcId, null, batch = true) }
+    }
+
+    private suspend fun refreshBackgroundSessions(online: Set<UUID>) {
+        val groups = opened.filter { it.pcId in online && it.strategy == "native" }
+            .groupBy { it.pcId }
+        refreshPcs(groups.keys) { pcId ->
+            // refresh() guards loading per PC, so sessions on the same PC must run in order.
+            for (entry in groups.getValue(pcId)) {
+                if (retired || foreground || !notificationsEnabled) break
+                if (conversations[entry.sessionId]?.pcId == pcId) refreshPc(pcId, entry.sessionId, batch = true)
+            }
+        }
+    }
+
+    private suspend fun refreshPcs(pcIds: Collection<UUID>, refreshGroup: suspend (UUID) -> Unit) {
+        if (retired) return
+        // Inherit the UI dispatcher and the polling job's cancellation in both foreground and background.
+        supervisorScope {
+            pcIds.map { pcId ->
+                async {
+                    refreshPermits.withPermit {
+                        if (!retired) refreshGroup(pcId)
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
     fun watchInBackground(online: Set<UUID>) {
         saveDrafts()
         foreground = false; attentionJob?.cancel()
@@ -175,7 +224,7 @@ internal class AiWorkspace(
         if (!notificationsEnabled || retired) return
         attentionJob = scope.launch {
             while (!retired && notificationsEnabled && !foreground) {
-                opened.filter { it.pcId in online && it.strategy == "native" && conversations.containsKey(it.sessionId) }.forEach { refresh(it.pcId, it.sessionId) }
+                refreshBackgroundSessions(online)
                 kotlinx.coroutines.delay(6000)
             }
         }
@@ -255,7 +304,7 @@ internal class AiWorkspace(
         }
         check(editor.commit())
     }
-    private suspend fun nativeRequest(pcId: UUID, body: String): String {
+    private suspend fun nativeRequest(pcId: UUID, body: String, batch: Boolean = false): String {
         val request = JSONObject(body)
         val sessionId = request.optString("sessionId")
         val agentId = request.optString("agentId").ifBlank {
@@ -266,7 +315,10 @@ internal class AiWorkspace(
             (agentId.isBlank() || catalogs[pcId]?.requiresNativeUpgrade(aiAgentId(agentId)) != true)) {
             "此电脑尚未提供该 Agent 的原生接入，请升级电脑端后重新检测。"
         }
-        return repository.aiRequest(pcId, body)
+        // Resolve all workspace state above on the caller's UI dispatcher. A synchronous
+        // portion of one batch request must not block another PC from starting.
+        return if (batch) withContext(Dispatchers.IO) { repository.aiRequest(pcId, body) }
+            else repository.aiRequest(pcId, body)
     }
     private var retired = false
     val isRetired: Boolean get() = retired
@@ -303,7 +355,7 @@ internal class AiWorkspace(
         } }
         draftJob = scope.launch { snapshotFlow { listOf(drafts.toMap(), queued.toMap(), fileReferences.toMap(), uploadMetadata().toString()) }.collectLatest {
             delay(250)
-            saveDrafts()
+            saveDrafts(sync = false)
         } }
     }
 
@@ -316,7 +368,8 @@ internal class AiWorkspace(
         }) }
     }
 
-    private fun saveDrafts() {
+    private var lastSavedDraftPayload: String? = null
+    private fun saveDrafts(sync: Boolean = true) {
         if (retired) return
         runCatching {
             val queues = JSONObject().apply { queued.entries.take(64).forEach { (id, items) -> put(id, JSONArray().apply {
@@ -324,7 +377,11 @@ internal class AiWorkspace(
             }) } }
             val refs = JSONObject().apply { fileReferences.entries.take(64).forEach { (id, values) -> put(id, JSONArray(values.take(20))) } }
             val value = JSONObject().put("drafts", JSONObject(drafts.toMap())).put("queues", queues).put("references", refs).put("uploads", uploadMetadata())
-            check(preferences.edit().putString("drafts", seal(value.toString())).commit())
+            val encoded = value.toString()
+            if (!sync && encoded == lastSavedDraftPayload) return
+            val editor = preferences.edit().putString("drafts", seal(encoded))
+            if (sync) check(editor.commit()) else editor.apply()
+            lastSavedDraftPayload = encoded
         }.onFailure { error = "草稿尚未安全保存，请保留当前页面。" }
     }
 
@@ -616,7 +673,7 @@ internal class AiWorkspace(
         if (!clearPending) saveDrafts()
         draftJob?.cancel(); draftJob = null
         stopBackgroundWatch()
-        retired = true; runtimeAuthentications.clear(); runtimeAuthenticationReads.clear(); catalogs.clear(); conversations.clear(); drafts.clear(); unavailable.clear(); pending.clear(); busyPcs.clear(); cliDirectories.clear()
+        retired = true; webUiStateCache.clear(); lastSavedDraftPayload = null; runtimeAuthentications.clear(); runtimeAuthenticationReads.clear(); catalogs.clear(); conversations.clear(); drafts.clear(); unavailable.clear(); pending.clear(); busyPcs.clear(); cliDirectories.clear()
         questionDrafts.clear()
         queued.clear(); fileReferences.clear(); attachments.values.flatten().forEach { it.job?.cancel(); if (clearPending) it.file?.delete() }; attachments.clear()
         if (clearPending) preferences.edit().apply { remove("pending"); remove("drafts"); preferences.all.keys.filter { it.startsWith("web:") }.forEach(::remove) }.commit()
@@ -643,7 +700,11 @@ internal class AiWorkspace(
         return result.getJSONObject(if (action == "search") "search" else if (action == "diff.read") "diff" else if (action == "agent.features") "agentFeatures" else if (action == "history.actions") "historyActions" else "artifacts")
     }
 
-    suspend fun refresh(pcId: UUID, sessionId: String? = null) {
+    suspend fun refresh(pcId: UUID, sessionId: String? = null) = refreshPc(pcId, sessionId, batch = false)
+
+    private suspend fun refreshPc(pcId: UUID, sessionId: String?, batch: Boolean) {
+        currentCoroutineContext().ensureActive()
+        if (retired) return
         val agent = sessionId?.let { id -> conversations[id]?.let { aiAgentId(it.agentId, it.agent) }
             ?: opened.firstOrNull { it.pcId == pcId && it.sessionId == id }?.agentId }
         if (sessionId?.startsWith("remote:") == true || agent != null && catalogs[pcId]?.requiresNativeUpgrade(agent) == true) {
@@ -663,7 +724,8 @@ internal class AiWorkspace(
                 JSONObject().put("action", if (current?.capabilities?.watch == true && foreground && selected == sessionId) "watch" else if (current?.capabilities?.changes == true) "changes" else "poll").put("hostId", host).put("sessionId", sessionId)
                     .put("streamId", current?.streamId.orEmpty()).put("cursor", current?.cursor ?: "0")
                 else JSONObject().put("action", "catalog")
-            val result = JSONObject(nativeRequest(pcId, body.toString()))
+            val result = JSONObject(nativeRequest(pcId, body.toString(), batch = batch))
+            currentCoroutineContext().ensureActive()
             if (retired || blocked() || version != version(pcId)) return
             if (result.optString("error") == "SESSION_NOT_FOUND" && sessionId != null) conversations.remove(sessionId)
             accept(pcId, result)
@@ -671,6 +733,7 @@ internal class AiWorkspace(
             conversations.values.filter { it.pcId == pcId }.forEach(::drainQueue)
         } catch (failure: Exception) {
             if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
+            currentCoroutineContext().ensureActive()
             if (!retired && !blocked() && version == version(pcId)) {
                 unavailable[pcId] = true
                 error = "暂时无法连接电脑，正在重新确认状态。"
@@ -1027,7 +1090,7 @@ internal fun aiErrorLabel(code: String): String = when (code) {
     "AGENT_TIMEOUT", "SEND_OUTCOME_UNKNOWN" -> "Agent 未及时确认操作；请检查电脑端状态。"
     "AGENT_REPORTED_ERROR", "AGENT_REQUEST_REJECTED" -> "Agent 返回错误，请检查电脑端模型、认证或网络。"
     "AGENT_DESKTOP_AUTH_REQUIRED" -> "此模型需要 ZCode 桌面授权；当前桥接仅支持电脑上独立配置的 CLI API 模型。"
-    "AGENT_AUTH_REQUIRED" -> "Agent 尚未登录，请先在电脑端完成登录后重试；Grok 可运行 grok login。"
+    "AGENT_AUTH_REQUIRED" -> "Agent 尚未登录，请先在电脑端完成登录后重试（如 agy acp --login、grok login 等）。"
     "PERMISSION_REQUIRES_NEW_SESSION" -> "此 Agent 的授权方式需在新建对话时设置。"
     "APPROVAL_OPTION_UNSUPPORTED" -> "Agent 未提供单次允许选项，可拒绝本次请求；不会自动授予永久权限。"
     "CANCEL_OUTCOME_UNKNOWN" -> "Agent 未确认停止，连接已结束；可重新打开或恢复会话。"

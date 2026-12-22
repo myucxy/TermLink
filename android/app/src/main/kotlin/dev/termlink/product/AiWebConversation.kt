@@ -167,6 +167,7 @@ internal fun AiWebConversation(workspace: AiWorkspace, session: AiConversation, 
     var external by remember { mutableStateOf<String?>(null) }
     var generation by remember { mutableIntStateOf(0) }
     var updates by remember { mutableStateOf(AiWebUpdates()) }
+    var lastPushedJson by remember { mutableStateOf("") }
     val activeRequests = remember { mutableMapOf<String, Boolean>() }
     val download = rememberAiArtifactDownload(workspace, session)
 
@@ -181,14 +182,18 @@ internal fun AiWebConversation(workspace: AiWorkspace, session: AiConversation, 
         if (ready && valid()) {
             val payload = updates.encode(session, workspace.busy, workspace.uncertain, dark, scale)
             if (payload.optBoolean("reset")) payload.put("uiState", workspace.webUiState(session))
-            view?.evaluateJavascript("window.termlinkUpdate?.(JSON.parse(${JSONObject.quote(payload.toString())}))", null)
+            val encoded = payload.toString()
+            if (encoded != lastPushedJson) {
+                lastPushedJson = encoded
+                view?.evaluateJavascript("window.termlinkUpdate?.(JSON.parse(${JSONObject.quote(encoded)}))", null)
+            }
         }
     }
-    DisposableEffect(Unit) { onDispose { ready = false; view?.stopLoading(); view?.destroy(); view = null } }
+    DisposableEffect(Unit) { onDispose { ready = false; lastPushedJson = ""; activeRequests.clear() } }
     Column(modifier.fillMaxWidth()) {
         if (failure.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             Text(failure, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = { failure = ""; ready = false; generation++ }) { Text(stringResource(R.string.ai_ui_reload)) }
+            TextButton(onClick = { failure = ""; ready = false; lastPushedJson = ""; activeRequests.clear(); generation++ }) { Text(stringResource(R.string.ai_ui_reload)) }
         }
         key(generation) {
             AndroidView(modifier = Modifier.weight(1f).fillMaxWidth(), factory = { ctx ->
@@ -214,7 +219,7 @@ internal fun AiWebConversation(workspace: AiWorkspace, session: AiConversation, 
                             if (request.isForMainFrame) { ready = false; failure = "会话页面加载失败，草稿已保留。" }
                         }
                         override fun onRenderProcessGone(web: WebView, detail: RenderProcessGoneDetail): Boolean {
-                            ready = false; failure = "页面渲染已停止，可重新加载。"; web.destroy(); if (view === web) view = null
+                            ready = false; lastPushedJson = ""; activeRequests.clear(); failure = "页面渲染已停止，可重新加载。"; web.destroy(); if (view === web) view = null
                             return true
                         }
                     }
@@ -234,7 +239,7 @@ internal fun AiWebConversation(workspace: AiWorkspace, session: AiConversation, 
                                 val action = request.getString("action")
                                 val text = request.optString("text")
                                 val value: Any = when (action) {
-                                    "ready" -> { updates = AiWebUpdates(); ready = true; true }
+                                    "ready" -> { updates = AiWebUpdates(); lastPushedJson = ""; ready = true; true }
                                     "back-state" -> { webCanGoBack = request.optBoolean("canGoBack"); true }
                                     "ui-state" -> { workspace.saveWebUiState(active, request.getJSONObject("state")); true }
                                     "copy" -> { require(text.length <= 1048577); (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("AI", text)); true }

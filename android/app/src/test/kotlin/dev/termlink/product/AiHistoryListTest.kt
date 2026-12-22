@@ -19,10 +19,20 @@ class AiHistoryListTest {
         val uuid = UUID.randomUUID().toString()
         assertEquals(uuid, aiNativeHistoryId("codex", uuid))
         assertEquals(uuid, aiNativeHistoryId("claude", uuid))
-        for ((agent, id) in listOf("opencode" to "ses_../secret", "opencode" to "ses_", "opencode" to uuid, "codex" to "ses_history_123")) {
+        assertEquals(uuid, aiNativeHistoryId("agy", uuid))
+        assertEquals("conv_123:abc", aiNativeHistoryId("gemini", "conv_123:abc"))
+        assertEquals("sess-42", aiNativeHistoryId("copilot", "sess-42"))
+        assertEquals("sess_0ef7a216-5acd-4da2-af64-1a4f76d2ad31", aiNativeHistoryId("zcode", "sess_0ef7a216-5acd-4da2-af64-1a4f76d2ad31"))
+        for ((agent, id) in listOf(
+            "opencode" to "ses_../secret", "opencode" to "ses_", "opencode" to uuid,
+            "codex" to "ses_history_123", "agy" to "not-a-uuid",
+            "gemini" to "../secret", "copilot" to "a/b", "zcode" to "../secret"
+        )) {
             assertTrue(runCatching { aiNativeHistoryId(agent, id) }.isFailure)
         }
         assertEquals("OpenCode", aiAgentName("opencode"))
+        assertEquals("Grok Build", aiEntryAgent(AiOpened(UUID.randomUUID(), "s1", agentId = "grok"), null))
+        assertEquals("Antigravity", aiEntryAgent(AiOpened(UUID.randomUUID(), "s2", agentId = "agy"), null))
     }
     @Test fun deviceGroupsLocateCorrectPcAndKeepCatalogBrowsingSeparateFromOpenedViews() {
         val pc = UUID.randomUUID(); val other = UUID.randomUUID()
@@ -116,5 +126,12 @@ class AiHistoryListTest {
             assertEquals("codex", restored.opened.single().agentId)
             assertTrue(restored.conversations.isEmpty()); assertFalse(prefs.getString("opened", "")!!.contains("原生标题"))
         } finally { scope.cancel(); prefs.edit().clear().commit() }
+    }
+
+    @Test fun fileReferenceChipExtractsBasenameAcrossWindowsAndPosixPaths() {
+        assertEquals("App.kt", aiReferenceDisplayName("C:\\Users\\dev\\project\\App.kt"))
+        assertEquals("session_snapshot.go", aiReferenceDisplayName("/Volumes/work/代码/AIObject/TermLink/session_snapshot.go"))
+        assertEquals("dir", aiReferenceDisplayName("/tmp/dir/"))
+        assertEquals("a".repeat(28), aiReferenceDisplayName("/tmp/" + "a".repeat(40)))
     }
 }

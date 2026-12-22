@@ -16,24 +16,24 @@ class TailFirstImeStabilityTest {
             workingDirectory.resolve("app"),
             workingDirectory.resolve("android/app"),
         ).first { Files.isRegularFile(it.resolve("build.gradle.kts")) && Files.isDirectory(it.resolve("src/main")) }
-        val source = Files.newBufferedReader(
-            appRoot.resolve("src/main/kotlin/dev/termlink/product/ProductActivity.kt"),
-        ).use { it.readText() }
-        val showImeOperation = source
+        val productDir = appRoot.resolve("src/main/kotlin/dev/termlink/product")
+        val bridgeSource = Files.newBufferedReader(productDir.resolve("ProductTailFirstBridge.kt")).use { it.readText() }
+        val sessionsSource = Files.newBufferedReader(productDir.resolve("ProductSessionsPage.kt")).use { it.readText() }
+        val activitySource = Files.newBufferedReader(productDir.resolve("ProductActivity.kt")).use { it.readText() }
+        val source = listOf(activitySource, bridgeSource, sessionsSource).joinToString("\n")
+        val showImeOperation = bridgeSource
             .substringAfter("\"show_ime\" -> {")
             .substringBefore("else -> tailFirstFailure")
-        val stabilityWait = source
+        val stabilityWait = bridgeSource
             .substringAfter("private suspend fun awaitStableTailFirstIme(")
             .substringBefore("private suspend fun awaitTranscriptChange(")
-        val timeoutFailure = source
+        val timeoutFailure = bridgeSource
             .substringAfter("private fun tailFirstImeStabilityFailure(")
             .substringBefore("private fun tailFirstFailure(")
-        val terminalSurface = source
+        val terminalSurface = sessionsSource
             .substringAfter("private fun TerminalSurface(")
-            .substringBefore("private fun ActivityPage(")
-        val imeRequest = source
-            .substringAfter("private fun requestTailFirstTerminalIme(")
-            .substringBefore("@Composable\nprivate fun ActivityPage(")
+        val imeRequest = bridgeSource
+            .substringAfter("internal fun requestTailFirstTerminalIme(")
 
         assertFalse(showImeOperation.contains("delay(750)"))
         assertTrue(showImeOperation.contains("awaitStableTailFirstIme(surface)"))

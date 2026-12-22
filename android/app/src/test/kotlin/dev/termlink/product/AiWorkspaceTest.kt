@@ -4,16 +4,21 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.yield
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -24,6 +29,137 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26])
 class AiWorkspaceTest {
+    @Test fun overlappingBatchesShareThreePermitsAndCancellationReleasesThem(): Unit = runBlocking {
+        val pcs = List(5) { UUID.randomUUID() }
+        val prefs = ApplicationProvider.getApplicationContext<Context>()
+            .getSharedPreferences("ai-batches-" + pcs.first(), Context.MODE_PRIVATE)
+        val started = CopyOnWriteArrayList<UUID>()
+        val threeStarted = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val active = AtomicInteger()
+        val peak = AtomicInteger()
+        val repository = object : ProductRepository by UnavailableProductRepository() {
+            override suspend fun aiRequest(pcId: UUID, body: String): String {
+                started += pcId
+                val count = active.incrementAndGet()
+                peak.updateAndGet { maxOf(it, count) }
+                try {
+                    if (count == 3) threeStarted.complete(Unit)
+                    finish.await()
+                    return """{"hostId":"$pcId","agents":[],"sessions":[]}"""
+                } finally { active.decrementAndGet() }
+            }
+        }
+        val workspace = AiWorkspace(repository, this, prefs)
+        try {
+            withTimeout(5_000) {
+                val first = launch { workspace.refreshOnlinePcs(pcs.take(2)) }
+                val second = launch { workspace.refreshOnlinePcs(pcs.drop(2)) }
+                threeStarted.await()
+                yield()
+                assertEquals(3, started.size)
+                first.cancel()
+                second.cancelAndJoin()
+                first.join()
+                assertEquals(0, active.get())
+                assertTrue(workspace.unavailable.isEmpty())
+                assertTrue(workspace.catalogs.isEmpty())
+                started.clear()
+                finish.complete(Unit)
+                workspace.refreshOnlinePcs(pcs + pcs.first())
+                assertEquals(pcs.size, started.size)
+                assertEquals(pcs.toSet(), workspace.catalogs.keys.toSet())
+                assertEquals(3, peak.get())
+            }
+        } finally { workspace.retire(); prefs.edit().clear().commit() }
+    }
+
+    @Test fun slowAndTimedOutPcsDoNotHoldUpOtherCatalogsOrRepopulateRetiredState(): Unit = runBlocking {
+        val slow = UUID.randomUUID()
+        val timeout = UUID.randomUUID()
+        val offline = UUID.randomUUID()
+        val healthy = UUID.randomUUID()
+        val finish = CountDownLatch(1)
+        val slowStarted = CompletableDeferred<Unit>()
+        val prefs = ApplicationProvider.getApplicationContext<Context>()
+            .getSharedPreferences("ai-isolation-$slow", Context.MODE_PRIVATE)
+        val repository = object : ProductRepository by UnavailableProductRepository() {
+            override suspend fun aiRequest(pcId: UUID, body: String): String {
+                when (pcId) {
+                    slow -> {
+                        slowStarted.complete(Unit)
+                        assertTrue(finish.await(5, TimeUnit.SECONDS))
+                    }
+                    timeout -> withTimeout(1) { awaitCancellation() }
+                    offline -> throw IOException("offline")
+                }
+                return """{"hostId":"$pcId","agents":[],"sessions":[]}"""
+            }
+        }
+        val workspace = AiWorkspace(repository, this, prefs)
+        try {
+            withTimeout(5_000) {
+                val batch = launch { workspace.refreshOnlinePcs(listOf(slow, timeout, offline, healthy)) }
+                slowStarted.await()
+                while (healthy !in workspace.catalogs || workspace.unavailable.size < 2) yield()
+                assertEquals(setOf(timeout, offline), workspace.unavailable.keys.toSet())
+                assertTrue(batch.isActive)
+                workspace.retire()
+                finish.countDown()
+                batch.join()
+                assertTrue(workspace.catalogs.isEmpty())
+            }
+        } finally {
+            finish.countDown()
+            if (!workspace.isRetired) workspace.retire()
+            prefs.edit().clear().commit()
+        }
+    }
+
+    @Test fun backgroundPollsComputersConcurrentlyAndSessionsOnEachComputerInOrder(): Unit = runBlocking {
+        val firstPc = UUID.randomUUID()
+        val otherPc = UUID.randomUUID()
+        val first = UUID.randomUUID().toString()
+        val next = UUID.randomUUID().toString()
+        val other = UUID.randomUUID().toString()
+        val polls = CopyOnWriteArrayList<String>()
+        val finishFirst = CompletableDeferred<Unit>()
+        val prefs = ApplicationProvider.getApplicationContext<Context>()
+            .getSharedPreferences("ai-background-$firstPc", Context.MODE_PRIVATE)
+        val repository = object : ProductRepository by UnavailableProductRepository() {
+            override suspend fun aiRequest(pcId: UUID, body: String): String {
+                val request = JSONObject(body)
+                assertEquals("poll", request.getString("action"))
+                val id = request.getString("sessionId")
+                polls += id
+                if (id == first) finishFirst.await()
+                return """{"hostId":"$pcId"}"""
+            }
+        }
+        val workspace = AiWorkspace(repository, this, prefs)
+        fun open(pc: UUID, id: String) {
+            workspace.catalogs[pc] = AiCatalog(pc.toString(), emptyList(), emptyList())
+            workspace.open(AiConversation(id, pc, "fixture", "/work", "idle", "", 1L, true,
+                emptyList(), emptyList(), false))
+        }
+        try {
+            open(firstPc, first)
+            open(firstPc, next)
+            open(otherPc, other)
+            open(UUID.randomUUID(), UUID.randomUUID().toString())
+            workspace.setNotifications(true)
+            workspace.watchInBackground(setOf(firstPc, otherPc))
+            withTimeout(5_000) {
+                while (polls.size < 2) yield()
+                assertEquals(setOf(first, other), polls.toSet())
+                finishFirst.complete(Unit)
+                while (polls.size < 3) yield()
+                assertEquals(next, polls.last())
+                assertEquals(3, polls.size)
+            }
+        } finally { workspace.retire(); prefs.edit().clear().commit() }
+    }
+
     @Test fun recoveringQueuedTextPreservesExistingDraftAndRefusesOverflow() {
         val prefs = ApplicationProvider.getApplicationContext<Context>().getSharedPreferences("draft-review-" + UUID.randomUUID(), Context.MODE_PRIVATE)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)

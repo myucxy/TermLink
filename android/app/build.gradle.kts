@@ -282,13 +282,11 @@ android {
     namespace = "dev.termlink.harness"
     compileSdk = 36
 
-    val appShipBaseUrl = providers.gradleProperty("termlinkAppShipBaseUrl")
+    val appShipOverride = providers.gradleProperty("termlinkAppShipBaseUrl")
         .orElse(providers.environmentVariable("TERMLINK_APPSHIP_BASE_URL"))
         .orElse(providers.environmentVariable("APPSHIP_BASE_URL"))
-        .orElse("https://appship.kget.cc:8910")
-        .get()
-        .replace("\\", "\\\\")
-        .replace("\"", "\\\"")
+        .orNull
+    val appShipBaseUrl = appShipOverride ?: "https://appship.kget.cc:8910"
     val releaseStoreFile = providers.gradleProperty("termlinkReleaseStoreFile")
         .orElse(providers.environmentVariable("TERMLINK_RELEASE_STORE_FILE"))
         .orNull
@@ -327,7 +325,8 @@ android {
     }
 
     defaultConfig {
-        buildConfigField("String", "TERMLINK_APPSHIP_BASE_URL", "\"$appShipBaseUrl\"")
+        buildConfigField("String", "TERMLINK_APPSHIP_BASE_URL", buildConfigString(appShipBaseUrl))
+        buildConfigField("boolean", "TERMLINK_APPSHIP_EXPLICIT_OVERRIDE", (appShipOverride != null).toString())
     }
 
     buildTypes {
