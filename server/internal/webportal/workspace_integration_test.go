@@ -328,6 +328,9 @@ func TestWorkspacePostgresThroughTLSProxy(t *testing.T) {
 	if _, err := repo.SessionRoute(ctx, ownerID, deviceID, activeSession); !errors.Is(err, store.ErrDenied) {
 		t.Fatalf("unscoped browser device must not have terminal authority: %v", err)
 	}
+	if _, err := repo.SessionControlPolicy(ctx, ownerID, deviceID, activeSession); !errors.Is(err, store.ErrDenied) {
+		t.Fatalf("unscoped browser device must not have control policy authority: %v", err)
+	}
 	if routes, err := repo.SessionRoutes(ctx, ownerID, deviceID, []uuid.UUID{activeSession}); err != nil || len(routes) != 0 {
 		t.Fatalf("unscoped browser device must not have batch terminal authority: %v %v", routes, err)
 	}
@@ -335,6 +338,16 @@ func TestWorkspacePostgresThroughTLSProxy(t *testing.T) {
 	route, err := repo.SessionRoute(terminalContext, ownerID, deviceID, activeSession)
 	if err != nil || route.Permission != "MANAGE" || route.PCDeviceID != freshDevice {
 		t.Fatalf("browser terminal route must be MANAGE under auto-trust: %+v %v", route, err)
+	}
+	policy, err := repo.SessionControlPolicy(terminalContext, ownerID, deviceID, activeSession)
+	if err != nil || !policy.Valid() || policy.PCDeviceID != freshDevice {
+		t.Fatalf("browser control policy must succeed when scoped: %+v %v", policy, err)
+	}
+	if _, err := repo.SessionControlPolicy(terminalContext, ownerID, deviceID, deletedSession); !errors.Is(err, store.ErrDenied) {
+		t.Fatalf("browser control policy must reject deleted session: %v", err)
+	}
+	if _, err := repo.SessionControlPolicy(terminalContext, otherID, deviceID, activeSession); !errors.Is(err, store.ErrDenied) {
+		t.Fatalf("foreign account received control policy: %v", err)
 	}
 	if routes, err := repo.SessionRoutes(terminalContext, ownerID, deviceID, []uuid.UUID{activeSession, deletedSession}); err != nil || len(routes) != 1 || routes[activeSession].Permission != "MANAGE" {
 		t.Fatalf("browser batched routes must retain only the live authorized session: %+v %v", routes, err)

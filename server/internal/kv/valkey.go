@@ -223,15 +223,19 @@ local current=redis.call('GET',KEYS[1])
 local clock=redis.call('TIME')
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
 local expires=now+tonumber(ARGV[3])
+local collaborative=ARGV[5]~='0'
 if current then
   redis.call('ZREMRANGEBYSCORE',KEYS[3],'-inf',now)
+  local separator=string.find(current,'|',1,true)
+  local current_holder=separator and string.sub(current,1,separator-1) or ''
   if redis.call('ZCARD',KEYS[3])==0 then
-    local separator=string.find(current,'|',1,true)
-    local legacy_holder=separator and string.sub(current,1,separator-1) or ''
     local legacy_ttl=redis.call('PTTL',KEYS[1])
-    if legacy_holder~='' and legacy_ttl>0 then
-      redis.call('ZADD',KEYS[3],now+legacy_ttl,legacy_holder)
+    if current_holder~='' and legacy_ttl>0 then
+      redis.call('ZADD',KEYS[3],now+legacy_ttl,current_holder)
     end
+  end
+  if not collaborative and current_holder~=ARGV[1] then
+    return nil
   end
   redis.call('ZADD',KEYS[3],expires,ARGV[1])
   local latest=redis.call('ZRANGE',KEYS[3],-1,-1,'WITHSCORES')
@@ -265,10 +269,17 @@ return value`)
 
 // Acquire atomically creates or joins the session's shared control lease. A
 // join preserves the first holder's compatibility field, lease ID, and fencing
-// version while registering the joining Android as an independently releasable
+// version while registering the joining device as an independently releasable
 // participant. Authorization and the account boundary are enforced by the API
 // and durable store before this account-scoped primitive is used.
 func (v *Valkey) Acquire(ctx context.Context, sessionID, holderID uuid.UUID, duration time.Duration) (Lease, error) {
+	return v.AcquireWithMode(ctx, sessionID, holderID, duration, true)
+}
+
+// AcquireWithMode atomically creates or (when collaborative is true, or when
+// the caller is already the primary holder) refreshes the session control lease.
+// Non-collaborative modes (SINGLE/TAKEOVER) reject other devices with ErrLeaseHeld.
+func (v *Valkey) AcquireWithMode(ctx context.Context, sessionID, holderID uuid.UUID, duration time.Duration, collaborative bool) (Lease, error) {
 	key := "lease:" + sessionID.String()
 	leaseID := uuid.New()
 	version := ""
@@ -282,8 +293,12 @@ func (v *Valkey) Acquire(ctx context.Context, sessionID, holderID uuid.UUID, dur
 		}
 		version = strconv.FormatInt(allocated, 10)
 	}
+	modeArg := "0"
+	if collaborative {
+		modeArg = "1"
+	}
 	now := time.Now().UTC()
-	value, err := acquireScript.Run(ctx, v.Client, []string{key, key + ":version", key + ":participants"}, holderID.String(), leaseID.String(), duration.Milliseconds(), version).Text()
+	value, err := acquireScript.Run(ctx, v.Client, []string{key, key + ":version", key + ":participants"}, holderID.String(), leaseID.String(), duration.Milliseconds(), version, modeArg).Text()
 	if errors.Is(err, redis.Nil) {
 		return Lease{}, ErrLeaseHeld
 	}
@@ -452,11 +467,24 @@ func parseLeaseValue(sessionID uuid.UUID, value string) (Lease, error) {
 }
 
 var renewScript = redis.NewScript(`
-if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+local current=redis.call('GET',KEYS[1])
+if not current or current~=ARGV[1] then return 0 end
 local clock=redis.call('TIME')
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
 local expires=now+tonumber(ARGV[3])
 redis.call('ZREMRANGEBYSCORE',KEYS[2],'-inf',now)
+if redis.call('ZCARD',KEYS[2])==0 then
+  local separator=string.find(current,'|',1,true)
+  local legacy_holder=separator and string.sub(current,1,separator-1) or ''
+  local legacy_ttl=redis.call('PTTL',KEYS[1])
+  if legacy_holder==ARGV[2] and legacy_ttl>0 then
+    redis.call('ZADD',KEYS[2],now+legacy_ttl,legacy_holder)
+  else
+    return 0
+  end
+end
+local score=redis.call('ZSCORE',KEYS[2],ARGV[2])
+if not score or tonumber(score)<=now then return 0 end
 redis.call('ZADD',KEYS[2],expires,ARGV[2])
 local latest=redis.call('ZRANGE',KEYS[2],-1,-1,'WITHSCORES')
 if latest[2] and tonumber(latest[2])>expires then

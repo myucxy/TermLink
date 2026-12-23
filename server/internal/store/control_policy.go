@@ -42,14 +42,18 @@ func (s *Postgres) SessionControlPolicy(ctx context.Context, userID, deviceID, s
 		FROM sessions session
 		JOIN pcs pc ON pc.id=session.pc_id
 		JOIN users account ON account.id=pc.owner_user_id AND account.status='ACTIVE'
-		JOIN devices owner_device ON owner_device.id=pc.device_id AND owner_device.trust_state='TRUSTED'
+		JOIN devices owner_device ON owner_device.id=pc.device_id AND owner_device.user_id=$3
+		  AND owner_device.trust_state='TRUSTED'
+		  AND owner_device.disabled_at IS NULL AND owner_device.revoked_at IS NULL
 		JOIN devices actor ON actor.id=$2 AND actor.user_id=$3 AND actor.trust_state='TRUSTED'
+		  AND actor.disabled_at IS NULL AND actor.revoked_at IS NULL
 		LEFT JOIN device_grants device_grant ON device_grant.pc_id=pc.id AND device_grant.device_id=actor.id
 		  AND (device_grant.expires_at IS NULL OR device_grant.expires_at>now())
 		WHERE session.id=$1 AND pc.owner_user_id=$3 AND pc.remote_routing_enabled
 		  AND session.deleted_at IS NULL
-		  AND ($4 OR pc.device_id=actor.id OR device_grant.device_id IS NOT NULL)`,
-		sessionID, deviceID, userID, s.AutoTrustDevices).Scan(
+		  AND CASE WHEN actor.device_type='WEB' THEN $5 AND $4 AND session.state<>'DELETED' AND 'host_session_catalog_v1'=ANY(pc.capabilities)
+		           ELSE $4 OR pc.device_id=actor.id OR device_grant.device_id IS NOT NULL END`,
+		sessionID, deviceID, userID, s.AutoTrustDevices, workspaceTerminalRoute(ctx)).Scan(
 		&policy.Mode, &policy.LocalPriority, &policy.PolicyVersion, &policy.PCID,
 		&policy.PCDeviceID, &policy.GrantExpiresAt,
 	)

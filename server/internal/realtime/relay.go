@@ -396,7 +396,11 @@ func (h *Hub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		// The portal has already checked exact Origin and redeemed a ticket.
 		return browser == (r.Header.Get("Origin") != "")
 	}}
-	socket, err := upgrader.Upgrade(w, r, nil)
+	var upgradeHeaders http.Header
+	if browser && principal.BrowserClearCookie != "" {
+		upgradeHeaders = http.Header{"Set-Cookie": []string{principal.BrowserClearCookie}}
+	}
+	socket, err := upgrader.Upgrade(w, r, upgradeHeaders)
 	if err != nil {
 		return
 	}
@@ -1196,7 +1200,7 @@ func (p *peer) controlPolicy(ctx context.Context, sessionID uuid.UUID, route sto
 			PCID: route.PCDeviceID, PCDeviceID: route.PCDeviceID, GrantExpiresAt: route.GrantExpiresAt,
 		}, nil
 	}
-	policy, err := p.hub.policyStore.SessionControlPolicy(ctx, p.principal.UserID, p.principal.Device.ID, sessionID)
+	policy, err := p.hub.policyStore.SessionControlPolicy(p.sessionRouteContext(ctx), p.principal.UserID, p.principal.Device.ID, sessionID)
 	if err != nil || !policy.Valid() || policy.PCDeviceID != route.PCDeviceID {
 		if err != nil && !errors.Is(err, store.ErrDenied) && !errors.Is(err, store.ErrNotFound) &&
 			ok && cached.policy.Valid() && cached.policy.PCDeviceID == route.PCDeviceID &&

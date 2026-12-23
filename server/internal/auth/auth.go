@@ -170,14 +170,24 @@ type Principal struct {
 	UserID                 uuid.UUID
 	Device                 Device
 	BrowserTerminalExpires time.Time
+	BrowserClearCookie     string
 }
 
 type principalKey struct{}
 
 // WithBrowserRelayDevice carries an already verified browser principal from
 // the same-origin ticket redeemer to the Relay upgrade handler.
-func WithBrowserRelayDevice(r *http.Request, device Device, terminalExpires time.Time) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), principalKey{}, Principal{UserID: device.UserID, Device: device, BrowserTerminalExpires: terminalExpires}))
+func WithBrowserRelayDevice(r *http.Request, device Device, terminalExpires time.Time, clearCookie ...string) *http.Request {
+	cookie := ""
+	if len(clearCookie) > 0 {
+		cookie = clearCookie[0]
+	}
+	return r.WithContext(context.WithValue(r.Context(), principalKey{}, Principal{
+		UserID:                 device.UserID,
+		Device:                 device,
+		BrowserTerminalExpires: terminalExpires,
+		BrowserClearCookie:     cookie,
+	}))
 }
 
 func PrincipalFromContext(ctx context.Context) (Principal, bool) {

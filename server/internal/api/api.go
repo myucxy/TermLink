@@ -30,6 +30,7 @@ import (
 	"github.com/termlink/termlink/server/internal/accountdeletion"
 	"github.com/termlink/termlink/server/internal/agentupdate"
 	"github.com/termlink/termlink/server/internal/auth"
+	"github.com/termlink/termlink/server/internal/controllease"
 	"github.com/termlink/termlink/server/internal/humanverification"
 	"github.com/termlink/termlink/server/internal/kv"
 	"github.com/termlink/termlink/server/internal/presence"
@@ -1611,6 +1612,18 @@ func (a *API) subscribeSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, map[string]any{"token": token, "permission": permission, "expires_at": expires})
 }
 
+func (a *API) leaseService() controllease.Service {
+	return controllease.Service{
+		Store:       a.Store,
+		Coordinator: a.Valkey,
+		OnRollback: func(ctx context.Context, stage string, err error, sessionID, leaseID uuid.UUID) {
+			logAPIFailure(ctx, slog.LevelWarn, "roll back lease renewal",
+				stage, err,
+				slog.String("session_id", sessionID.String()), slog.String("lease_id", leaseID.String()))
+		},
+	}
+}
+
 func (a *API) acquireLease(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
 	sessionID, err := uuid.Parse(r.PathValue("id"))
@@ -1618,27 +1631,18 @@ func (a *API) acquireLease(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, 400, "INVALID_SESSION_ID", err)
 		return
 	}
-	permission, err := a.Store.SessionPermission(r.Context(), p.UserID, p.Device.ID, sessionID)
+	lease, err := a.leaseService().Acquire(r.Context(), p.UserID, p.Device.ID, sessionID, 30*time.Second, traceID(r.Context()))
 	if err != nil {
-		writeStoreError(w, r, err)
-		return
-	}
-	if permission != "CONTROL" && permission != "MANAGE" {
-		writeError(w, r, 403, "CONTROL_NOT_GRANTED", store.ErrDenied)
-		return
-	}
-	lease, err := a.Valkey.Acquire(r.Context(), sessionID, p.Device.ID, 30*time.Second)
-	if err != nil {
-		if errors.Is(err, kv.ErrLeaseHeld) {
+		switch {
+		case errors.Is(err, controllease.ErrPermissionDenied):
+			writeError(w, r, 403, "CONTROL_NOT_GRANTED", store.ErrDenied)
+		case errors.Is(err, controllease.ErrLeaseHeld):
 			writeError(w, r, 409, "LEASE_HELD", err)
-		} else {
+		case errors.Is(err, controllease.ErrUnavailable):
 			writeError(w, r, 503, "LEASE_UNAVAILABLE", err)
+		default:
+			writeStoreError(w, r, err)
 		}
-		return
-	}
-	if err := a.Store.SaveLease(r.Context(), p.UserID, p.Device.ID, lease.ID, lease.SessionID, lease.HolderDeviceID, lease.ExpiresAt, lease.Version, "lease.acquire", traceID(r.Context())); err != nil {
-		_, _, _ = a.Valkey.ReleaseForDevice(r.Context(), lease, p.Device.ID)
-		writeStoreError(w, r, err)
 		return
 	}
 	writeJSON(w, 201, lease)
@@ -1675,14 +1679,27 @@ func (a *API) getLease(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusBadRequest, "INVALID_DEVICE_ID", errors.New("invalid sender device ID"))
 			return
 		}
+		if !store.IsPCAgentDeviceType(p.Device.Type) {
+			writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
+			return
+		}
+		ownerPolicy, ownerErr := a.Store.SessionControlPolicy(r.Context(), p.UserID, p.Device.ID, sessionID)
+		if ownerErr != nil || ownerPolicy.PCDeviceID != p.Device.ID {
+			writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
+			return
+		}
+		// Only the verified owning PC may ask whether a WEB workspace sender
+		// currently holds control authority on its session; unscoped WEB
+		// lookups remain denied everywhere else.
+		senderCtx := store.WithWorkspaceTerminalRoute(r.Context())
 		var permissionErr, policyErr error
 		senderPermission, permissionErr = a.Store.SessionPermission(
-			r.Context(), p.UserID, senderID, sessionID,
+			senderCtx, p.UserID, senderID, sessionID,
 		)
 		policy, policyErr = a.Store.SessionControlPolicy(
-			r.Context(), p.UserID, senderID, sessionID,
+			senderCtx, p.UserID, senderID, sessionID,
 		)
-		if permissionErr != nil || policyErr != nil || !store.IsPCAgentDeviceType(p.Device.Type) || policy.PCDeviceID != p.Device.ID {
+		if permissionErr != nil || policyErr != nil || policy.PCDeviceID != p.Device.ID {
 			writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
 			return
 		}
@@ -1777,82 +1794,25 @@ func (a *API) renewLease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	permission, permissionErr := a.Store.SessionPermission(r.Context(), p.UserID, p.Device.ID, sessionID)
-	if permissionErr != nil && !errors.Is(permissionErr, store.ErrDenied) {
-		// A transient authority-store failure must not destructively release a
-		// lease that may still be valid. Fail the renewal and let its short TTL
-		// or a later authoritative check decide the lease state.
-		writeStoreError(w, r, permissionErr)
+	result, err := a.leaseService().Renew(r.Context(), p.UserID, p.Device.ID, sessionID, leaseID, 30*time.Second, traceID(r.Context()))
+	if err != nil {
+		switch {
+		case errors.Is(err, controllease.ErrPermissionDenied):
+			writeError(w, r, 403, "CONTROL_NOT_GRANTED", store.ErrDenied)
+		case errors.Is(err, controllease.ErrLeaseNotHeld):
+			writeError(w, r, 409, "LEASE_NOT_HELD", store.ErrConflict)
+		case errors.Is(err, controllease.ErrUnavailable):
+			writeError(w, r, 503, "LEASE_UNAVAILABLE", err)
+		default:
+			writeStoreError(w, r, err)
+		}
 		return
 	}
-	if permissionErr != nil || permission != "CONTROL" && permission != "MANAGE" {
-		// A downgrade, expiry, route disable, or device revocation invalidates
-		// the lease before it can be extended. Best-effort cleanup prevents the
-		// stale holder from blocking an authorized controller for another TTL.
-		existing, leaseErr := a.Valkey.GetLease(r.Context(), sessionID)
-		if leaseErr != nil && !errors.Is(leaseErr, redis.Nil) {
-			writeError(w, r, 503, "LEASE_UNAVAILABLE", leaseErr)
-			return
-		}
-		if leaseErr == nil && existing.ID == leaseID {
-			accepted, released, releaseErr := a.Valkey.ReleaseForDevice(r.Context(), existing, p.Device.ID)
-			if releaseErr != nil {
-				writeError(w, r, 503, "LEASE_UNAVAILABLE", releaseErr)
-				return
-			}
-			if accepted && !released {
-				writeError(w, r, 403, "CONTROL_NOT_GRANTED", store.ErrDenied)
-				return
-			}
-		}
-		if err := a.Store.DeleteLease(r.Context(), p.UserID, p.Device.ID, sessionID, leaseID, "lease.revoke.permission", traceID(r.Context())); err != nil {
-			writeStoreError(w, r, err)
-			return
-		}
-		writeError(w, r, 403, "CONTROL_NOT_GRANTED", store.ErrDenied)
-		return
-	}
-	lease, err := a.Valkey.GetLease(r.Context(), sessionID)
-	if errors.Is(err, redis.Nil) {
-		if err := a.Store.DeleteLease(r.Context(), p.UserID, p.Device.ID, sessionID, leaseID, "lease.release", traceID(r.Context())); err != nil {
-			writeStoreError(w, r, err)
-			return
-		}
+	if result.Expired {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if err != nil {
-		writeError(w, r, 503, "LEASE_UNAVAILABLE", err)
-		return
-	}
-	if lease.ID != leaseID {
-		writeError(w, r, 409, "LEASE_NOT_HELD", store.ErrConflict)
-		return
-	}
-	lease, err = a.Valkey.RenewForDevice(r.Context(), lease, p.Device.ID, 30*time.Second)
-	if err != nil {
-		writeError(w, r, 409, "LEASE_NOT_HELD", err)
-		return
-	}
-	if err := a.Store.SaveLease(r.Context(), p.UserID, p.Device.ID, lease.ID, lease.SessionID, lease.HolderDeviceID, lease.ExpiresAt, lease.Version, "", traceID(r.Context())); err != nil {
-		// Valkey is the live arbitration point, but PostgreSQL is the durable
-		// fencing record. Do not leave a newly extended cache lease active when
-		// its durable renewal was rejected or could not be committed.
-		if accepted, released, releaseErr := a.Valkey.ReleaseForDevice(r.Context(), lease, p.Device.ID); releaseErr != nil {
-			logAPIFailure(r.Context(), slog.LevelWarn, "roll back lease renewal in Valkey",
-				"lease_renewal_cache_rollback_failed", releaseErr,
-				slog.String("session_id", sessionID.String()), slog.String("lease_id", leaseID.String()))
-		} else if accepted && released {
-			if deleteErr := a.Store.DeleteLease(r.Context(), p.UserID, p.Device.ID, sessionID, leaseID, "", traceID(r.Context())); deleteErr != nil {
-				logAPIFailure(r.Context(), slog.LevelWarn, "roll back durable lease renewal",
-					"lease_renewal_store_rollback_failed", deleteErr,
-					slog.String("session_id", sessionID.String()), slog.String("lease_id", leaseID.String()))
-			}
-		}
-		writeStoreError(w, r, err)
-		return
-	}
-	writeJSON(w, 200, lease)
+	writeJSON(w, 200, result.Lease)
 }
 func (a *API) releaseLease(w http.ResponseWriter, r *http.Request) {
 	p := principal(r)
@@ -1860,45 +1820,18 @@ func (a *API) releaseLease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	permission, err := a.Store.SessionPermission(r.Context(), p.UserID, p.Device.ID, sessionID)
-	if err != nil {
-		writeStoreError(w, r, err)
-		return
-	}
-	if permission != "CONTROL" && permission != "MANAGE" {
-		writeError(w, r, 403, "CONTROL_NOT_GRANTED", store.ErrDenied)
-		return
-	}
-	lease, err := a.Valkey.GetLease(r.Context(), sessionID)
-	if errors.Is(err, redis.Nil) {
-		// A previous attempt may already have removed the exact cache lease and
-		// failed before PostgreSQL committed. Retrying the fenced durable delete
-		// is safe even if another holder has since acquired a replacement.
-		if err := a.Store.DeleteLease(r.Context(), p.UserID, p.Device.ID, sessionID, leaseID, "lease.release", traceID(r.Context())); err != nil {
+	if err := a.leaseService().Release(r.Context(), p.UserID, p.Device.ID, sessionID, leaseID, traceID(r.Context())); err != nil {
+		switch {
+		case errors.Is(err, controllease.ErrPermissionDenied):
+			writeError(w, r, 403, "CONTROL_NOT_GRANTED", store.ErrDenied)
+		case errors.Is(err, controllease.ErrLeaseNotHeld):
+			writeError(w, r, 409, "LEASE_NOT_HELD", store.ErrConflict)
+		case errors.Is(err, controllease.ErrUnavailable):
+			writeError(w, r, 503, "LEASE_UNAVAILABLE", err)
+		default:
 			writeStoreError(w, r, err)
-			return
 		}
-		w.WriteHeader(http.StatusNoContent)
 		return
-	}
-	if err != nil {
-		writeError(w, r, 503, "LEASE_UNAVAILABLE", err)
-		return
-	}
-	if lease.ID != leaseID {
-		writeError(w, r, 409, "LEASE_NOT_HELD", store.ErrConflict)
-		return
-	}
-	accepted, released, err := a.Valkey.ReleaseForDevice(r.Context(), lease, p.Device.ID)
-	if err != nil || !accepted {
-		writeError(w, r, 409, "LEASE_NOT_HELD", err)
-		return
-	}
-	if released {
-		if err := a.Store.DeleteLease(r.Context(), p.UserID, p.Device.ID, sessionID, leaseID, "lease.release", traceID(r.Context())); err != nil {
-			writeStoreError(w, r, err)
-			return
-		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

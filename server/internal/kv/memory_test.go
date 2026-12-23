@@ -123,6 +123,29 @@ func TestMemoryCoordinatorLeaseParticipantAuthorizationIsFencedAndDoesNotRenew(t
 	if got := coordinator.leases[sessionID].participants[holderID]; !got.Equal(originalHolderExpiry) {
 		t.Fatalf("authorization renewed holder expiry from %s to %s", originalHolderExpiry, got)
 	}
+	if _, err := coordinator.RenewForDevice(ctx, lease, participantID, 10*time.Second); !errors.Is(err, ErrLeaseHeld) {
+		t.Fatalf("expired participant renew error=%v, want ErrLeaseHeld", err)
+	}
+	if _, err := coordinator.RenewForDevice(ctx, lease, unknownID, 10*time.Second); !errors.Is(err, ErrLeaseHeld) {
+		t.Fatalf("non-participant renew error=%v, want ErrLeaseHeld", err)
+	}
+}
+
+func TestMemoryCoordinatorExclusiveModeRejectsOtherDeviceAndAllowsHolderRefresh(t *testing.T) {
+	coordinator, _, _ := newMemoryCoordinatorForTest(t)
+	ctx := context.Background()
+	sessionID, holderID, otherID := uuid.New(), uuid.New(), uuid.New()
+	first, err := coordinator.AcquireWithMode(ctx, sessionID, holderID, 30*time.Second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.AcquireWithMode(ctx, sessionID, otherID, 30*time.Second, false); !errors.Is(err, ErrLeaseHeld) {
+		t.Fatalf("other device exclusive acquire error=%v, want ErrLeaseHeld", err)
+	}
+	refreshed, err := coordinator.AcquireWithMode(ctx, sessionID, holderID, 45*time.Second, false)
+	if err != nil || refreshed.ID != first.ID || refreshed.Version != first.Version {
+		t.Fatalf("holder refresh failed: %+v err=%v", refreshed, err)
+	}
 }
 
 func TestMemoryCoordinatorLeaseFencesSurviveCoordinatorRestart(t *testing.T) {

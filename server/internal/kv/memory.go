@@ -219,6 +219,10 @@ func (m *MemoryCoordinator) ReleaseLiveSession(ctx context.Context, userID, sess
 }
 
 func (m *MemoryCoordinator) Acquire(ctx context.Context, sessionID, holderID uuid.UUID, duration time.Duration) (Lease, error) {
+	return m.AcquireWithMode(ctx, sessionID, holderID, duration, true)
+}
+
+func (m *MemoryCoordinator) AcquireWithMode(ctx context.Context, sessionID, holderID uuid.UUID, duration time.Duration, collaborative bool) (Lease, error) {
 	if err := validMemoryOperation(ctx, duration); err != nil || sessionID == uuid.Nil || holderID == uuid.Nil {
 		if err != nil {
 			return Lease{}, err
@@ -232,6 +236,10 @@ func (m *MemoryCoordinator) Acquire(ctx context.Context, sessionID, holderID uui
 		return Lease{}, err
 	}
 	if current := m.liveLeaseLocked(sessionID, now); current != nil {
+		if !collaborative && current.lease.HolderDeviceID != holderID {
+			m.mu.Unlock()
+			return Lease{}, ErrLeaseHeld
+		}
 		result := m.joinLeaseLocked(current, holderID, now, duration)
 		m.mu.Unlock()
 		return result, nil
@@ -256,6 +264,9 @@ func (m *MemoryCoordinator) Acquire(ctx context.Context, sessionID, holderID uui
 		return Lease{}, err
 	}
 	if current := m.liveLeaseLocked(sessionID, now); current != nil {
+		if !collaborative && current.lease.HolderDeviceID != holderID {
+			return Lease{}, ErrLeaseHeld
+		}
 		return m.joinLeaseLocked(current, holderID, now, duration), nil
 	}
 	if len(m.leases) >= memoryLeaseLimit {
@@ -429,6 +440,10 @@ func (m *MemoryCoordinator) RenewForDevice(ctx context.Context, lease Lease, dev
 	}
 	current := m.liveLeaseLocked(lease.SessionID, now)
 	if current == nil || !sameLease(current.lease, lease) {
+		return Lease{}, ErrLeaseHeld
+	}
+	existingExpiry, active := current.participants[deviceID]
+	if !active || !now.Before(existingExpiry) {
 		return Lease{}, ErrLeaseHeld
 	}
 	expiresAt := now.Add(duration)

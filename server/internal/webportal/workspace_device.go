@@ -179,9 +179,18 @@ func (p *Portal) workspaceProofDevice(w http.ResponseWriter, r *http.Request) (w
 		return webSession{}, auth.Device{}, false
 	}
 	id, err := uuid.Parse(r.Header.Get("X-TermLink-Device"))
-	if err != nil || id == uuid.Nil || r.ContentLength != 0 {
+	if err != nil || id == uuid.Nil || r.ContentLength > 0 {
 		writeWorkspaceDeviceResult(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return webSession{}, auth.Device{}, false
+	}
+	if r.ContentLength < 0 && r.Body != nil {
+		var probe [1]byte
+		n, readErr := r.Body.Read(probe[:])
+		if n > 0 || (readErr != nil && !errors.Is(readErr, io.EOF)) {
+			writeWorkspaceDeviceResult(w, http.StatusBadRequest, "INVALID_REQUEST")
+			return webSession{}, auth.Device{}, false
+		}
+		r.Body = http.NoBody
 	}
 	device, err := repository.LoadDeviceForSubject(r.Context(), p.workspaceSubject(session), id)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && device.Type != store.DeviceTypeWeb) {

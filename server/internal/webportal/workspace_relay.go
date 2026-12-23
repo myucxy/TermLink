@@ -10,7 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/termlink/termlink/server/internal/auth"
-	"github.com/termlink/termlink/server/internal/kv"
+	"github.com/termlink/termlink/server/internal/controllease"
 	"github.com/termlink/termlink/server/internal/store"
 )
 
@@ -109,7 +109,12 @@ func (p *Portal) workspaceRelayConnect(w http.ResponseWriter, r *http.Request) {
 	if sessionExpiry := time.UnixMilli(session.ExpiresAtMS); sessionExpiry.Before(terminalExpires) {
 		terminalExpires = sessionExpiry
 	}
-	p.config.WorkspaceRelay.ServeHTTP(w, auth.WithBrowserRelayDevice(r, device, terminalExpires))
+	clearCookie := (&http.Cookie{
+		Name: workspaceRelayCookie, Value: "", Path: workspaceRelayPath,
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		Expires: time.Unix(0, 0).UTC(), MaxAge: -1,
+	}).String()
+	p.config.WorkspaceRelay.ServeHTTP(w, auth.WithBrowserRelayDevice(r, device, terminalExpires, clearCookie))
 }
 
 type workspaceCatalogRepository interface {
@@ -145,59 +150,50 @@ func (p *Portal) workspaceCatalogHost(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(host)
 }
 
-type workspaceLeaseCoordinator interface {
-	Acquire(ctx context.Context, sessionID, holderID uuid.UUID, duration time.Duration) (kv.Lease, error)
-	GetLease(ctx context.Context, sessionID uuid.UUID) (kv.Lease, error)
-	RenewForDevice(ctx context.Context, lease kv.Lease, deviceID uuid.UUID, duration time.Duration) (kv.Lease, error)
-	ReleaseForDevice(ctx context.Context, lease kv.Lease, deviceID uuid.UUID) (accepted, released bool, err error)
-}
-
-type workspaceSessionAuthorityRepository interface {
-	SessionPermission(ctx context.Context, userID, deviceID, sessionID uuid.UUID) (string, error)
-}
-
 type workspaceLeaseResponse struct {
 	LeaseID     string `json:"lease_id"`
 	Version     int64  `json:"version"`
 	ExpiresAtMS int64  `json:"expires_at_ms"`
 }
 
-func (p *Portal) workspaceAuthorizeSessionLease(w http.ResponseWriter, r *http.Request) (auth.Device, uuid.UUID, workspaceLeaseCoordinator, bool) {
+func (p *Portal) workspaceLeaseRequest(w http.ResponseWriter, r *http.Request) (auth.Device, uuid.UUID, controllease.Service, bool) {
 	_, device, ok := p.workspaceProofDevice(w, r)
 	if !ok {
-		return auth.Device{}, uuid.Nil, nil, false
+		return auth.Device{}, uuid.Nil, controllease.Service{}, false
 	}
-	coordinator, ok := p.config.WorkspaceNonces.(workspaceLeaseCoordinator)
-	authority, authOK := p.config.Repository.(workspaceSessionAuthorityRepository)
-	if !ok || !authOK || p.config.WorkspaceRelay == nil {
+	coordinator, coordOK := p.config.WorkspaceNonces.(controllease.Coordinator)
+	leaseStore, storeOK := p.config.Repository.(controllease.Store)
+	if !coordOK || !storeOK || p.config.WorkspaceRelay == nil {
 		writeWorkspaceDeviceResult(w, http.StatusServiceUnavailable, "WORKSPACE_UNAVAILABLE")
-		return auth.Device{}, uuid.Nil, nil, false
+		return auth.Device{}, uuid.Nil, controllease.Service{}, false
 	}
 	sessionID, err := uuid.Parse(r.PathValue("id"))
 	if err != nil || sessionID == uuid.Nil || sessionID.String() != r.PathValue("id") {
 		writeWorkspaceDeviceResult(w, http.StatusBadRequest, "INVALID_REQUEST")
-		return auth.Device{}, uuid.Nil, nil, false
+		return auth.Device{}, uuid.Nil, controllease.Service{}, false
 	}
-	permission, err := authority.SessionPermission(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID)
-	if errors.Is(err, store.ErrDenied) || (err == nil && permission != "CONTROL" && permission != "MANAGE") {
+	return device, sessionID, controllease.Service{Store: leaseStore, Coordinator: coordinator}, true
+}
+
+func writeWorkspaceLeaseError(w http.ResponseWriter, err error, conflictCode string) {
+	switch {
+	case errors.Is(err, controllease.ErrPermissionDenied), errors.Is(err, store.ErrDenied):
 		writeWorkspaceDeviceResult(w, http.StatusForbidden, "CONTROL_NOT_GRANTED")
-		return auth.Device{}, uuid.Nil, nil, false
-	}
-	if err != nil {
+	case errors.Is(err, controllease.ErrLeaseHeld), errors.Is(err, controllease.ErrLeaseNotHeld), errors.Is(err, store.ErrConflict):
+		writeWorkspaceDeviceResult(w, http.StatusConflict, conflictCode)
+	default:
 		writeWorkspaceDeviceResult(w, http.StatusServiceUnavailable, "WORKSPACE_UNAVAILABLE")
-		return auth.Device{}, uuid.Nil, nil, false
 	}
-	return device, sessionID, coordinator, true
 }
 
 func (p *Portal) workspaceAcquireLease(w http.ResponseWriter, r *http.Request) {
-	device, sessionID, coordinator, ok := p.workspaceAuthorizeSessionLease(w, r)
+	device, sessionID, service, ok := p.workspaceLeaseRequest(w, r)
 	if !ok {
 		return
 	}
-	lease, err := coordinator.Acquire(r.Context(), sessionID, device.ID, workspaceLeaseDuration)
+	lease, err := service.Acquire(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, workspaceLeaseDuration, "")
 	if err != nil {
-		writeWorkspaceDeviceResult(w, http.StatusConflict, "LEASE_CONFLICT")
+		writeWorkspaceLeaseError(w, err, "LEASE_CONFLICT")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -210,7 +206,7 @@ func (p *Portal) workspaceAcquireLease(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Portal) workspaceRenewLease(w http.ResponseWriter, r *http.Request) {
-	device, sessionID, coordinator, ok := p.workspaceAuthorizeSessionLease(w, r)
+	device, sessionID, service, ok := p.workspaceLeaseRequest(w, r)
 	if !ok {
 		return
 	}
@@ -219,27 +215,26 @@ func (p *Portal) workspaceRenewLease(w http.ResponseWriter, r *http.Request) {
 		writeWorkspaceDeviceResult(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
-	current, err := coordinator.GetLease(r.Context(), sessionID)
-	if err != nil || current.ID != leaseID {
-		writeWorkspaceDeviceResult(w, http.StatusConflict, "LEASE_LOST")
+	result, err := service.Renew(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, leaseID, workspaceLeaseDuration, "")
+	if err != nil {
+		writeWorkspaceLeaseError(w, err, "LEASE_LOST")
 		return
 	}
-	renewed, err := coordinator.RenewForDevice(r.Context(), current, device.ID, workspaceLeaseDuration)
-	if err != nil {
+	if result.Expired {
 		writeWorkspaceDeviceResult(w, http.StatusConflict, "LEASE_LOST")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(workspaceLeaseResponse{
-		LeaseID:     renewed.ID.String(),
-		Version:     renewed.Version,
-		ExpiresAtMS: renewed.ExpiresAt.UnixMilli(),
+		LeaseID:     result.Lease.ID.String(),
+		Version:     result.Lease.Version,
+		ExpiresAtMS: result.Lease.ExpiresAt.UnixMilli(),
 	})
 }
 
 func (p *Portal) workspaceReleaseLease(w http.ResponseWriter, r *http.Request) {
-	device, sessionID, coordinator, ok := p.workspaceAuthorizeSessionLease(w, r)
+	device, sessionID, service, ok := p.workspaceLeaseRequest(w, r)
 	if !ok {
 		return
 	}
@@ -248,9 +243,9 @@ func (p *Portal) workspaceReleaseLease(w http.ResponseWriter, r *http.Request) {
 		writeWorkspaceDeviceResult(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
-	current, err := coordinator.GetLease(r.Context(), sessionID)
-	if err == nil && current.ID == leaseID {
-		_, _, _ = coordinator.ReleaseForDevice(r.Context(), current, device.ID)
+	if err := service.Release(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, leaseID, ""); err != nil {
+		writeWorkspaceLeaseError(w, err, "LEASE_LOST")
+		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)

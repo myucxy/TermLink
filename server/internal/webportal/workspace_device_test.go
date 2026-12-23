@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -145,6 +146,38 @@ func TestWorkspaceBrowserDeviceRegistrationAndStatus(t *testing.T) {
 	headers := map[string]string{"X-TermLink-Device": reg.ID, "X-TermLink-Timestamp": timestamp, "X-TermLink-Nonce": nonce, "X-TermLink-Signature": base64.RawURLEncoding.EncodeToString(proof)}
 	send(status, nil, cookie, origin, session.CSRF, headers, http.StatusOK, "TRUSTED")
 	send(status, nil, cookie, origin, session.CSRF, headers, http.StatusUnauthorized, "INVALID_PROOF")
+
+	// Empty chunked / HTTP2 request (ContentLength == -1) must be accepted
+	chunkedNonce := base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("c", 16)))
+	chunkedProof := ed25519.Sign(private, auth.CanonicalRequest(http.MethodPost, status, timestamp, chunkedNonce, sha256.Sum256(nil)))
+	chunkedReq := httptest.NewRequest(http.MethodPost, origin+status, io.NopCloser(strings.NewReader("")))
+	chunkedReq.ContentLength = -1
+	chunkedReq.AddCookie(cookie)
+	chunkedReq.Header.Set("Origin", origin)
+	chunkedReq.Header.Set("X-TermLink-CSRF", session.CSRF)
+	chunkedReq.Header.Set("X-TermLink-Device", reg.ID)
+	chunkedReq.Header.Set("X-TermLink-Timestamp", timestamp)
+	chunkedReq.Header.Set("X-TermLink-Nonce", chunkedNonce)
+	chunkedReq.Header.Set("X-TermLink-Signature", base64.RawURLEncoding.EncodeToString(chunkedProof))
+	chunkedRes := httptest.NewRecorder()
+	handler.ServeHTTP(chunkedRes, chunkedReq)
+	if chunkedRes.Code != http.StatusOK || !strings.Contains(chunkedRes.Body.String(), `"state":"TRUSTED"`) {
+		t.Fatalf("empty chunked status request failed: %d %s", chunkedRes.Code, chunkedRes.Body.String())
+	}
+
+	// Non-empty unknown-length request must still be rejected
+	nonEmptyReq := httptest.NewRequest(http.MethodPost, origin+status, io.NopCloser(strings.NewReader("x")))
+	nonEmptyReq.ContentLength = -1
+	nonEmptyReq.AddCookie(cookie)
+	nonEmptyReq.Header.Set("Origin", origin)
+	nonEmptyReq.Header.Set("X-TermLink-CSRF", session.CSRF)
+	nonEmptyReq.Header.Set("X-TermLink-Device", reg.ID)
+	nonEmptyRes := httptest.NewRecorder()
+	handler.ServeHTTP(nonEmptyRes, nonEmptyReq)
+	if nonEmptyRes.Code != http.StatusBadRequest {
+		t.Fatalf("non-empty unknown-length request got %d, want 400", nonEmptyRes.Code)
+	}
+
 	repository.device.TrustState = "REVOKED"
 	send(status, nil, cookie, origin, session.CSRF, headers, http.StatusForbidden, "DEVICE_UNAVAILABLE")
 }

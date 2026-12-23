@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,11 +49,13 @@ func TestWorkspaceRelayTicketBindsBrowserAndIsSingleUse(t *testing.T) {
 	repository.device = auth.Device{ID: uuid.New(), UserID: repository.account.ID, Type: store.DeviceTypeWeb, SigningPublicKey: public, TrustState: "TRUSTED"}
 	repository.subject = portal.workspaceSubject(session)
 	var accepted int
+	var clearCookieSeen string
 	portal.config.WorkspaceRelay = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok := auth.PrincipalFromContext(r.Context())
 		if !ok || p.UserID != repository.account.ID || p.Device.ID != repository.device.ID {
 			t.Errorf("unbound browser principal: %+v", p)
 		}
+		clearCookieSeen = p.BrowserClearCookie
 		accepted++
 		w.WriteHeader(http.StatusSwitchingProtocols)
 	})
@@ -120,13 +123,22 @@ func TestWorkspaceRelayTicketBindsBrowserAndIsSingleUse(t *testing.T) {
 	if accepted != 1 {
 		t.Fatalf("Relay called %d times", accepted)
 	}
+	if clearCookieSeen == "" || !strings.Contains(clearCookieSeen, workspaceRelayCookie+"=") || !strings.Contains(clearCookieSeen, "Max-Age=0") {
+		t.Fatalf("expected clearing cookie header on upgrade, got %q", clearCookieSeen)
+	}
 }
 
 type workspaceLeaseRepoFixture struct {
 	*workspaceDeviceFixture
 	permission string
 	permErr    error
+	policy     store.SessionControlPolicy
+	policyErr  error
+	saveErr    error
+	deleteErr  error
 	called     bool
+	saved      []string
+	deleted    []string
 }
 
 func (f *workspaceLeaseRepoFixture) SessionPermission(ctx context.Context, userID, deviceID, sessionID uuid.UUID) (string, error) {
@@ -135,6 +147,38 @@ func (f *workspaceLeaseRepoFixture) SessionPermission(ctx context.Context, userI
 		return "", f.permErr
 	}
 	return f.permission, nil
+}
+
+func (f *workspaceLeaseRepoFixture) SessionControlPolicy(ctx context.Context, userID, deviceID, sessionID uuid.UUID) (store.SessionControlPolicy, error) {
+	if f.policyErr != nil {
+		return store.SessionControlPolicy{}, f.policyErr
+	}
+	if f.policy.Valid() {
+		return f.policy, nil
+	}
+	return store.SessionControlPolicy{
+		Mode:          store.ControlModeCollaborative,
+		LocalPriority: true,
+		PolicyVersion: 1,
+		PCID:          uuid.New(),
+		PCDeviceID:    uuid.New(),
+	}, nil
+}
+
+func (f *workspaceLeaseRepoFixture) SaveLease(ctx context.Context, userID, actorID, leaseID, sessionID, holderID uuid.UUID, expiresAt time.Time, version int64, auditAction, traceID string) error {
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	f.saved = append(f.saved, auditAction+":"+leaseID.String())
+	return nil
+}
+
+func (f *workspaceLeaseRepoFixture) DeleteLease(ctx context.Context, userID, actorID, sessionID, leaseID uuid.UUID, auditAction, traceID string) error {
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	f.deleted = append(f.deleted, auditAction+":"+leaseID.String())
+	return nil
 }
 
 type fakeLeaseVersionSource struct {
@@ -210,13 +254,30 @@ func TestWorkspaceSessionLeaseLifecycleAndBoundaries(t *testing.T) {
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("release lease failed: %d %s", w.Code, w.Body.String())
 	}
+	if len(repo.saved) != 2 || len(repo.deleted) != 1 {
+		t.Fatalf("expected durable save/renew and delete calls, got saved=%v deleted=%v", repo.saved, repo.deleted)
+	}
 
-	// Collaborative lease join when another device already holds the lease
+	// SINGLE mode rejects another device trying to acquire while held
+	pcID, pcDevID := uuid.New(), uuid.New()
+	repo.policy = store.SessionControlPolicy{Mode: store.ControlModeSingle, LocalPriority: true, PolicyVersion: 1, PCID: pcID, PCDeviceID: pcDevID}
 	otherDevice := uuid.New()
-	otherLease, err := coord.Acquire(context.Background(), sessionID, otherDevice, 30*time.Second)
+	otherLease, err := coord.AcquireWithMode(context.Background(), sessionID, otherDevice, 30*time.Second, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	w = call("/app/sessions/" + sessionID.String() + "/lease")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 in SINGLE mode when held by another device, got %d %s", w.Code, w.Body.String())
+	}
+	// Non-participant renew is rejected with 409
+	w = call("/app/sessions/" + sessionID.String() + "/lease/" + otherLease.ID.String() + "/renew")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for non-participant renew, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Collaborative lease join when another device already holds the lease
+	repo.policy = store.SessionControlPolicy{Mode: store.ControlModeCollaborative, LocalPriority: true, PolicyVersion: 2, PCID: pcID, PCDeviceID: pcDevID}
 	w = call("/app/sessions/" + sessionID.String() + "/lease")
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 collaborative lease join, got %d %s", w.Code, w.Body.String())
@@ -225,6 +286,14 @@ func TestWorkspaceSessionLeaseLifecycleAndBoundaries(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &joined); err != nil || joined.LeaseID != otherLease.ID.String() || joined.Version != otherLease.Version {
 		t.Fatalf("expected joined lease %s v%d, got %s", otherLease.ID, otherLease.Version, w.Body.String())
 	}
+
+	// Mode switch from COLLABORATIVE to SINGLE rejects non-holder renewal
+	repo.policy = store.SessionControlPolicy{Mode: store.ControlModeSingle, LocalPriority: true, PolicyVersion: 3, PCID: pcID, PCDeviceID: pcDevID}
+	w = call("/app/sessions/" + sessionID.String() + "/lease/" + otherLease.ID.String() + "/renew")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when mode switched to SINGLE for non-holder, got %d %s", w.Code, w.Body.String())
+	}
+	repo.policy = store.SessionControlPolicy{Mode: store.ControlModeCollaborative, LocalPriority: true, PolicyVersion: 4, PCID: pcID, PCDeviceID: pcDevID}
 
 	// Renewing a stale/unknown lease ID returns 409 LEASE_LOST
 	w = call("/app/sessions/" + sessionID.String() + "/lease/" + uuid.New().String() + "/renew")

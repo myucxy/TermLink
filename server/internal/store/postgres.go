@@ -2037,12 +2037,20 @@ func (s *Postgres) SaveLease(ctx context.Context, userID, actorID, leaseID, sess
 		FROM sessions s
 		JOIN pcs p ON p.id=s.pc_id AND p.owner_user_id=$6 AND p.remote_routing_enabled
 		JOIN users account ON account.id=p.owner_user_id AND account.status='ACTIVE'
-		JOIN devices actor ON actor.id=$2 AND actor.user_id=$6 AND actor.device_type IN ('ANDROID','IOS') AND actor.trust_state='TRUSTED'
-		JOIN devices holder ON holder.id=$7 AND holder.user_id=$6 AND holder.device_type IN ('ANDROID','IOS')
+		JOIN devices owner_device ON owner_device.id=p.device_id AND owner_device.user_id=$6
+		  AND owner_device.trust_state='TRUSTED'
+		  AND owner_device.disabled_at IS NULL AND owner_device.revoked_at IS NULL
+		JOIN devices actor ON actor.id=$2 AND actor.user_id=$6 AND actor.trust_state='TRUSTED'
+		  AND actor.disabled_at IS NULL AND actor.revoked_at IS NULL
+		  AND (actor.device_type IN ('ANDROID','IOS') OR (actor.device_type='WEB' AND $9 AND $8 AND s.state<>'DELETED' AND 'host_session_catalog_v1'=ANY(p.capabilities)))
+		JOIN devices holder ON holder.id=$7 AND holder.user_id=$6
+		  AND (holder.device_type IN ('ANDROID','IOS') OR (holder.device_type='WEB' AND $8 AND 'host_session_catalog_v1'=ANY(p.capabilities)))
 		LEFT JOIN device_grants grant_authority ON grant_authority.device_id=actor.id AND grant_authority.pc_id=p.id
 		  AND grant_authority.permission IN ('CONTROL','MANAGE')
 		  AND (grant_authority.expires_at IS NULL OR grant_authority.expires_at>now())
-		WHERE s.id=$1 AND s.deleted_at IS NULL AND ($8 OR grant_authority.device_id IS NOT NULL)
+		WHERE s.id=$1 AND s.deleted_at IS NULL
+		  AND CASE WHEN actor.device_type='WEB' THEN $9 AND $8 AND s.state<>'DELETED' AND 'host_session_catalog_v1'=ANY(p.capabilities)
+		           ELSE ($8 OR grant_authority.device_id IS NOT NULL) END
 		ON CONFLICT(session_id) DO UPDATE
 		SET holder_device_id=excluded.holder_device_id,lease_id=excluded.lease_id,
 			expires_at=CASE
@@ -2056,7 +2064,7 @@ func (s *Postgres) SaveLease(ctx context.Context, userID, actorID, leaseID, sess
 		   OR (excluded.version=control_leases.version
 		       AND excluded.lease_id=control_leases.lease_id
 		       AND excluded.holder_device_id=control_leases.holder_device_id)`,
-		sessionID, actorID, leaseID, expiresAt, version, userID, holderID, s.AutoTrustDevices)
+		sessionID, actorID, leaseID, expiresAt, version, userID, holderID, s.AutoTrustDevices, workspaceTerminalRoute(ctx))
 	if err != nil {
 		return err
 	}
@@ -2104,15 +2112,18 @@ func (s *Postgres) DeleteLease(ctx context.Context, userID, actorID, sessionID, 
 		WHERE lease.session_id=$1 AND lease.lease_id=$2
 		  AND s.id=lease.session_id AND p.id=s.pc_id AND p.owner_user_id=$3
 		  AND actor.id=$4 AND actor.user_id=$3 AND actor.trust_state='TRUSTED'
+		  AND actor.disabled_at IS NULL AND actor.revoked_at IS NULL
 		  AND account.id=$3 AND account.status='ACTIVE'
-		  AND (
+		  AND CASE WHEN actor.device_type='WEB' THEN
+			$6 AND $5 AND 'host_session_catalog_v1'=ANY(p.capabilities)
+		  ELSE (
 			p.device_id=actor.id OR ($5 AND actor.device_type IN ('ANDROID','IOS')) OR EXISTS (
 				SELECT 1 FROM device_grants controller
 				WHERE controller.device_id=actor.id AND controller.pc_id=p.id
 				  AND controller.permission IN ('CONTROL','MANAGE')
 				  AND (controller.expires_at IS NULL OR controller.expires_at>now())
 			)
-		  )`, sessionID, leaseID, userID, actorID, s.AutoTrustDevices)
+		  ) END`, sessionID, leaseID, userID, actorID, s.AutoTrustDevices, workspaceTerminalRoute(ctx))
 	if err != nil {
 		return err
 	}
