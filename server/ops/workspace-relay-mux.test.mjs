@@ -95,3 +95,37 @@ test("workspace relay mux shares one WebSocket across routes, tracks per-route m
   mux.destroy();
   assert.equal(mux.isOpen(), false);
 });
+
+test("workspace relay mux decouples caller abort from shared connection and enforces device lock", async () => {
+  let resolveTicket;
+  const mux = createWorkspaceRelayMux({ id: "11111111-1111-4111-8111-111111111111" }, "csrf", {
+    rotateAfterMs: 0,
+    locks: null,
+    requestTicket() {
+      return new Promise((resolve) => { resolveTicket = resolve; });
+    },
+    createSocket() { return new FakeMuxSocket(); },
+  });
+
+  const abortA = new AbortController();
+  const waitA = mux.ensureConnected(abortA.signal);
+  const waitB = mux.ensureConnected();
+  abortA.abort(new Error("caller A cancelled"));
+  await assert.rejects(waitA, /caller A cancelled/);
+  resolveTicket({ status: 204 });
+  const capsB = await waitB;
+  assert.equal(capsB.has("terminal_attach_v1"), true);
+  mux.destroy();
+
+  // Contended browser device lock rejects a competing page cleanly.
+  const lockedMux = createWorkspaceRelayMux({ id: "11111111-1111-4111-8111-111111111111" }, "csrf", {
+    rotateAfterMs: 0,
+    locks: {
+      async request(_name, _opts, cb) { return cb(null); },
+    },
+    async requestTicket() { return { status: 204 }; },
+    createSocket() { return new FakeMuxSocket(); },
+  });
+  await assert.rejects(lockedMux.ensureConnected(), /另一个标签页或窗口/);
+  lockedMux.destroy();
+});

@@ -141,6 +141,16 @@ test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_
           agentId: payload.agentId,
           models: [{ id: "glm-5", displayName: "GLM-5" }],
         };
+      } else if (payload.action === "control") {
+        replyObj = { session: { id: payload.sessionId, canControl: true, controlVersion: payload.controlVersion + 1 } };
+      } else if (payload.action === "attachment.begin") {
+        replyObj = { attachmentId: payload.attachmentId };
+      } else if (payload.action === "attachment.chunk") {
+        assert.equal(typeof payload.data, "string");
+        assert.equal(payload.dataBase64, undefined);
+        replyObj = { ok: true };
+      } else if (payload.action === "attachment.commit") {
+        replyObj = { attachmentId: payload.attachmentId };
       } else {
         replyObj = { error: "UNEXPECTED" };
       }
@@ -168,6 +178,21 @@ test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_
   assert.equal(cat.hostId, "host-1");
   assert.equal(mods.agentId, "zcode");
   assert.equal(mods.models[0].id, "glm-5");
+  const taken = await client.takeControl("s1", 2);
+  assert.equal(taken.session.canControl, true);
+  const file = {
+    name: "notes.txt",
+    type: "text/plain",
+    size: 5,
+    async arrayBuffer() { return new TextEncoder().encode("hello").buffer; },
+  };
+  const uploaded = await client.uploadAttachment("s1", 3, file);
+  assert.equal(uploaded.name, "notes.txt");
+  assert.equal(uploaded.size, 5);
+  await assert.rejects(
+    client.uploadAttachment("s1", 3, { ...file, size: 21 * 1024 * 1024 }),
+    /20 MiB/,
+  );
   client.close();
   assert.equal(closed, 1);
 });

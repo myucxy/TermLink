@@ -7,6 +7,7 @@ import {
   decodeCleanupResponse,
   decodeHostHistoryResponse,
   decodeInputResult,
+  decodeLeasePayload,
   decodeOutputChunk,
   decodeResizeResponse,
   decodeTerminalAttachResult,
@@ -471,9 +472,21 @@ test("encodes interactive InputEvent/ResizeRequest/CleanupRequest and decodes th
 
   const resize = encodeResizeRequest({
     columns: 120, rows: 36, leaseID, leaseVersion: 2n, requestID, restore: false,
+    observedLocalInputEpoch: 5n, expiresAtMs: 1_700_000_000_000n,
   });
-  assert.ok(resize.length > 36);
+  assert.ok(resize.length > 44);
+  // Field 9 (0x48 = 9<<3) and field 10 (0x50 = 10<<3) must be present in ResizeRequest.
+  assert.ok(Buffer.from(resize).includes(hex("480550")));
   assert.throws(() => encodeResizeRequest({ columns: 0, rows: 24, leaseID, leaseVersion: 1n, requestID }), /columns/);
+  assert.throws(() => encodeResizeRequest({ columns: 80, rows: 24, leaseID, leaseVersion: 1n, requestID, expiresAtMs: 0n }), /resize expiry/);
+
+  // Non-canonical overlong varints must be rejected across wire decoders.
+  assert.throws(() => decodeInputResult(join(catalogRequest, hex("108100"))), /overlong varint/);
+  // LeasePayload (LEASE_REVOKED) decodes local_input_epoch (field 5).
+  const revoked = decodeLeasePayload(join(hex("0a10212023222524272629282b2a2d2c2f2e1003220b4c4f43414c5f494e5055542807")));
+  assert.deepEqual(revoked, {
+    leaseID, version: 3n, expiresAtMs: 0n, reasonCode: "LOCAL_INPUT", localInputEpoch: 7n,
+  });
   const resizeOK = decodeResizeResponse(join(catalogRequest, hex("10781824")));
   assert.deepEqual(resizeOK, { requestID, columns: 120, rows: 36, errorCode: "" });
   const resizeErr = decodeResizeResponse(join(catalogRequest, hex("220d4c454153455f494e56414c4944")));

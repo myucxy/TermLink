@@ -43,6 +43,7 @@ function readFields(bytes, wireTypes, { limit = maxFrameBytes, repeated = 0, rep
       if (offset >= bytes.length) invalid("truncated varint");
       const byte = bytes[offset++];
       if (shift === 63n && byte > 1) invalid("varint overflow");
+      if (shift > 0n && byte === 0) invalid("overlong varint");
       result |= BigInt(byte & 0x7f) << shift;
       if (byte < 0x80) return result;
     }
@@ -472,13 +473,18 @@ export function decodeInputResult(bytes) {
   };
 }
 
-export function encodeResizeRequest({ columns, rows, cellWidthPx = 0, cellHeightPx = 0, leaseID, leaseVersion, requestID, restore = false }) {
+export function encodeResizeRequest({
+  columns, rows, cellWidthPx = 0, cellHeightPx = 0, leaseID, leaseVersion, requestID,
+  restore = false, observedLocalInputEpoch = 0n, expiresAtMs = BigInt(Date.now() + 10000),
+}) {
   if (!Number.isInteger(columns) || columns < 1 || columns > 512) invalid("resize columns");
   if (!Number.isInteger(rows) || rows < 1 || rows > 512) invalid("resize rows");
   if (!Number.isInteger(cellWidthPx) || cellWidthPx < 0 || cellWidthPx > 1024) invalid("cell width");
   if (!Number.isInteger(cellHeightPx) || cellHeightPx < 0 || cellHeightPx > 1024) invalid("cell height");
   checkUint64(leaseVersion, "lease version", 1n, maxInt64);
   if (typeof restore !== "boolean") invalid("resize restore flag");
+  checkUint64(observedLocalInputEpoch, "observed local input epoch", 0n, maxUint64);
+  checkUint64(expiresAtMs, "resize expiry", 1n, maxInt64);
   const fields = [
     [1, BigInt(columns)],
     [2, BigInt(rows)],
@@ -487,7 +493,20 @@ export function encodeResizeRequest({ columns, rows, cellWidthPx = 0, cellHeight
   if (cellHeightPx) fields.push([4, BigInt(cellHeightPx)]);
   fields.push([5, uuidBytes(leaseID, "lease ID")], [6, leaseVersion], [7, uuidBytes(requestID, "request ID")]);
   if (restore) fields.push([8, 1n]);
+  if (observedLocalInputEpoch !== 0n) fields.push([9, observedLocalInputEpoch]);
+  fields.push([10, expiresAtMs]);
   return writeFields(fields);
+}
+
+export function decodeLeasePayload(bytes) {
+  const fields = readFields(bytes, [2, 0, 0, 2, 0], { limit: 4096 });
+  return {
+    leaseID: fields[1]?.length ? readUUID(fields[1], "lease ID") : "",
+    version: fields[2] ?? 0n,
+    expiresAtMs: fields[3] ?? 0n,
+    reasonCode: boundedText(fields[4], 128, "lease reason code size"),
+    localInputEpoch: fields[5] ?? 0n,
+  };
 }
 
 export function decodeResizeResponse(bytes) {

@@ -304,7 +304,7 @@ export async function createWorkspaceAiClient(device, csrf, pcID, { signal, onCl
     create: (params, opts) => mutate("create", params, { timeoutMs: 35000, ...opts }),
     send: (sessionId, controlVersion, { text = "", attachmentIds = [], fileReferences = [] }, opts) =>
       mutate("send", { sessionId, controlVersion, text, attachmentIds, fileReferences }, opts),
-    takeControl: (sessionId, controlVersion, opts) => mutate("take-control", { sessionId, controlVersion }, opts),
+    takeControl: (sessionId, controlVersion, opts) => mutate("control", { sessionId, controlVersion }, opts),
     interrupt: (sessionId, controlVersion, opts) => mutate("interrupt", { sessionId, controlVersion }, opts),
     end: (sessionId, controlVersion, opts) => mutate("end", { sessionId, controlVersion }, opts),
     forget: (sessionId, controlVersion, opts) => mutate("forget", { sessionId, controlVersion }, opts),
@@ -315,11 +315,16 @@ export async function createWorkspaceAiClient(device, csrf, pcID, { signal, onCl
     configure: (sessionId, controlVersion, expectedSettingsVersion, fields, opts) =>
       mutate("configure", { sessionId, controlVersion, expectedSettingsVersion, ...fields }, opts),
     importNative: (agentId, requestId, opts) => mutate("import-native", { agentId, requestId }, { timeoutMs: 35000, ...opts }),
-    async uploadAttachment(sessionId, controlVersion, file, { chunkBytes = 24 * 1024, requestSignal } = {}) {
-      if (file.size > 16 * 1024 * 1024) throw new Error("附件超过 16 MiB 浏览器上传上限。");
+    async uploadAttachment(sessionId, controlVersion, file, { chunkBytes = 24 * 1024, maxBytes = 20 * 1024 * 1024, requestSignal } = {}) {
+      const hardMax = 20 * 1024 * 1024;
+      const limit = Number.isInteger(maxBytes) && maxBytes > 0 ? Math.min(maxBytes, hardMax) : hardMax;
+      if (file.size > limit) throw new Error(`附件超过 ${Math.floor(limit / (1024 * 1024))} MiB 浏览器上传上限。`);
       if (requestSignal?.aborted) throw requestSignal.reason || new Error("上传已取消。");
       const buffer = new Uint8Array(await file.arrayBuffer());
+      if (requestSignal?.aborted) throw requestSignal.reason || new Error("上传已取消。");
+      if (buffer.byteLength > limit) throw new Error(`附件超过 ${Math.floor(limit / (1024 * 1024))} MiB 浏览器上传上限。`);
       const sha256 = toHex(await crypto.subtle.digest("SHA-256", buffer));
+      if (requestSignal?.aborted) throw requestSignal.reason || new Error("上传已取消。");
       const attachmentId = crypto.randomUUID();
       const mime = file.type || "application/octet-stream";
       const begin = await request({
@@ -329,13 +334,15 @@ export async function createWorkspaceAiClient(device, csrf, pcID, { signal, onCl
       if (begin.error) throw new Error(`上传初始化失败（${begin.error}）。`);
       const step = Math.max(4096, Math.min(chunkBytes, 24 * 1024));
       for (let offset = 0; offset < buffer.byteLength; offset += step) {
+        if (requestSignal?.aborted) throw requestSignal.reason || new Error("上传已取消。");
         const chunk = buffer.subarray(offset, offset + step);
         const res = await request({
           action: "attachment.chunk", sessionId, controlVersion, attachmentId,
-          offset, dataBase64: bytesToBase64(chunk),
+          offset, data: bytesToBase64(chunk),
         }, { requestSignal });
         if (res.error) throw new Error(`上传分块失败（${res.error}）。`);
       }
+      if (requestSignal?.aborted) throw requestSignal.reason || new Error("上传已取消。");
       const commit = await request({ action: "attachment.commit", sessionId, controlVersion, attachmentId }, { requestSignal });
       if (commit.error) throw new Error(`上传校验失败（${commit.error}）。`);
       return { id: attachmentId, name: file.name, size: buffer.byteLength, mime };
@@ -533,9 +540,31 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     root.replaceChildren();
   }
 
+  function abortableDelay(ms, abortSignal) {
+    if (abortSignal?.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        abortSignal?.removeEventListener("abort", onAbort);
+        resolve(true);
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      abortSignal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  let selectGeneration = 0;
+  let lastCatalogHostId = "";
+
   async function refreshCatalog() {
     const res = await client.catalog({ requestSignal: signal });
     if (res.error) throw new Error(`读取 AI 目录失败（${res.error}）。`);
+    if (res.hostId && lastCatalogHostId && res.hostId !== lastCatalogHostId) {
+      cachedModels.clear();
+    }
+    if (res.hostId) lastCatalogHostId = res.hostId;
     catalog = res;
     if (activeSessionId) {
       const still = (catalog.sessions || []).find((s) => s.id === activeSessionId);
@@ -546,12 +575,14 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
 
   async function selectSession(sessionId) {
     stopSync();
+    const mySelectGen = ++selectGeneration;
     activeSessionId = sessionId;
     pendingAttachments = [];
     pendingFileRefs = [];
     rightDrawerTab = "";
     setStatus("正在读取会话内容…");
     const res = await client.poll(sessionId, { requestSignal: signal });
+    if (mySelectGen !== selectGeneration || activeSessionId !== sessionId || signal.aborted) return;
     if (res.error) { setStatus(`读取会话失败（${res.error}）。`); return; }
     activeSession = res.session;
     setStatus(`已连接会话 · ${workspaceAiAgentName(activeSession.agentId, activeSession.agentName)}`);
@@ -579,18 +610,27 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
           const canWatch = Boolean(activeSession?.capabilities?.watch);
           const streamId = activeSession?.streamId || "";
           const cursor = activeSession?.cursor || "";
-          const res = canWatch && streamId && cursor
-            ? await client.watch(sessionId, streamId, cursor, { requestSignal: loopSignal })
-            : await new Promise((r) => setTimeout(r, 1200)).then(() => client.poll(sessionId, { requestSignal: loopSignal }));
+          let res;
+          if (canWatch && streamId && cursor) {
+            res = await client.watch(sessionId, streamId, cursor, { requestSignal: loopSignal });
+          } else {
+            const ok = await abortableDelay(1200, loopSignal);
+            if (!ok || loopSignal.aborted || activeSessionId !== sessionId) break;
+            res = await client.poll(sessionId, { requestSignal: loopSignal });
+          }
           if (loopSignal.aborted || activeSessionId !== sessionId) break;
           if (res?.session) {
             activeSession = mergeWorkspaceAiSession(activeSession, res.session);
             patchConversationLive();
           }
-          if (!canWatch) await new Promise((r) => setTimeout(r, 900));
+          if (!canWatch) {
+            const ok = await abortableDelay(900, loopSignal);
+            if (!ok) break;
+          }
         } catch {
           if (loopSignal.aborted) break;
-          await new Promise((r) => setTimeout(r, 1500));
+          const ok = await abortableDelay(1500, loopSignal);
+          if (!ok) break;
         }
       }
     })();
@@ -988,15 +1028,16 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
 
     // Live configuration bar (Model / Effort / Permission Mode)
     const configBar = el("div", { class: "workspace-ai-toolbar" });
+    const modelCacheKey = `${s.agentId}\0${s.id}`;
     if (cfg.modelListing && s.canControl && s.state === "idle") {
-      const models = cachedModels.get(s.agentId) || [];
+      const models = cachedModels.get(modelCacheKey) || [];
       configBar.append(el("button", {
         type: "button", class: "button button-quiet", text: models.length ? `模型：${s.modelId || "默认"} (${models.length})` : "加载模型列表",
         async onClick() {
           setStatus("正在读取可用模型列表…");
           const res = await client.models(s.agentId, s.id, { requestSignal: signal });
           if (res.error) { setStatus(`读取模型失败（${res.error}）。`); return; }
-          cachedModels.set(s.agentId, res.models || []);
+          cachedModels.set(modelCacheKey, res.models || []);
           setStatus(`已加载 ${(res.models || []).length} 个模型。`);
           renderConversationOnly();
         },
@@ -1010,7 +1051,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
               modelId: chosen.modelId, providerId: chosen.providerId || "", permissionMode: s.permissionMode,
             }, { requestSignal: signal });
             if (res.error) setStatus(`切换模型失败（${res.error}）。`);
-            else if (res.session) { activeSession = mergeWorkspaceAiSession(activeSession, res.session); renderConversationOnly(); }
+            else if (res.session) { cachedModels.delete(modelCacheKey); activeSession = mergeWorkspaceAiSession(activeSession, res.session); renderConversationOnly(); }
           },
         }, models.map((m) => el("option", {
           value: `${m.providerId || ""}\0${m.modelId}`,
@@ -1058,7 +1099,8 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
         type: "button", class: "button button-primary", text: "接管控制权",
         async onClick() {
           const res = await client.takeControl(s.id, s.controlVersion, { requestSignal: signal });
-          if (res.session) { activeSession = mergeWorkspaceAiSession(activeSession, res.session); renderConversationOnly(); }
+          if (res.error) setStatus(`接管控制权失败（${res.error}）。`);
+          else if (res.session) { activeSession = mergeWorkspaceAiSession(activeSession, res.session); renderConversationOnly(); }
         },
       }) : null,
       s.state === "running" && s.canControl ? el("button", {
@@ -1139,7 +1181,13 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
         if (!file) return;
         setStatus(`正在加密上传附件 ${file.name}…`);
         try {
-          const uploaded = await client.uploadAttachment(s.id, s.controlVersion, file, { chunkBytes: s.capabilities?.chunkBytes || 24 * 1024 });
+          const uploadSignal = syncAbort ? AbortSignal.any([signal, syncAbort.signal]) : signal;
+          const uploaded = await client.uploadAttachment(s.id, s.controlVersion, file, {
+            chunkBytes: s.capabilities?.chunkBytes || 24 * 1024,
+            maxBytes: s.capabilities?.maxAttachmentBytes || 20 * 1024 * 1024,
+            requestSignal: uploadSignal,
+          });
+          if (activeSessionId !== s.id || uploadSignal.aborted) return;
           pendingAttachments.push(uploaded);
           setStatus(`附件 ${uploaded.name} 已上传，等待随消息发送。`);
           renderConversationOnly();

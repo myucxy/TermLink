@@ -4,7 +4,7 @@ import { workspaceTerminalViewport } from "./workspace-terminal-frame.mjs?v=1";
 import { createWorkspaceSnapshotCollector } from "./workspace-history.mjs?v=1";
 import { deriveWorkspacePairwiseKey, deriveWorkspaceSessionKey, encryptWorkspacePayload, decryptWorkspacePayload } from "./workspace-crypto.mjs?v=1";
 import { loadWorkspaceTerminalHost, workspaceRelayHello, workspaceRelayProtocol, workspaceRelayRequest, workspaceRelaySocket } from "./workspace-relay.mjs?v=3";
-import { decodeInputResult, decodeOutputChunk, decodeResizeResponse, decodeTerminalAttachResult, decodeTerminateResponse,
+import { decodeInputResult, decodeLeasePayload, decodeOutputChunk, decodeResizeResponse, decodeTerminalAttachResult, decodeTerminateResponse,
   decodeWorkspaceEnvelope, decodeWorkspacePresentation, decodeWorkspaceResize,
   encodeFlowControl, encodeHostHistoryChunkAck, encodeInputEvent, encodeLatestSnapshotRequest, encodeOutputAck,
   encodeResizeRequest, encodeSubscribe, encodeTerminateRequest, encodeWorkspaceEnvelope } from "./workspace-wire.mjs?v=2";
@@ -12,11 +12,13 @@ import { decodeInputResult, decodeOutputChunk, decodeResizeResponse, decodeTermi
 const stateContract = "terminal_state_2_21_v2";
 const relayCapabilities = ["host_history_v1", "terminal_attach_v1", "terminal_snapshot_v2"];
 const subscriberCapabilities = [stateContract, ...relayCapabilities];
-const ordered = new Set([10, 11, 20, 23, 31, 32, 41, 70, 71, 72, 73, 74, 80, 81, 82]);
+const ordered = new Set([10, 11, 20, 23, 31, 32, 41, 63, 70, 71, 72, 73, 74, 80, 81, 82]);
 const maxFrameBytes = 1 << 20;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 let nextRequestSequence = 0n;
 let cachedWasmModulePromise = null;
+const sessionInputSequences = new Map();
+const sessionLocalInputEpochs = new Map();
 
 function loadCachedWasmModule(signal) {
   if (!cachedWasmModulePromise) {
@@ -37,7 +39,7 @@ function loadCachedWasmModule(signal) {
 
 class WorkspaceTerminalInterrupted extends Error {}
 
-async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onStatus, onFrame, onHistory, onControl, snapshotOnly, mux }) {
+async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onStatus, onFrame, onHistory, onControl, onLeaseRevoked, snapshotOnly, mux }) {
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
   const host = await loadWorkspaceTerminalHost(device, csrf, pcID, requestSignal);
   const terminal = await createWorkspaceTerminalCore(module);
@@ -73,10 +75,20 @@ async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onSt
         let ack = 0n;
         let attachSequence, snapshotRequestSequence;
         let subscribed = false;
-        let nextInputSeq = 0n;
         const pendingInputs = new Map();
         const pendingResizes = new Map();
         const pendingTerminates = new Map();
+
+        function nextSessionInputSeq() {
+          const prev = sessionInputSequences.get(sessionID) || 0n;
+          const next = prev + 1n;
+          sessionInputSequences.set(sessionID, next);
+          return next;
+        }
+
+        function currentLocalInputEpoch() {
+          return sessionLocalInputEpochs.get(sessionID) || 0n;
+        }
 
         function rejectPending(reason) {
           for (const entry of pendingInputs.values()) entry.reject(reason);
@@ -99,7 +111,8 @@ async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onSt
               const inputID = crypto.randomUUID();
               const input = rawBytes instanceof Uint8Array ? rawBytes : new TextEncoder().encode(String(rawBytes));
               if (!input.length) return Promise.resolve({ accepted: true, reasonCode: "" });
-              nextInputSeq += 1n;
+              const inputSeq = nextSessionInputSeq();
+              const observedLocalInputEpoch = currentLocalInputEpoch();
               return new Promise((resolve, reject) => {
                 const timer = setTimeout(() => {
                   pendingInputs.delete(inputID);
@@ -112,8 +125,8 @@ async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onSt
                 try {
                   send(30, encodeInputEvent({
                     inputID, leaseID: lease.lease_id, leaseVersion: BigInt(lease.version),
-                    inputSeq: nextInputSeq, input,
-                  }), ack);
+                    inputSeq, input, observedLocalInputEpoch,
+                  }), 0n);
                 } catch (err) {
                   clearTimeout(timer);
                   pendingInputs.delete(inputID);
@@ -125,6 +138,7 @@ async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onSt
               if (stage !== "live" || !isTransportOpen()) return Promise.reject(new Error("终端未处于实时连接状态。"));
               if (!lease || !lease.lease_id || !lease.version) return Promise.reject(new Error("尚未获得终端控制租约。"));
               const requestID = crypto.randomUUID();
+              const observedLocalInputEpoch = currentLocalInputEpoch();
               return new Promise((resolve, reject) => {
                 const timer = setTimeout(() => {
                   pendingResizes.delete(requestID);
@@ -136,8 +150,9 @@ async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onSt
                 });
                 try {
                   send(40, encodeResizeRequest({
-                    columns, rows, leaseID: lease.lease_id, leaseVersion: BigInt(lease.version), requestID, restore,
-                  }), ack);
+                    columns, rows, leaseID: lease.lease_id, leaseVersion: BigInt(lease.version),
+                    requestID, restore, observedLocalInputEpoch, expiresAtMs: BigInt(Date.now() + 10000),
+                  }), 0n);
                 } catch (err) {
                   clearTimeout(timer);
                   pendingResizes.delete(requestID);
@@ -354,6 +369,13 @@ async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onSt
               } else if (frame.type === 41) {
                 const { columns, rows } = decodeWorkspaceResize(plain);
                 terminal.applyResize(frame.seq, columns, rows);
+              } else if (frame.type === 63) {
+                const revoked = decodeLeasePayload(plain);
+                if (revoked.localInputEpoch > currentLocalInputEpoch()) {
+                  sessionLocalInputEpochs.set(sessionID, revoked.localInputEpoch);
+                }
+                terminal.advance(frame.seq);
+                onLeaseRevoked?.(revoked);
               } else if (frame.type === 71 || frame.type === 72) {
                 terminal.applyPresentation(frame.seq, frame.type === 71 ? 5 : 6, decodeWorkspacePresentation(plain));
               } else if (frame.type === 74) {
@@ -456,7 +478,7 @@ export async function releaseWorkspaceLease(device, csrf, sessionID, leaseID, si
   try { await workspaceRelayRequest(device, csrf, `/app/sessions/${sessionID}/lease/${leaseID}/release`, signal); } catch { /* Best-effort release. */ }
 }
 
-export async function openWorkspaceTerminal(device, csrf, pcID, sessionID, { signal, onStatus, onFrame, onHistory, onControl, snapshotOnly = false, mux = null }) {
+export async function openWorkspaceTerminal(device, csrf, pcID, sessionID, { signal, onStatus, onFrame, onHistory, onControl, onLeaseRevoked, snapshotOnly = false, mux = null }) {
   if (!uuid.test(sessionID)) throw new Error("会话标识无效。");
   const operation = async () => {
     onStatus("connecting");
@@ -471,7 +493,7 @@ export async function openWorkspaceTerminal(device, csrf, pcID, sessionID, { sig
       signal.throwIfAborted();
       let liveSince;
       try {
-        return await runTerminal(module, device, csrf, pcID, sessionID, { signal, onFrame, onHistory, onControl, snapshotOnly, mux, onStatus(status) {
+        return await runTerminal(module, device, csrf, pcID, sessionID, { signal, onFrame, onHistory, onControl, onLeaseRevoked, snapshotOnly, mux, onStatus(status) {
           if (status === "live") liveSince = performance.now();
           onStatus(status);
         } });

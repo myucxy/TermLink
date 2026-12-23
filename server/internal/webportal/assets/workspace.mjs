@@ -477,28 +477,48 @@ if (form) {
       }
     }
 
+    let controlGeneration = 0;
+
     async function acquireLeaseNow() {
       if (!terminalControl || !terminalHelpers) return;
+      const myGen = controlGeneration;
       controlButton.disabled = true;
       try {
         const lease = await terminalHelpers.acquireWorkspaceLease(device, csrf, session.sessionID, AbortSignal.timeout(10000));
+        if (myGen !== controlGeneration || !terminalControl || signal.aborted || !isActiveMounted()) {
+          terminalHelpers.releaseWorkspaceLease(device, csrf, session.sessionID, lease.lease_id, AbortSignal.timeout(4000)).catch(() => {});
+          return;
+        }
         terminalLease = lease;
         updateControlUI();
         showTerminalStatus("controlling");
         terminalViewport.focus({ preventScroll: true });
         clearInterval(terminalLeaseTimer);
         terminalLeaseTimer = setInterval(async () => {
-          if (!terminalLease?.lease_id || signal.aborted) return;
+          if (myGen !== controlGeneration || !terminalControl || !terminalLease?.lease_id || signal.aborted || !isActiveMounted()) {
+            clearInterval(terminalLeaseTimer);
+            terminalLeaseTimer = null;
+            return;
+          }
+          const currentLeaseId = terminalLease.lease_id;
           try {
-            terminalLease = await terminalHelpers.renewWorkspaceLease(
-              device, csrf, session.sessionID, terminalLease.lease_id, AbortSignal.timeout(8000));
+            const renewed = await terminalHelpers.renewWorkspaceLease(
+              device, csrf, session.sessionID, currentLeaseId, AbortSignal.timeout(8000));
+            if (myGen !== controlGeneration || !terminalControl || signal.aborted || !isActiveMounted()) {
+              terminalHelpers.releaseWorkspaceLease(device, csrf, session.sessionID, renewed.lease_id, AbortSignal.timeout(4000)).catch(() => {});
+              return;
+            }
+            terminalLease = renewed;
           } catch (error) {
+            if (myGen !== controlGeneration) return;
             await releaseLeaseNow();
             showTerminalStatus("error", error instanceof Error ? error.message : "终端控制租约已失效。");
           }
         }, 20000);
       } catch (error) {
-        showTerminalStatus("error", error instanceof Error ? error.message : "无法申请终端控制权。");
+        if (myGen === controlGeneration) {
+          showTerminalStatus("error", error instanceof Error ? error.message : "无法申请终端控制权。");
+        }
       } finally {
         controlButton.disabled = false;
       }
@@ -761,22 +781,41 @@ if (form) {
           },
           onControl(control) {
             if (!isActiveMounted()) return;
+            if (!control) {
+              controlGeneration += 1;
+              releaseLeaseNow().catch(() => {});
+            }
             terminalControl = control;
             updateControlUI();
           },
+          onLeaseRevoked() {
+            if (!isActiveMounted()) return;
+            controlGeneration += 1;
+            clearInterval(terminalLeaseTimer);
+            terminalLeaseTimer = null;
+            terminalLease = null;
+            updateControlUI();
+            showTerminalStatus("live");
+          },
         });
+        controlGeneration += 1;
+        releaseLeaseNow().catch(() => {});
         if (isActiveMounted()) showTerminalStatus(reason || "disconnected");
       } catch {
+        controlGeneration += 1;
+        releaseLeaseNow().catch(() => {});
         if (isActiveMounted()) showTerminalStatus("error");
       }
     })();
 
     return {
       panel,
+      getControl() { return terminalControl; },
       focus() {
         terminalViewport.focus({ preventScroll: true });
       },
       destroy() {
+        controlGeneration += 1;
         clearTimeout(autoResizeTimer);
         resizeObserver?.disconnect();
         cancelAnimationFrame(frameCallback);
@@ -960,7 +999,11 @@ if (form) {
             if (!window.confirm(`确定结束会话“${label}”？主机上的终端进程将被终止。`)) return;
             stopBtn.disabled = true;
             try {
-              const res = await terminateWorkspaceSession(device, csrf, pcID, session.sessionID, current.signal, { mux: ensureRelayMux() });
+              const tabID = `term-${pcID.slice(0, 8)}-${session.sessionID.slice(0, 8)}`;
+              const openControl = mountedTabs.get(tabID)?.getControl?.();
+              const res = openControl
+                ? await openControl.terminate()
+                : await terminateWorkspaceSession(device, csrf, pcID, session.sessionID, current.signal, { mux: ensureRelayMux() });
               if (!res.accepted) {
                 statusEl.textContent = `结束被拒绝（${res.errorCode || "REJECTED"}）。`;
                 stopBtn.disabled = false;

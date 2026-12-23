@@ -30,6 +30,7 @@ export function createWorkspaceRelayMux(device, csrf, {
   requestTicket = (signal) => workspaceRelayRequest(device, csrf, "/app/relay/ticket", signal),
   createSocket = () => workspaceRelaySocket(),
   rotateAfterMs = defaultRotateAfterMs,
+  locks = typeof navigator !== "undefined" ? navigator.locks : null,
 } = {}) {
   let socket = null;
   let capabilities = new Set();
@@ -39,17 +40,59 @@ export function createWorkspaceRelayMux(device, csrf, {
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let generation = 0;
+  const lifecycleAbort = new AbortController();
+  let lockHeld = false;
+  let lockPromise = null;
+  let releaseLock = null;
 
   /** @type {Set<{ onFrame?: (envelope: any, raw: Uint8Array) => void, onDisconnect?: (reason: Error) => void, onReconnect?: (caps: Set<string>) => void }>} */
   const subscribers = new Set();
   /** @type {Map<string, bigint>} */
   const routeSequences = new Map();
+  /** @type {Map<string, Promise<void>>} */
+  const routeQueues = new Map();
 
   function clearTimers() {
     clearTimeout(rotateTimer);
     rotateTimer = null;
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+
+  function releaseDeviceLock() {
+    lockHeld = false;
+    lockPromise = null;
+    const release = releaseLock;
+    releaseLock = null;
+    if (release) release();
+  }
+
+  async function ensureDeviceLock() {
+    if (!locks || !device?.id || lockHeld) return;
+    if (lockPromise) return lockPromise;
+    lockPromise = new Promise((resolve, reject) => {
+      locks.request(`termlink-catalog:${device.id}`, { ifAvailable: true }, (lock) => {
+        if (!lock) {
+          lockPromise = null;
+          reject(new Error("另一个标签页或窗口正在使用此浏览器设备的 Relay 连接，请先关闭该页面后重试。"));
+          return;
+        }
+        if (destroyed) {
+          lockPromise = null;
+          reject(new Error("工作台连接已关闭。"));
+          return;
+        }
+        lockHeld = true;
+        resolve();
+        return new Promise((done) => {
+          releaseLock = done;
+        });
+      }).catch((err) => {
+        lockPromise = null;
+        reject(err);
+      });
+    });
+    return lockPromise;
   }
 
   function nextSequence(routeID) {
@@ -59,6 +102,18 @@ export function createWorkspaceRelayMux(device, csrf, {
     const next = now > prev ? now : prev + 1n;
     routeSequences.set(key, next);
     return next;
+  }
+
+  function serializeRoute(routeID, task) {
+    const key = String(routeID || "");
+    const previous = routeQueues.get(key) || Promise.resolve();
+    const run = previous.then(task, task);
+    const tail = run.then(() => {}, () => {});
+    routeQueues.set(key, tail);
+    tail.finally(() => {
+      if (routeQueues.get(key) === tail) routeQueues.delete(key);
+    });
+    return run;
   }
 
   function scheduleRotation(expectedGen) {
@@ -88,8 +143,9 @@ export function createWorkspaceRelayMux(device, csrf, {
     }, delayMs);
   }
 
-  async function openConnection(signal) {
-    const setupSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(12000)]) : AbortSignal.timeout(12000);
+  async function openConnection() {
+    await ensureDeviceLock();
+    const setupSignal = AbortSignal.any([lifecycleAbort.signal, AbortSignal.timeout(12000)]);
     const ticket = await requestTicket(setupSignal);
     if (ticket.status !== 204) {
       throw new Error("浏览器设备的 Relay 授权已失效，请刷新后重试。");
@@ -112,7 +168,7 @@ export function createWorkspaceRelayMux(device, csrf, {
           resolve(caps);
         }
       };
-      const onAbort = () => done(new Error("建立共享 Relay 连接超时，请检查网络或电脑状态。"));
+      const onAbort = () => done(new Error(destroyed ? "工作台连接已关闭。" : "建立共享 Relay 连接超时，请检查网络或电脑状态。"));
       ws.addEventListener("open", () => {
         if (ws.protocol && ws.protocol !== workspaceRelayProtocol) {
           done(new Error("Relay 协议版本不受支持。"));
@@ -186,17 +242,32 @@ export function createWorkspaceRelayMux(device, csrf, {
     return negotiatedCaps;
   }
 
+  function awaitWithSignal(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(signal.reason || new Error("连接请求已取消。"));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason || new Error("连接请求已取消。"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+        (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+      );
+    });
+  }
+
   async function ensureConnected(signal) {
     if (destroyed) throw new Error("工作台连接已关闭。");
+    if (signal?.aborted) throw signal.reason || new Error("连接请求已取消。");
     if (socket && socket.readyState === 1) return capabilities;
     if (!connectPromise) {
-      connectPromise = openConnection(signal).finally(() => { connectPromise = null; });
+      connectPromise = openConnection().finally(() => { connectPromise = null; });
     }
-    return connectPromise;
+    return awaitWithSignal(connectPromise, signal);
   }
 
   return {
     nextSequence,
+    serializeRoute,
     ensureConnected,
 
     isOpen() {
@@ -224,12 +295,14 @@ export function createWorkspaceRelayMux(device, csrf, {
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      lifecycleAbort.abort(new Error("工作台连接已关闭。"));
       clearTimers();
       subscribers.clear();
       const ws = socket;
       socket = null;
       capabilities = new Set();
       try { ws?.close(1000, "workspace closing"); } catch { /* ignore */ }
+      releaseDeviceLock();
     },
   };
 }

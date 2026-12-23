@@ -1,7 +1,8 @@
 import { workspaceProof } from "./workspace-device.mjs?v=1";
 import { deriveWorkspaceSessionKey, encryptWorkspacePayload, decryptWorkspacePayload } from "./workspace-crypto.mjs?v=1";
 import { encodeWorkspaceEnvelope, decodeWorkspaceEnvelope, encodeCatalogRequest, decodeCatalogResponse,
-  encodeCleanupRequest, decodeCleanupResponse, encodeTerminateRequest, decodeTerminateResponse } from "./workspace-wire.mjs?v=2";
+  encodeCleanupRequest, decodeCleanupResponse, encodeSubscribe, decodeTerminalAttachResult,
+  encodeTerminateRequest, decodeTerminateResponse } from "./workspace-wire.mjs?v=2";
 
 export const workspaceRelayProtocol = "termlink.realtime.v1";
 const catalogCapability = "host_session_catalog_v1";
@@ -31,14 +32,22 @@ export function workspaceRelaySocket() {
   return socket;
 }
 
-async function exchangeViaMux({ mux, requiredCapability, envelope, frame, key, expectedType, decode, signal }) {
+async function exchangeViaMux({ mux, requiredCapability, routeID, buildEnvelope, outbound, payload, key, expectedType, decode, signal }) {
   const caps = await mux.ensureConnected(signal);
   if (requiredCapability && !caps.has(requiredCapability)) {
     throw new Error("当前服务器或主机尚未启用该工作台操作。");
   }
+  const sealAndSend = () => {
+    const seq = mux.nextSequence(routeID);
+    const envelope = buildEnvelope(seq);
+    const encrypted = encryptWorkspacePayload(outbound, envelope, payload);
+    const frame = encodeWorkspaceEnvelope({ ...envelope, ...encrypted });
+    return { envelope, frame };
+  };
   return new Promise((resolve, reject) => {
     let completed = false;
     let unsubscribe = () => {};
+    let expectedEnvelope = null;
     function finish(error, result) {
       if (completed) return;
       completed = true;
@@ -50,11 +59,11 @@ async function exchangeViaMux({ mux, requiredCapability, envelope, frame, key, e
     function abort() { finish(new Error("主机请求超时，请检查电脑连接后重试。")); }
     unsubscribe = mux.subscribe({
       async onFrame(response) {
-        if (completed) return;
-        if (response.type !== expectedType || response.direction !== 1 || response.sessionID !== envelope.sessionID ||
-            response.senderID !== envelope.recipientID || response.recipientID !== envelope.senderID || response.ack !== 0n ||
-            response.seq !== envelope.seq || response.keyID.length !== envelope.keyID.length ||
-            response.keyID.some((value, index) => value !== envelope.keyID[index])) {
+        if (completed || !expectedEnvelope) return;
+        if (response.type !== expectedType || response.direction !== 1 || response.sessionID !== expectedEnvelope.sessionID ||
+            response.senderID !== expectedEnvelope.recipientID || response.recipientID !== expectedEnvelope.senderID || response.ack !== 0n ||
+            response.seq !== expectedEnvelope.seq || response.keyID.length !== expectedEnvelope.keyID.length ||
+            response.keyID.some((value, index) => value !== expectedEnvelope.keyID[index])) {
           return;
         }
         try {
@@ -70,8 +79,18 @@ async function exchangeViaMux({ mux, requiredCapability, envelope, frame, key, e
     });
     if (signal.aborted) { abort(); return; }
     signal.addEventListener("abort", abort, { once: true });
+    const runSend = () => {
+      if (completed) return;
+      const built = sealAndSend();
+      expectedEnvelope = built.envelope;
+      mux.send(built.frame);
+    };
     try {
-      mux.send(frame);
+      if (mux.serializeRoute) {
+        Promise.resolve(mux.serializeRoute(routeID, runSend)).catch(finish);
+      } else {
+        runSend();
+      }
     } catch (error) {
       finish(error);
     }
@@ -156,43 +175,41 @@ export async function loadWorkspaceCatalog(device, csrf, pcID, cancel, { mux } =
     let outbound;
     let inbound;
     const requestID = crypto.randomUUID();
-    const timestamp = BigInt(Date.now());
-    const seq = mux ? mux.nextSequence(pcID) : timestamp;
-    const envelope = { type: 88, direction: 2, sessionID: pcID, senderID: device.id, recipientID: host.deviceID,
-      seq, ack: 0n, sentAt: timestamp, keyID };
+    const payload = encodeCatalogRequest(requestID);
     try {
       outbound = await deriveWorkspaceSessionKey(...keyArgs, 2, keyID);
       inbound = await deriveWorkspaceSessionKey(...keyArgs, 1, keyID);
-      const payload = encodeCatalogRequest(requestID);
-      let frame;
-      try {
-        const encrypted = encryptWorkspacePayload(outbound, envelope, payload);
-        frame = encodeWorkspaceEnvelope({ ...envelope, ...encrypted });
-      } finally {
-        payload.fill(0);
-      }
+      const decode = (plaintext) => {
+        const result = decodeCatalogResponse(plaintext);
+        if (result.requestID !== requestID || result.errorCode) throw new Error("主机未返回完整的会话列表。");
+        for (const item of result.sessions) {
+          if (!terminalStates.has(item.lifecycle) || item.processAlive !== (item.lifecycle === "RUNNING") ||
+              item.columns < 1 || item.columns > 65535 || item.rows < 1 || item.rows > 65535 ||
+              item.lastOutputSeq > maxSequence || item.createdAt < 0n || item.title.length > 4096 ||
+              item.shellType.length < 1 || item.shellType.length > 128) {
+            throw new Error("主机返回了无效的终端会话状态。");
+          }
+        }
+        return result.sessions;
+      };
       if (mux) {
         return await exchangeViaMux({
-          mux, requiredCapability: catalogCapability, envelope, frame, key: inbound, expectedType: 89, signal,
-          decode(plaintext) {
-            const result = decodeCatalogResponse(plaintext);
-            if (result.requestID !== requestID || result.errorCode) throw new Error("主机未返回完整的会话列表。");
-            for (const item of result.sessions) {
-              if (!terminalStates.has(item.lifecycle) || item.processAlive !== (item.lifecycle === "RUNNING") ||
-                  item.columns < 1 || item.columns > 65535 || item.rows < 1 || item.rows > 65535 ||
-                  item.lastOutputSeq > maxSequence || item.createdAt < 0n || item.title.length > 4096 ||
-                  item.shellType.length < 1 || item.shellType.length > 128) {
-                throw new Error("主机返回了无效的终端会话状态。");
-              }
-            }
-            return result.sessions;
-          },
+          mux, requiredCapability: catalogCapability, routeID: pcID, outbound, payload,
+          buildEnvelope: (seq) => ({ type: 88, direction: 2, sessionID: pcID, senderID: device.id, recipientID: host.deviceID,
+            seq, ack: 0n, sentAt: BigInt(Date.now()), keyID }),
+          key: inbound, expectedType: 89, signal, decode,
         });
       }
+      const timestamp = BigInt(Date.now());
+      const envelope = { type: 88, direction: 2, sessionID: pcID, senderID: device.id, recipientID: host.deviceID,
+        seq: timestamp, ack: 0n, sentAt: timestamp, keyID };
+      const encrypted = encryptWorkspacePayload(outbound, envelope, payload);
+      const frame = encodeWorkspaceEnvelope({ ...envelope, ...encrypted });
       const ticket = await workspaceRelayRequest(device, csrf, "/app/relay/ticket", signal);
       if (ticket.status !== 204) throw new Error("浏览器设备的 Relay 授权已失效，请刷新后重试。");
       return await exchangeCatalog(envelope, frame, inbound, requestID, signal);
     } finally {
+      payload.fill(0);
       outbound?.fill(0);
       inbound?.fill(0);
     }
@@ -288,21 +305,10 @@ export async function cleanupWorkspaceSessions(device, csrf, pcID, sessionIDs, c
     const keyArgs = [device.exchange.privateKey, host.publicKey, host.deviceID, device.id, pcID, host.epoch];
     let outbound, inbound;
     const requestID = crypto.randomUUID();
-    const timestamp = BigInt(Date.now());
-    const seq = mux ? mux.nextSequence(pcID) : timestamp;
-    const envelope = { type: 90, direction: 2, sessionID: pcID, senderID: device.id, recipientID: host.deviceID,
-      seq, ack: 0n, sentAt: timestamp, keyID };
+    const payload = encodeCleanupRequest(requestID, sessionIDs);
     try {
       outbound = await deriveWorkspaceSessionKey(...keyArgs, 2, keyID);
       inbound = await deriveWorkspaceSessionKey(...keyArgs, 1, keyID);
-      const payload = encodeCleanupRequest(requestID, sessionIDs);
-      let frame;
-      try {
-        const encrypted = encryptWorkspacePayload(outbound, envelope, payload);
-        frame = encodeWorkspaceEnvelope({ ...envelope, ...encrypted });
-      } finally {
-        payload.fill(0);
-      }
       const decode = (plain) => {
         const decoded = decodeCleanupResponse(plain);
         if (decoded.requestID !== requestID) throw new Error("清理会话响应不匹配。");
@@ -311,9 +317,17 @@ export async function cleanupWorkspaceSessions(device, csrf, pcID, sessionIDs, c
       };
       if (mux) {
         return await exchangeViaMux({
-          mux, requiredCapability: "host_session_cleanup_v1", envelope, frame, key: inbound, expectedType: 91, signal, decode,
+          mux, requiredCapability: "host_session_cleanup_v1", routeID: pcID, outbound, payload,
+          buildEnvelope: (seq) => ({ type: 90, direction: 2, sessionID: pcID, senderID: device.id, recipientID: host.deviceID,
+            seq, ack: 0n, sentAt: BigInt(Date.now()), keyID }),
+          key: inbound, expectedType: 91, signal, decode,
         });
       }
+      const timestamp = BigInt(Date.now());
+      const envelope = { type: 90, direction: 2, sessionID: pcID, senderID: device.id, recipientID: host.deviceID,
+        seq: timestamp, ack: 0n, sentAt: timestamp, keyID };
+      const encrypted = encryptWorkspacePayload(outbound, envelope, payload);
+      const frame = encodeWorkspaceEnvelope({ ...envelope, ...encrypted });
       const ticket = await workspaceRelayRequest(device, csrf, "/app/relay/ticket", signal);
       if (ticket.status !== 204) throw new Error("浏览器设备的 Relay 授权已失效，请刷新后重试。");
       const result = await exchangeSingleFrame({
@@ -323,6 +337,7 @@ export async function cleanupWorkspaceSessions(device, csrf, pcID, sessionIDs, c
       });
       return result;
     } finally {
+      payload.fill(0);
       outbound?.fill(0);
       inbound?.fill(0);
     }
@@ -345,41 +360,134 @@ export async function terminateWorkspaceSession(device, csrf, pcID, sessionID, c
     const { keyID } = host;
     const keyArgs = [device.exchange.privateKey, host.publicKey, host.deviceID, device.id, sessionID, host.epoch];
     let outbound, inbound;
+    const attachID = crypto.randomUUID();
     const requestID = crypto.randomUUID();
-    const timestamp = BigInt(Date.now());
-    const seq = mux ? mux.nextSequence(sessionID) : timestamp;
-    const envelope = { type: 83, direction: 2, sessionID, senderID: device.id, recipientID: host.deviceID,
-      seq, ack: 0n, sentAt: timestamp, keyID };
+    const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", device.exchange.publicKey));
+    const subscribePayload = encodeSubscribe({
+      requestID: attachID, resumeFromSeq: 0n, subscriberExchangePublicKey: publicKey,
+      subscriberCapabilities: ["terminal_state_2_21_v2", "host_history_v1", "terminal_attach_v1", "terminal_snapshot_v2"],
+    });
+    const terminatePayload = encodeTerminateRequest(requestID, "USER_REQUESTED");
     try {
       outbound = await deriveWorkspaceSessionKey(...keyArgs, 2, keyID);
       inbound = await deriveWorkspaceSessionKey(...keyArgs, 1, keyID);
-      const payload = encodeTerminateRequest(requestID, "USER_REQUESTED");
-      let frame;
-      try {
-        const encrypted = encryptWorkspacePayload(outbound, envelope, payload);
-        frame = encodeWorkspaceEnvelope({ ...envelope, ...encrypted });
-      } finally {
-        payload.fill(0);
-      }
-      const decode = (plain) => {
+      const decodeTerminate = (plain) => {
         const decoded = decodeTerminateResponse(plain);
         if (decoded.requestID !== requestID) throw new Error("结束会话响应不匹配。");
         if (!decoded.accepted) throw new Error(`无法结束会话（${decoded.errorCode || "REJECTED"}）。`);
         return decoded;
       };
       if (mux) {
-        return await exchangeViaMux({
-          mux, requiredCapability: "host_history_v1", envelope, frame, key: inbound, expectedType: 87, signal, decode,
-        });
+        // Relay requires an active session subscription before routing SESSION_TERMINATE_REQUEST (83).
+        let subscribed = false;
+        try {
+          await exchangeViaMux({
+            mux, requiredCapability: "terminal_attach_v1", routeID: sessionID, outbound, payload: subscribePayload,
+            buildEnvelope: (seq) => ({ type: 12, direction: 2, sessionID, senderID: device.id, recipientID: host.deviceID,
+              seq, ack: 0n, sentAt: BigInt(Date.now()), keyID }),
+            key: inbound, expectedType: 94, signal,
+            decode(plain) {
+              const res = decodeTerminalAttachResult(plain);
+              if (res.requestID !== attachID) throw new Error("结束会话订阅响应不匹配。");
+              if (res.errorCode) throw new Error(`无法连接会话以结束（${res.errorCode}）。`);
+              return res;
+            },
+          });
+          subscribed = true;
+          return await exchangeViaMux({
+            mux, requiredCapability: "terminal_attach_v1", routeID: sessionID, outbound, payload: terminatePayload,
+            buildEnvelope: (seq) => ({ type: 83, direction: 2, sessionID, senderID: device.id, recipientID: host.deviceID,
+              seq, ack: 0n, sentAt: BigInt(Date.now()), keyID }),
+            key: inbound, expectedType: 87, signal, decode: decodeTerminate,
+          });
+        } finally {
+          if (subscribed && mux.isOpen()) {
+            try {
+              const seq = mux.nextSequence(sessionID);
+              const unsubEnv = { type: 13, direction: 2, sessionID, senderID: device.id, recipientID: host.deviceID,
+                seq, ack: 0n, sentAt: BigInt(Date.now()), keyID };
+              const sealed = encryptWorkspacePayload(outbound, unsubEnv, new Uint8Array());
+              mux.send(encodeWorkspaceEnvelope({ ...unsubEnv, ...sealed }));
+            } catch { /* best-effort unsubscribe */ }
+          }
+        }
       }
       const ticket = await workspaceRelayRequest(device, csrf, "/app/relay/ticket", signal);
       if (ticket.status !== 204) throw new Error("浏览器设备的 Relay 授权已失效，请刷新后重试。");
-      return await exchangeSingleFrame({
-        capabilities: [...workspaceRelayHello.capabilities, "host_history_v1", "terminal_attach_v1"],
-        requiredCapability: "host_history_v1",
-        envelope, frame, key: inbound, expectedType: 87, signal, decode,
+      const socket = workspaceRelaySocket();
+      return await new Promise((resolve, reject) => {
+        let stage = "welcome";
+        let completed = false;
+        let seq = BigInt(Date.now()) << 10n;
+        let expectedSeq = 0n;
+        const finish = (err, val) => {
+          if (completed) return;
+          completed = true;
+          signal.removeEventListener("abort", onAbort);
+          try { socket.close(); } catch { /* ignore */ }
+          if (err) reject(err); else resolve(val);
+        };
+        const onAbort = () => finish(new Error("结束会话超时，请检查电脑连接后重试。"));
+        const sendPlain = (type, plain) => {
+          seq += 1n;
+          const env = { type, direction: 2, sessionID, senderID: device.id, recipientID: host.deviceID,
+            seq, ack: 0n, sentAt: BigInt(Date.now()), keyID };
+          const enc = encryptWorkspacePayload(outbound, env, plain);
+          socket.send(encodeWorkspaceEnvelope({ ...env, ...enc }));
+          return seq;
+        };
+        socket.addEventListener("open", () => {
+          if (socket.protocol !== workspaceRelayProtocol) { finish(new Error("Relay 协议版本不受支持。")); return; }
+          socket.send(JSON.stringify({ ...workspaceRelayHello, capabilities: [...workspaceRelayHello.capabilities, "host_history_v1", "terminal_attach_v1"] }));
+        });
+        socket.addEventListener("error", () => finish(new Error("无法建立加密 Relay 连接，请刷新后重试。")));
+        socket.addEventListener("close", () => finish(new Error("主机或 Relay 已离线，请检查设备授权和连接状态。")));
+        socket.addEventListener("message", async ({ data }) => {
+          if (completed) return;
+          try {
+            if (stage === "welcome") {
+              if (typeof data !== "string" || data.length > 16384) throw new Error("Relay 握手响应无效。");
+              const welcome = JSON.parse(data);
+              if (welcome.type !== "welcome" || welcome.protocol_version !== 1 || !Array.isArray(welcome.capabilities) ||
+                  !welcome.capabilities.includes("terminal_attach_v1")) {
+                throw new Error("当前服务器或主机尚未启用该工作台操作。");
+              }
+              stage = "attach";
+              expectedSeq = sendPlain(12, subscribePayload);
+              return;
+            }
+            if (!(data instanceof ArrayBuffer) || data.byteLength > maxFrameBytes) throw new Error("Relay 响应格式无效。");
+            const response = decodeWorkspaceEnvelope(new Uint8Array(data));
+            if (response.direction !== 1 || response.sessionID !== sessionID || response.senderID !== host.deviceID ||
+                response.recipientID !== device.id || response.ack !== 0n) return;
+            if (stage === "attach" && response.type === 94 && response.seq === expectedSeq) {
+              const plain = await decryptWorkspacePayload(inbound, response);
+              try {
+                const res = decodeTerminalAttachResult(plain);
+                if (res.requestID !== attachID) throw new Error("结束会话订阅响应不匹配。");
+                if (res.errorCode) throw new Error(`无法连接会话以结束（${res.errorCode}）。`);
+              } finally { plain.fill(0); }
+              stage = "terminate";
+              expectedSeq = sendPlain(83, terminatePayload);
+              return;
+            }
+            if (stage === "terminate" && response.type === 87 && response.seq === expectedSeq) {
+              const plain = await decryptWorkspacePayload(inbound, response);
+              let result;
+              try { result = decodeTerminate(plain); } finally { plain.fill(0); }
+              try { sendPlain(13, new Uint8Array()); } catch { /* ignore */ }
+              finish(null, result);
+            }
+          } catch (err) {
+            finish(err);
+          }
+        });
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
       });
     } finally {
+      subscribePayload.fill(0);
+      terminatePayload.fill(0);
       outbound?.fill(0);
       inbound?.fill(0);
     }
