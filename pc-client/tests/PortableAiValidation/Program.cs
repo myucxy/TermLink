@@ -39,11 +39,20 @@ if (args.Length is 1 or 2 && args[0] == "--real-zcode")
     Console.WriteLine("Real runtime sanitized evidence directory: " + evidence);
     return;
 }
+if (args.Length == 1 && args[0] == "--archive-cipher")
+{
+    var archiveRoot = Path.Combine(Path.GetTempPath(), "termlink-archive-cipher-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(archiveRoot);
+    try { AiArchiveCipherValidation.Run(archiveRoot); }
+    finally { Directory.Delete(archiveRoot, recursive: true); }
+    return;
+}
 if (args.Length != 0)
     throw new ArgumentException("Usage: TermLink.PortableAI.Validation [--real-zcode [new-absolute-evidence-directory]]");
 var root = Path.Combine(Path.GetTempPath(), "termlink-portable-ai-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
 try {
+    AiArchiveCipherValidation.Run(Path.Combine(root, "archive-cipher"));
     await PortableAiFixtureValidation.RunAsync(root);
     await PortableCodexValidation.RunAsync(Path.Combine(root, "codex"));
     await AiRuntimeAuthenticationValidation.RunAsync(Path.Combine(root, "authentication"));

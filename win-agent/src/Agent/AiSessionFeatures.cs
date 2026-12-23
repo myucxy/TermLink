@@ -301,60 +301,96 @@ internal sealed partial class AiAgentSession
         .Select(a => "\nAttached local file (user supplied content): " + JsonSerializer.Serialize(a.Name) + " at " + JsonSerializer.Serialize(a.Path)));
 }
 
-internal interface IAiArchiveCipher
+internal interface IAiArchiveCipher : IDisposable
 {
-    byte[] Protect(byte[] plaintext);
-    byte[] Unprotect(byte[] ciphertext);
+    byte[] Protect(byte[] plaintext, string recordId);
+    byte[] Unprotect(byte[] ciphertext, string recordId);
 }
 
 internal sealed class DpapiAiArchiveCipher : IAiArchiveCipher
 {
-    public byte[] Protect(byte[] plaintext) => ProtectedData.Protect(plaintext, null, DataProtectionScope.CurrentUser);
-    public byte[] Unprotect(byte[] ciphertext) => ProtectedData.Unprotect(ciphertext, null, DataProtectionScope.CurrentUser);
+    public byte[] Protect(byte[] plaintext, string recordId) => ProtectedData.Protect(plaintext, null, DataProtectionScope.CurrentUser);
+    public byte[] Unprotect(byte[] ciphertext, string recordId) => ProtectedData.Unprotect(ciphertext, null, DataProtectionScope.CurrentUser);
+    public void Dispose() { }
 }
 
 internal sealed class AesGcmAiArchiveCipher : IAiArchiveCipher
 {
-    private static readonly byte[] Magic = Encoding.ASCII.GetBytes("TLAI01");
-    private static readonly byte[] AssociatedData = Encoding.ASCII.GetBytes("termlink-ai-archive-v1");
+    private static readonly byte[] MagicV1 = Encoding.ASCII.GetBytes("TLAI01");
+    private static readonly byte[] MagicV2 = Encoding.ASCII.GetBytes("TLAI02");
+    private static readonly byte[] AssociatedDataV1 = Encoding.ASCII.GetBytes("termlink-ai-archive-v1");
     private const int NonceSize = 12, TagSize = 16;
     private readonly byte[] key;
+    private readonly string scope;
+    private readonly object gate = new();
+    private bool disposed;
 
-    internal AesGcmAiArchiveCipher(byte[] key)
+    internal AesGcmAiArchiveCipher(byte[] key, string scope = "")
     {
         if (key == null || key.Length != 32) throw new CryptographicException("AI_ARCHIVE_KEY_INVALID");
         this.key = (byte[])key.Clone();
+        this.scope = scope ?? "";
     }
 
-    public byte[] Protect(byte[] plaintext)
+    private byte[] BuildV2AssociatedData(string recordId)
     {
-        var output = new byte[Magic.Length + NonceSize + TagSize + plaintext.Length];
-        Buffer.BlockCopy(Magic, 0, output, 0, Magic.Length);
-        var nonce = output.AsSpan(Magic.Length, NonceSize);
-        var tag = output.AsSpan(Magic.Length + NonceSize, TagSize);
-        var cipher = output.AsSpan(Magic.Length + NonceSize + TagSize, plaintext.Length);
+        if (string.IsNullOrWhiteSpace(recordId)) throw new CryptographicException("AI_ARCHIVE_RECORD_ID_INVALID");
+        return Encoding.UTF8.GetBytes("termlink-ai-archive-v2\n" + scope + "\n" + recordId);
+    }
+
+    public byte[] Protect(byte[] plaintext, string recordId)
+    {
+        var aad = BuildV2AssociatedData(recordId);
+        var output = new byte[MagicV2.Length + NonceSize + TagSize + plaintext.Length];
+        Buffer.BlockCopy(MagicV2, 0, output, 0, MagicV2.Length);
+        var nonce = output.AsSpan(MagicV2.Length, NonceSize);
+        var tag = output.AsSpan(MagicV2.Length + NonceSize, TagSize);
+        var cipher = output.AsSpan(MagicV2.Length + NonceSize + TagSize, plaintext.Length);
         RandomNumberGenerator.Fill(nonce);
-        using var aes = new AesGcm(key, TagSize);
-        aes.Encrypt(nonce, plaintext, cipher, tag, AssociatedData);
+        lock (gate) {
+            if (disposed) throw new ObjectDisposedException(nameof(AesGcmAiArchiveCipher));
+            using var aes = new AesGcm(key, TagSize);
+            aes.Encrypt(nonce, plaintext, cipher, tag, aad);
+        }
         return output;
     }
 
-    public byte[] Unprotect(byte[] ciphertext)
+    public byte[] Unprotect(byte[] ciphertext, string recordId)
     {
-        var header = Magic.Length + NonceSize + TagSize;
-        if (ciphertext == null || ciphertext.Length < header || !ciphertext.AsSpan(0, Magic.Length).SequenceEqual(Magic))
+        var header = MagicV2.Length + NonceSize + TagSize;
+        if (ciphertext == null || ciphertext.Length < header)
             throw new CryptographicException("AI_ARCHIVE_FORMAT_INVALID");
-        var nonce = ciphertext.AsSpan(Magic.Length, NonceSize);
-        var tag = ciphertext.AsSpan(Magic.Length + NonceSize, TagSize);
+        byte[] aad;
+        if (ciphertext.AsSpan(0, MagicV2.Length).SequenceEqual(MagicV2)) {
+            aad = BuildV2AssociatedData(recordId);
+        } else if (ciphertext.AsSpan(0, MagicV1.Length).SequenceEqual(MagicV1)) {
+            aad = AssociatedDataV1;
+        } else {
+            throw new CryptographicException("AI_ARCHIVE_FORMAT_INVALID");
+        }
+        var nonce = ciphertext.AsSpan(MagicV2.Length, NonceSize);
+        var tag = ciphertext.AsSpan(MagicV2.Length + NonceSize, TagSize);
         var payload = ciphertext.AsSpan(header);
         var plaintext = new byte[payload.Length];
         try {
-            using var aes = new AesGcm(key, TagSize);
-            aes.Decrypt(nonce, payload, tag, plaintext, AssociatedData);
+            lock (gate) {
+                if (disposed) throw new ObjectDisposedException(nameof(AesGcmAiArchiveCipher));
+                using var aes = new AesGcm(key, TagSize);
+                aes.Decrypt(nonce, payload, tag, plaintext, aad);
+            }
             return plaintext;
         } catch {
             CryptographicOperations.ZeroMemory(plaintext);
             throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate) {
+            if (disposed) return;
+            disposed = true;
+            CryptographicOperations.ZeroMemory(key);
         }
     }
 }
@@ -362,7 +398,7 @@ internal sealed class AesGcmAiArchiveCipher : IAiArchiveCipher
 // Account-scoped encrypted snapshots (Windows DPAPI or Keychain-backed AES-GCM).
 // Atomic replacement leaves the last complete revision intact after a crash.
 // Provider credentials and pending permission grants are never persisted.
-internal sealed class AiSessionArchive
+internal sealed class AiSessionArchive : IDisposable
 {
     private readonly string root;
     private readonly IAiArchiveCipher cipher;
@@ -377,40 +413,70 @@ internal sealed class AiSessionArchive
     internal sealed record Record(string Id, string AgentId, string Directory, string NativeId, string Title,
         string Model, string Provider, string Mode, long Version, AiAgentSession.Message[] Messages, string DefaultModel = "", string ReasoningEffort = "", AiAgentSession.NativePermissions NativePermissions = null,
         string ClaudeTranscriptPath = "", bool Truncated = false, bool ReloadNativeHistory = false);
+
+    private static bool IsSymlink(string path) => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+
     internal void Delete(string id) {
         if (!Guid.TryParseExact(id, "D", out _)) throw new AiOperationException("SESSION_NOT_FOUND");
-        File.Delete(Path.Combine(root, id + ".bin"));
-        File.Delete(Path.Combine(root, id + ".bin.tmp"));
+        if (Directory.Exists(root) && IsSymlink(root)) throw new IOException("AI_ARCHIVE_SYMLINK");
+        var binPath = Path.Combine(root, id + ".bin");
+        if (File.Exists(binPath) && !IsSymlink(binPath)) File.Delete(binPath);
+        var legacyTmp = Path.Combine(root, id + ".bin.tmp");
+        if (File.Exists(legacyTmp) && !IsSymlink(legacyTmp)) File.Delete(legacyTmp);
     }
+
     internal Record[] Read()
     {
-        if (!Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return Array.Empty<Record>();
+        if (!Directory.Exists(root) || IsSymlink(root)) return Array.Empty<Record>();
         return Directory.EnumerateFiles(root, "*.bin").Take(64).Select(path => {
             try {
-                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+                if (IsSymlink(path)) return null;
+                var expectedId = Path.GetFileNameWithoutExtension(path);
+                if (!Guid.TryParseExact(expectedId, "D", out _)) return null;
                 if (new FileInfo(path).Length > 80 * 1024 * 1024) return null;
-                var plain = cipher.Unprotect(File.ReadAllBytes(path));
-                try { var value = JsonSerializer.Deserialize<Record>(plain, AiSessionManager.Json); return value != null && Guid.TryParseExact(value.Id, "D", out _) ? value : null; }
-                finally { CryptographicOperations.ZeroMemory(plain); }
+                var plain = cipher.Unprotect(File.ReadAllBytes(path), expectedId);
+                try {
+                    var value = JsonSerializer.Deserialize<Record>(plain, AiSessionManager.Json);
+                    return value != null && Guid.TryParseExact(value.Id, "D", out _) && string.Equals(value.Id, expectedId, StringComparison.Ordinal) ? value : null;
+                } finally { CryptographicOperations.ZeroMemory(plain); }
             } catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or JsonException) { return null; }
         }).Where(r => r != null).ToArray();
     }
+
     internal void Save(Record record)
     {
-        Directory.CreateDirectory(root);
-        if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
-            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) throw new IOException("AI_ARCHIVE_SYMLINK");
+        if (record == null || !Guid.TryParseExact(record.Id, "D", out _)) throw new IOException("AI_ARCHIVE_RECORD_ID_INVALID");
+        if (File.Exists(root) || Directory.Exists(root)) {
+            if (IsSymlink(root)) throw new IOException("AI_ARCHIVE_SYMLINK");
+            if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
+                File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        } else if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()) {
+            Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        } else {
+            Directory.CreateDirectory(root);
+        }
+        if (IsSymlink(root)) throw new IOException("AI_ARCHIVE_SYMLINK");
         var path = Path.Combine(root, record.Id + ".bin");
-        var tmp = path + ".tmp";
+        if (File.Exists(path) && IsSymlink(path)) throw new IOException("AI_ARCHIVE_SYMLINK");
+        var tmp = Path.Combine(root, "." + record.Id + "." + Convert.ToHexString(RandomNumberGenerator.GetBytes(8)) + ".tmp");
         var plain = JsonSerializer.SerializeToUtf8Bytes(record, AiSessionManager.Json);
         try {
             if (plain.Length > 78 * 1024 * 1024) throw new IOException("AI history capacity");
-            var encrypted = cipher.Protect(plain);
-            File.WriteAllBytes(tmp, encrypted);
+            var encrypted = cipher.Protect(plain, record.Id);
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
             if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
-                File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var stream = new FileStream(tmp, options)) {
+                stream.Write(encrypted, 0, encrypted.Length);
+                stream.Flush(true);
+            }
+            if (File.Exists(path) && IsSymlink(path)) throw new IOException("AI_ARCHIVE_SYMLINK");
             File.Move(tmp, path, true);
+        } catch {
+            try { if (File.Exists(tmp) && !IsSymlink(tmp)) File.Delete(tmp); } catch { }
+            throw;
         } finally { CryptographicOperations.ZeroMemory(plain); }
     }
+
+    public void Dispose() => cipher.Dispose();
 }

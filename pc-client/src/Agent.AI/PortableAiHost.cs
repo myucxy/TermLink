@@ -37,7 +37,7 @@ public sealed class PortableAiHost : IRelayAiHost
         if (archiveKey is { Length: 32 })
         {
             archiveRoot = PortableAiRuntimeDirectory.Ensure(Path.Combine(accountDirectory, "archives"));
-            archiveCipher = new AesGcmAiArchiveCipher(archiveKey);
+            archiveCipher = new AesGcmAiArchiveCipher(archiveKey, Path.GetFileName(accountDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
         }
         sessions = new AiSessionManager(installRoot: accountDirectory, archiveRoot: archiveRoot,
             listDirectories: directories == null ? null : directories.ListAsync,

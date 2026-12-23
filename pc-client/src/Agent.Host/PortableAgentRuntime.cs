@@ -20,6 +20,9 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
     private readonly RelayConnectionService connection;
     private readonly SemaphoreSlim stateGate = new(1, 1);
     private IReadOnlyList<TerminalCommandCapability> commands;
+    private readonly byte[]? terminalStorageKey;
+    private readonly byte[]? aiArchiveKey;
+    private readonly bool aiArchiveUnavailable;
     private long revision = 1;
     private readonly object shutdownSync = new();
     private Task? stopping;
@@ -27,11 +30,17 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
     private PortableAgentRuntime(
         IPlatformServices platform,
         RelayConnectionService connection,
-        IReadOnlyList<TerminalCommandCapability> commands)
+        IReadOnlyList<TerminalCommandCapability> commands,
+        byte[]? terminalStorageKey,
+        byte[]? aiArchiveKey,
+        bool aiArchiveUnavailable)
     {
         this.platform = platform;
         this.connection = connection;
         this.commands = commands;
+        this.terminalStorageKey = terminalStorageKey;
+        this.aiArchiveKey = aiArchiveKey;
+        this.aiArchiveUnavailable = aiArchiveUnavailable;
     }
 
     public static async ValueTask<PortableAgentRuntime> CreateAsync(
@@ -65,6 +74,7 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
             version);
         var commands = await platform.TerminalCommands.DiscoverAsync(cancellationToken).ConfigureAwait(false);
         Func<string, IRelayTerminalHost>? terminalFactory = null;
+        byte[]? terminalStorageKey = null;
         if (platform.Descriptor.Platform == PcPlatform.MacOS)
         {
             try
@@ -76,7 +86,12 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
                     storageKey = RandomNumberGenerator.GetBytes(32);
                     await platform.SecretStore.StoreAsync("terminal-state-encryption-v1", storageKey, cancellationToken).ConfigureAwait(false);
                 }
-                if (storageKey.Length != 32) throw new CryptographicException("TERMINAL_STATE_KEY_INVALID");
+                if (storageKey.Length != 32)
+                {
+                    CryptographicOperations.ZeroMemory(storageKey);
+                    throw new CryptographicException("TERMINAL_STATE_KEY_INVALID");
+                }
+                terminalStorageKey = storageKey;
                 var stateRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Application Support",
                     TermLink.Platform.MacOS.MacPlatformOptions.IsDevelopmentBuild ? "TermLink DEV" : "TermLink", "terminals");
                 terminalFactory = scope => new PortableTerminalHost(platform.TerminalHost, platform.TerminalCommands.DiscoverAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult(), Path.Combine(stateRoot, scope), storageKey);
@@ -98,9 +113,10 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
             { /* File capability is absent unless the packaged native adapter can open safely. */ }
         }
         Func<string, IRelayAiHost>? aiHostFactory = null;
+        byte[]? aiArchiveKey = null;
+        var aiArchiveUnavailable = false;
         if (platform is TermLink.Platform.MacOS.MacPlatformServices)
         {
-            byte[]? aiArchiveKey = null;
             try
             {
                 aiArchiveKey = await platform.SecretStore.RetrieveAsync("ai-archive-encryption-v1", cancellationToken).ConfigureAwait(false);
@@ -109,9 +125,23 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
                     aiArchiveKey = RandomNumberGenerator.GetBytes(32);
                     await platform.SecretStore.StoreAsync("ai-archive-encryption-v1", aiArchiveKey, cancellationToken).ConfigureAwait(false);
                 }
-                if (aiArchiveKey.Length != 32) aiArchiveKey = null;
+                if (aiArchiveKey.Length != 32)
+                {
+                    CryptographicOperations.ZeroMemory(aiArchiveKey);
+                    aiArchiveKey = null;
+                    aiArchiveUnavailable = true;
+                }
             }
-            catch (CryptographicException) { aiArchiveKey = null; }
+            catch (CryptographicException)
+            {
+                if (aiArchiveKey is not null) CryptographicOperations.ZeroMemory(aiArchiveKey);
+                aiArchiveKey = null;
+                aiArchiveUnavailable = true;
+            }
+            if (aiArchiveUnavailable)
+            {
+                Console.Error.WriteLine("AI_ARCHIVE_UNAVAILABLE: encrypted AI archive persistence is disabled because the Keychain key could not be verified.");
+            }
             aiHostFactory = scope => new PortableAiHost(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Application Support",
                 TermLink.Platform.MacOS.MacPlatformOptions.IsDevelopmentBuild ? "TermLink DEV" : "TermLink", "ai", scope), aiArchiveKey);
@@ -119,7 +149,7 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
         var connection = await RelayConnectionService.CreateAsync(platform.SecretStore, identity, cancellationToken,
             authorization: authorization, fileHostFactory: fileFactory, terminalHostFactory: terminalFactory, terminalCommands: terminalFactory is null ? [] : commands,
             aiHostFactory: aiHostFactory).ConfigureAwait(false);
-        return new PortableAgentRuntime(platform, connection, commands);
+        return new PortableAgentRuntime(platform, connection, commands, terminalStorageKey, aiArchiveKey, aiArchiveUnavailable);
     }
 
     public async ValueTask<LocalAgentCommandResult> HandleAsync(
@@ -244,6 +274,12 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
     private AgentStatusSnapshot CreateStatus()
     {
         var status = connection.Snapshot;
+        var errorCode = status.ErrorCode ?? (aiArchiveUnavailable ? "AI_ARCHIVE_UNAVAILABLE" : null);
+        var errorMessage = status.ErrorCode is not null
+            ? "The portable PC connection needs attention."
+            : aiArchiveUnavailable
+                ? "AI history archive key is unavailable; encrypted archive persistence is disabled."
+                : null;
         return new(
             Interlocked.Increment(ref revision),
             DateTimeOffset.UtcNow,
@@ -254,8 +290,8 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
             status.Nickname,
             status.ServerOrigin,
             status.RemoteAccessEnabled,
-            status.ErrorCode,
-            status.ErrorCode is null ? null : "The portable PC connection needs attention.",
+            errorCode,
+            errorMessage,
             connection.Capabilities,
             commands,
             connection.TerminalSessions,
@@ -278,6 +314,8 @@ public sealed class PortableAgentRuntime : ILocalAgentCommandHandler, IAsyncDisp
         try { await connection.DisposeAsync().ConfigureAwait(false); }
         finally
         {
+            if (aiArchiveKey is not null) CryptographicOperations.ZeroMemory(aiArchiveKey);
+            if (terminalStorageKey is not null) CryptographicOperations.ZeroMemory(terminalStorageKey);
             if (platform.TerminalHost is IAsyncDisposable terminalHost)
                 await terminalHost.DisposeAsync().ConfigureAwait(false);
         }

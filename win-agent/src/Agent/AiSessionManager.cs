@@ -482,6 +482,7 @@ internal sealed partial class AiSessionManager : IDisposable
                 try { flow.Dispose(); } catch (Exception) { }
             }
             runtimeAuthentications.Clear();
+            try { archive?.Dispose(); } catch (Exception) { }
             try { lifetime.Dispose(); } catch (Exception) { }
         }
     }
