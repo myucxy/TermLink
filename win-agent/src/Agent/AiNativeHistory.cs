@@ -56,24 +56,30 @@ internal sealed partial class AiAgentSession
         }
         if (installation.Protocol == "zcode") {
             const int zcodeHistoryLimit = 64;
+            const int maxRawEntries = 4096;
             var offset = 0;
-            if (cursor.Length > 0 && (!int.TryParse(cursor, out offset) || offset is < 0 or > 4096)) throw new AiOperationException("INVALID_CURSOR");
+            if (cursor.Length > 0 && (!int.TryParse(cursor, out offset) || offset is < 0 or > maxRawEntries)) throw new AiOperationException("INVALID_CURSOR");
             var listing = await probe.RpcAsync("session/list", new { limit = zcodeHistoryLimit });
             var values = P(listing, "sessions");
             if (values.ValueKind != JsonValueKind.Array) throw new AiOperationException("NATIVE_HISTORY_UNAVAILABLE");
             var rawCount = 0;
-            var parsed = new List<AiNativeHistoryEntry>();
+            var hitCap = false;
+            var parsed = new List<AiNativeHistoryEntry>(Math.Min(zcodeHistoryLimit, 256));
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var t in values.EnumerateArray()) {
+                if (rawCount >= maxRawEntries) { hitCap = true; break; }
                 rawCount++;
+                var id = S(t, "sessionId");
                 var ws = P(t, "workspace");
                 var dir = S(ws, "workspacePath"); if (dir.Length == 0) dir = S(ws, "workspaceKey");
+                if (!ValidZcodeSessionId(id) || dir.Length is 0 or > 4096 || !seen.Add(id)) continue;
                 var mappedMode = FromZcodeMode(S(t, "mode"));
-                parsed.Add(new AiNativeHistoryEntry(S(t, "sessionId"), Clip(S(t, "title"), 160), dir,
+                parsed.Add(new AiNativeHistoryEntry(id, Clip(S(t, "title"), 160), dir,
                     P(t, "updatedAt").TryGetInt64Safe(), mappedMode, S(P(t, "model"), "modelId")));
             }
-            var rows = parsed.Where(t => ValidZcodeSessionId(t.NativeId) && t.Directory.Length is > 0 and <= 4096).DistinctBy(t => t.NativeId).Take(4096).ToArray();
+            var rows = parsed.ToArray();
             var providerMore = P(listing, "hasMore").ValueKind == JsonValueKind.True || !string.IsNullOrEmpty(S(listing, "nextCursor"));
-            var truncated = providerMore || rawCount >= zcodeHistoryLimit;
+            var truncated = hitCap || providerMore || rawCount >= zcodeHistoryLimit;
             return new(rows.Skip(offset).Take(30).ToArray(), offset + 30 < rows.Length ? (offset + 30).ToString(System.Globalization.CultureInfo.InvariantCulture) : "", truncated);
         }
         var response = await probe.RpcAsync("thread/list", new { cursor = cursor.Length == 0 ? null : cursor, limit = 30, sortKey = "updated_at", modelProviders = Array.Empty<string>(),

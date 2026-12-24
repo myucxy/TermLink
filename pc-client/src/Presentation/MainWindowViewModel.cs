@@ -1032,7 +1032,11 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             await dispatcher.InvokeAsync(
                 () => {
                     var current = stateStore.Current;
-                    if (current?.StatusKnown != true || !string.IsNullOrEmpty(current.LastErrorCode))
+                    if (current?.StatusKnown != true)
+                        ShowNotice(UiNoticeSeverity.Warning, PresentationText.Pick("状态尚未恢复", "Status unavailable"), Connection.Detail);
+                    else if (string.Equals(current.LastErrorCode, "AI_ARCHIVE_UNAVAILABLE", StringComparison.Ordinal))
+                        ShowNotice(UiNoticeSeverity.Warning, PresentationText.Pick("AI 历史归档受限", "AI archive unavailable"), Connection.Detail);
+                    else if (!string.IsNullOrEmpty(current.LastErrorCode))
                         ShowNotice(UiNoticeSeverity.Warning, PresentationText.Pick("状态尚未恢复", "Status unavailable"), Connection.Detail);
                     else ShowNotice(UiNoticeSeverity.Success, PresentationText.Pick("状态已刷新", "Status refreshed"), StatusText);
                 },
@@ -1862,6 +1866,9 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
             "UPDATE_INSTALLER_LAUNCH_FAILED" => PresentationText.UpdateInstallerLaunchFailedDetail,
             "UPDATE_INSTALLER_CANCELLED" => PresentationText.MacInstallerCancelled,
             "UPDATE_INSTALLER_FAILED" or "UPDATE_RELAUNCH_FAILED" => PresentationText.MacInstallerFailed,
+            "AI_ARCHIVE_UNAVAILABLE" => PresentationText.Pick(
+                "AI 加密历史归档密钥暂不可用，当前实时连接不受影响，但离线会话归档已停用。请检查系统钥匙串权限。",
+                "The AI encrypted archive key could not be verified. Live connections continue to work, but offline AI archive persistence is disabled."),
             _ => PresentationText.UnexpectedFailureDetail,
         };
         return (string.IsNullOrWhiteSpace(code) ? "UNEXPECTED" : code, detail);
