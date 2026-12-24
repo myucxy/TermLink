@@ -127,4 +127,25 @@ func TestControlLeaseModeEnforcementAndDurableRollback(t *testing.T) {
 	if len(st.deletes) != 1 {
 		t.Fatalf("expected 1 durable delete, got %v", st.deletes)
 	}
+
+	// M1: Mode switch to SINGLE when non-holder is the last remaining participant deletes durable row.
+	st.policy.Mode = store.ControlModeCollaborative
+	lease2, err := svc.Acquire(ctx, userID, devA, sessionID, 30*time.Second, "t10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Acquire(ctx, userID, devB, sessionID, 30*time.Second, "t11"); err != nil {
+		t.Fatal(err)
+	}
+	// Primary holder devA releases while devB remains.
+	if err := svc.Release(ctx, userID, devA, sessionID, lease2.ID, "t12"); err != nil {
+		t.Fatal(err)
+	}
+	st.policy.Mode = store.ControlModeSingle
+	if _, err := svc.Renew(ctx, userID, devB, sessionID, lease2.ID, 30*time.Second, "t13"); !errors.Is(err, ErrLeaseNotHeld) {
+		t.Fatalf("expected ErrLeaseNotHeld on final non-holder eviction, got %v", err)
+	}
+	if len(st.deletes) != 2 {
+		t.Fatalf("expected durable delete after final participant eviction, got %v", st.deletes)
+	}
 }

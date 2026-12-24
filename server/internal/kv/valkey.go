@@ -252,6 +252,10 @@ if ARGV[4] and ARGV[4]~='' then
   if not numeric_version or numeric_version<1 or numeric_version>9007199254740991 or math.floor(numeric_version)~=numeric_version then
     return redis.error_reply('invalid durable lease version')
   end
+  local highest=tonumber(redis.call('GET',KEYS[2]) or '0') or 0
+  if numeric_version<=highest then
+    return redis.error_reply('STALE_LEASE_VERSION')
+  end
   -- Lua numbers are doubles and tostring() switches large safe integers to
   -- scientific notation. Preserve PostgreSQL's canonical decimal text on the
   -- wire so every client parses the exact fencing token.
@@ -282,35 +286,41 @@ func (v *Valkey) Acquire(ctx context.Context, sessionID, holderID uuid.UUID, dur
 func (v *Valkey) AcquireWithMode(ctx context.Context, sessionID, holderID uuid.UUID, duration time.Duration, collaborative bool) (Lease, error) {
 	key := "lease:" + sessionID.String()
 	leaseID := uuid.New()
-	version := ""
-	if v.LeaseVersions != nil {
-		allocated, err := v.LeaseVersions.NextControlLeaseVersion(ctx)
-		if err != nil {
-			return Lease{}, fmt.Errorf("allocate durable lease version: %w", err)
-		}
-		if allocated < 1 {
-			return Lease{}, errors.New("durable lease version is invalid")
-		}
-		version = strconv.FormatInt(allocated, 10)
-	}
 	modeArg := "0"
 	if collaborative {
 		modeArg = "1"
 	}
-	now := time.Now().UTC()
-	value, err := acquireScript.Run(ctx, v.Client, []string{key, key + ":version", key + ":participants"}, holderID.String(), leaseID.String(), duration.Milliseconds(), version, modeArg).Text()
-	if errors.Is(err, redis.Nil) {
-		return Lease{}, ErrLeaseHeld
+	for attempt := 0; attempt < 8; attempt++ {
+		version := ""
+		if v.LeaseVersions != nil {
+			allocated, err := v.LeaseVersions.NextControlLeaseVersion(ctx)
+			if err != nil {
+				return Lease{}, fmt.Errorf("allocate durable lease version: %w", err)
+			}
+			if allocated < 1 {
+				return Lease{}, errors.New("durable lease version is invalid")
+			}
+			version = strconv.FormatInt(allocated, 10)
+		}
+		now := time.Now().UTC()
+		value, err := acquireScript.Run(ctx, v.Client, []string{key, key + ":version", key + ":participants"}, holderID.String(), leaseID.String(), duration.Milliseconds(), version, modeArg).Text()
+		if err != nil && strings.Contains(err.Error(), "STALE_LEASE_VERSION") {
+			continue
+		}
+		if errors.Is(err, redis.Nil) {
+			return Lease{}, ErrLeaseHeld
+		}
+		if err != nil {
+			return Lease{}, err
+		}
+		lease, err := parseLeaseValue(sessionID, value)
+		if err != nil {
+			return Lease{}, err
+		}
+		lease.ExpiresAt = now.Add(duration)
+		return lease, nil
 	}
-	if err != nil {
-		return Lease{}, err
-	}
-	lease, err := parseLeaseValue(sessionID, value)
-	if err != nil {
-		return Lease{}, err
-	}
-	lease.ExpiresAt = now.Add(duration)
-	return lease, nil
+	return Lease{}, errors.New("durable lease version regressed")
 }
 
 var releaseScript = redis.NewScript(`

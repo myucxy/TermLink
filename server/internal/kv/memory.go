@@ -61,9 +61,10 @@ type MemoryCoordinator struct {
 	closed         bool
 	nonces         map[string]memoryExpiry
 	rates          map[string]memoryRate
-	live           map[memoryLiveKey]time.Time
-	leases         map[uuid.UUID]*memoryLease
-	tombstones     map[string]memoryTombstone
+	live            map[memoryLiveKey]time.Time
+	leases          map[uuid.UUID]*memoryLease
+	highestVersions map[uuid.UUID]int64
+	tombstones      map[string]memoryTombstone
 	subscribers    map[uint64]*memoryAuthoritySubscription
 	nextSubscriber uint64
 	lastCleanup    time.Time
@@ -78,9 +79,10 @@ func NewMemoryCoordinator(versions LeaseVersionSource) (*MemoryCoordinator, erro
 		clock:       time.Now,
 		nonces:      make(map[string]memoryExpiry),
 		rates:       make(map[string]memoryRate),
-		live:        make(map[memoryLiveKey]time.Time),
-		leases:      make(map[uuid.UUID]*memoryLease),
-		tombstones:  make(map[string]memoryTombstone),
+		live:            make(map[memoryLiveKey]time.Time),
+		leases:          make(map[uuid.UUID]*memoryLease),
+		highestVersions: make(map[uuid.UUID]int64),
+		tombstones:      make(map[string]memoryTombstone),
 		subscribers: make(map[uint64]*memoryAuthoritySubscription),
 	}, nil
 }
@@ -250,32 +252,45 @@ func (m *MemoryCoordinator) AcquireWithMode(ctx context.Context, sessionID, hold
 	}
 	m.mu.Unlock()
 
-	version, err := m.versions.NextControlLeaseVersion(ctx)
-	if err != nil {
-		return Lease{}, fmt.Errorf("allocate durable lease version: %w", err)
-	}
-	if version < 1 {
-		return Lease{}, errors.New("durable lease version is invalid")
-	}
-	now = m.now()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.prepareLocked(now); err != nil {
-		return Lease{}, err
-	}
-	if current := m.liveLeaseLocked(sessionID, now); current != nil {
-		if !collaborative && current.lease.HolderDeviceID != holderID {
-			return Lease{}, ErrLeaseHeld
+	for attempt := 0; attempt < 8; attempt++ {
+		version, err := m.versions.NextControlLeaseVersion(ctx)
+		if err != nil {
+			return Lease{}, fmt.Errorf("allocate durable lease version: %w", err)
 		}
-		return m.joinLeaseLocked(current, holderID, now, duration), nil
+		if version < 1 {
+			return Lease{}, errors.New("durable lease version is invalid")
+		}
+		now = m.now()
+		m.mu.Lock()
+		if err := m.prepareLocked(now); err != nil {
+			m.mu.Unlock()
+			return Lease{}, err
+		}
+		if current := m.liveLeaseLocked(sessionID, now); current != nil {
+			if !collaborative && current.lease.HolderDeviceID != holderID {
+				m.mu.Unlock()
+				return Lease{}, ErrLeaseHeld
+			}
+			result := m.joinLeaseLocked(current, holderID, now, duration)
+			m.mu.Unlock()
+			return result, nil
+		}
+		if version <= m.highestVersions[sessionID] {
+			m.mu.Unlock()
+			continue
+		}
+		if len(m.leases) >= memoryLeaseLimit {
+			m.mu.Unlock()
+			return Lease{}, ErrCoordinatorCapacity
+		}
+		expiresAt := now.Add(duration)
+		lease := Lease{SessionID: sessionID, HolderDeviceID: holderID, ID: uuid.New(), Version: version, ExpiresAt: expiresAt}
+		m.leases[sessionID] = &memoryLease{lease: lease, participants: map[uuid.UUID]time.Time{holderID: expiresAt}}
+		m.highestVersions[sessionID] = version
+		m.mu.Unlock()
+		return lease, nil
 	}
-	if len(m.leases) >= memoryLeaseLimit {
-		return Lease{}, ErrCoordinatorCapacity
-	}
-	expiresAt := now.Add(duration)
-	lease := Lease{SessionID: sessionID, HolderDeviceID: holderID, ID: uuid.New(), Version: version, ExpiresAt: expiresAt}
-	m.leases[sessionID] = &memoryLease{lease: lease, participants: map[uuid.UUID]time.Time{holderID: expiresAt}}
-	return lease, nil
+	return Lease{}, errors.New("durable lease version regressed")
 }
 
 func (m *MemoryCoordinator) joinLeaseLocked(current *memoryLease, deviceID uuid.UUID, now time.Time, duration time.Duration) Lease {

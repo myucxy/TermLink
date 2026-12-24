@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -55,14 +57,48 @@ func (p *Portal) workspaceRelayTicket(w http.ResponseWriter, r *http.Request) {
 		writeWorkspaceDeviceResult(w, http.StatusServiceUnavailable, "WORKSPACE_UNAVAILABLE")
 		return
 	}
-	p.setWorkspaceRelayCookie(w, sealed, expires, int(workspaceRelayTTL.Seconds()))
+	cookieName := workspaceRelayCookieName(id)
+	p.setWorkspaceRelayCookie(w, cookieName, sealed, expires, int(workspaceRelayTTL.Seconds()))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (p *Portal) setWorkspaceRelayCookie(w http.ResponseWriter, value string, expiry time.Time, maxAge int) {
-	http.SetCookie(w, &http.Cookie{Name: workspaceRelayCookie, Value: value, Path: workspaceRelayPath,
+func workspaceRelayCookieName(ticketID string) string {
+	suffix := ticketID
+	if len(suffix) > 12 {
+		suffix = suffix[:12]
+	}
+	return workspaceRelayCookie + "-" + suffix
+}
+
+func (p *Portal) setWorkspaceRelayCookie(w http.ResponseWriter, name, value string, expiry time.Time, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: workspaceRelayPath,
 		Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, Expires: expiry, MaxAge: maxAge})
+}
+
+func (p *Portal) selectWorkspaceRelayGrant(r *http.Request, origin string, session webSession) (string, workspaceRelayGrant, bool) {
+	nowMS := p.now().UnixMilli()
+	maxExpiresMS := p.now().Add(workspaceRelayTTL).UnixMilli()
+	var bestName string
+	var best workspaceRelayGrant
+	found := false
+	for _, cookie := range r.Cookies() {
+		if cookie.Name != workspaceRelayCookie && !strings.HasPrefix(cookie.Name, workspaceRelayCookie+"-") {
+			continue
+		}
+		var candidate workspaceRelayGrant
+		if p.workspaceRelayCodec.open(cookie.Value, &candidate) != nil ||
+			candidate.Expires <= nowMS || candidate.ID == "" || candidate.Expires > maxExpiresMS ||
+			candidate.Origin != origin || !constantTextEqual(candidate.Session, session.CSRF) {
+			continue
+		}
+		if !found || candidate.Expires > best.Expires {
+			bestName = cookie.Name
+			best = candidate
+			found = true
+		}
+	}
+	return bestName, best, found
 }
 
 func (p *Portal) workspaceRelayConnect(w http.ResponseWriter, r *http.Request) {
@@ -78,11 +114,11 @@ func (p *Portal) workspaceRelayConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	origin := p.workspaceOrigin(r)
 	session, sessionErr := p.readSession(r)
-	cookie, cookieErr := r.Cookie(workspaceRelayCookie)
-	var grant workspaceRelayGrant
-	if origin == "" || sessionErr != nil || cookieErr != nil || p.workspaceRelayCodec.open(cookie.Value, &grant) != nil ||
-		grant.Expires <= p.now().UnixMilli() || grant.ID == "" || grant.Expires > p.now().Add(workspaceRelayTTL).UnixMilli() || grant.Origin != origin ||
-		!constantTextEqual(grant.Session, session.CSRF) {
+	cookieName, grant, grantOK := "", workspaceRelayGrant{}, false
+	if origin != "" && sessionErr == nil {
+		cookieName, grant, grantOK = p.selectWorkspaceRelayGrant(r, origin, session)
+	}
+	if !grantOK {
 		writeWorkspaceDeviceResult(w, http.StatusUnauthorized, "INVALID_RELAY_TICKET")
 		return
 	}
@@ -110,7 +146,7 @@ func (p *Portal) workspaceRelayConnect(w http.ResponseWriter, r *http.Request) {
 		terminalExpires = sessionExpiry
 	}
 	clearCookie := (&http.Cookie{
-		Name: workspaceRelayCookie, Value: "", Path: workspaceRelayPath,
+		Name: cookieName, Value: "", Path: workspaceRelayPath,
 		Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		Expires: time.Unix(0, 0).UTC(), MaxAge: -1,
 	}).String()
@@ -156,6 +192,13 @@ type workspaceLeaseResponse struct {
 	ExpiresAtMS int64  `json:"expires_at_ms"`
 }
 
+func workspaceTraceID(r *http.Request) string {
+	if trace := strings.TrimSpace(r.Header.Get("X-Request-Id")); trace != "" && len(trace) <= 128 {
+		return trace
+	}
+	return uuid.NewString()
+}
+
 func (p *Portal) workspaceLeaseRequest(w http.ResponseWriter, r *http.Request) (auth.Device, uuid.UUID, controllease.Service, bool) {
 	_, device, ok := p.workspaceProofDevice(w, r)
 	if !ok {
@@ -172,7 +215,18 @@ func (p *Portal) workspaceLeaseRequest(w http.ResponseWriter, r *http.Request) (
 		writeWorkspaceDeviceResult(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return auth.Device{}, uuid.Nil, controllease.Service{}, false
 	}
-	return device, sessionID, controllease.Service{Store: leaseStore, Coordinator: coordinator}, true
+	service := controllease.Service{
+		Store:       leaseStore,
+		Coordinator: coordinator,
+		OnRollback: func(ctx context.Context, stage string, rollbackErr error, sid, lid uuid.UUID) {
+			slog.WarnContext(ctx, "workspace lease rollback failed",
+				slog.String("stage", stage),
+				slog.String("session_id", sid.String()),
+				slog.String("lease_id", lid.String()),
+				slog.Any("error", rollbackErr))
+		},
+	}
+	return device, sessionID, service, true
 }
 
 func writeWorkspaceLeaseError(w http.ResponseWriter, err error, conflictCode string) {
@@ -191,7 +245,7 @@ func (p *Portal) workspaceAcquireLease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	lease, err := service.Acquire(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, workspaceLeaseDuration, "")
+	lease, err := service.Acquire(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, workspaceLeaseDuration, workspaceTraceID(r))
 	if err != nil {
 		writeWorkspaceLeaseError(w, err, "LEASE_CONFLICT")
 		return
@@ -215,7 +269,7 @@ func (p *Portal) workspaceRenewLease(w http.ResponseWriter, r *http.Request) {
 		writeWorkspaceDeviceResult(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
-	result, err := service.Renew(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, leaseID, workspaceLeaseDuration, "")
+	result, err := service.Renew(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, leaseID, workspaceLeaseDuration, workspaceTraceID(r))
 	if err != nil {
 		writeWorkspaceLeaseError(w, err, "LEASE_LOST")
 		return
@@ -243,7 +297,7 @@ func (p *Portal) workspaceReleaseLease(w http.ResponseWriter, r *http.Request) {
 		writeWorkspaceDeviceResult(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
-	if err := service.Release(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, leaseID, ""); err != nil {
+	if err := service.Release(store.WithWorkspaceTerminalRoute(r.Context()), device.UserID, device.ID, sessionID, leaseID, workspaceTraceID(r)); err != nil {
 		writeWorkspaceLeaseError(w, err, "LEASE_LOST")
 		return
 	}

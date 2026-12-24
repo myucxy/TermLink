@@ -6,6 +6,7 @@ package controllease
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +14,8 @@ import (
 	"github.com/termlink/termlink/server/internal/kv"
 	"github.com/termlink/termlink/server/internal/store"
 )
+
+const rollbackTimeout = 3 * time.Second
 
 var (
 	ErrPermissionDenied = errors.New("control permission not granted")
@@ -46,7 +49,48 @@ type RenewResult struct {
 	Expired bool
 }
 
+type refMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	sessionLocksMu sync.Mutex
+	sessionLocks   = map[uuid.UUID]*refMutex{}
+)
+
+// lockSession serializes lease mutations per session so a failed durable write
+// rollback can never race with and evict a concurrent newer renewal.
+func lockSession(sessionID uuid.UUID) func() {
+	sessionLocksMu.Lock()
+	entry := sessionLocks[sessionID]
+	if entry == nil {
+		entry = &refMutex{}
+		sessionLocks[sessionID] = entry
+	}
+	entry.refs++
+	sessionLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		sessionLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && sessionLocks[sessionID] == entry {
+			delete(sessionLocks, sessionID)
+		}
+		sessionLocksMu.Unlock()
+	}
+}
+
+func boundedCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+}
+
 func (s Service) Acquire(ctx context.Context, userID, deviceID, sessionID uuid.UUID, duration time.Duration, traceID string) (kv.Lease, error) {
+	unlock := lockSession(sessionID)
+	defer unlock()
+
 	permission, err := s.Store.SessionPermission(ctx, userID, deviceID, sessionID)
 	if err != nil {
 		return kv.Lease{}, err
@@ -70,13 +114,20 @@ func (s Service) Acquire(ctx context.Context, userID, deviceID, sessionID uuid.U
 		return kv.Lease{}, ErrUnavailable
 	}
 	if err := s.Store.SaveLease(ctx, userID, deviceID, lease.ID, lease.SessionID, lease.HolderDeviceID, lease.ExpiresAt, lease.Version, "lease.acquire", traceID); err != nil {
-		_, _, _ = s.Coordinator.ReleaseForDevice(ctx, lease, deviceID)
+		cleanupCtx, cancel := boundedCleanupContext(ctx)
+		defer cancel()
+		if _, _, rollbackErr := s.Coordinator.ReleaseForDevice(cleanupCtx, lease, deviceID); rollbackErr != nil && s.OnRollback != nil {
+			s.OnRollback(cleanupCtx, "lease_acquire_cache_rollback_failed", rollbackErr, sessionID, lease.ID)
+		}
 		return kv.Lease{}, err
 	}
 	return lease, nil
 }
 
 func (s Service) Renew(ctx context.Context, userID, deviceID, sessionID, leaseID uuid.UUID, duration time.Duration, traceID string) (RenewResult, error) {
+	unlock := lockSession(sessionID)
+	defer unlock()
+
 	permission, permissionErr := s.Store.SessionPermission(ctx, userID, deviceID, sessionID)
 	if permissionErr != nil && !errors.Is(permissionErr, store.ErrDenied) {
 		return RenewResult{}, permissionErr
@@ -121,7 +172,17 @@ func (s Service) Renew(ctx context.Context, userID, deviceID, sessionID, leaseID
 		return RenewResult{}, ErrLeaseNotHeld
 	}
 	if policy.Mode != store.ControlModeCollaborative && lease.HolderDeviceID != deviceID {
-		_, _, _ = s.Coordinator.ReleaseForDevice(ctx, lease, deviceID)
+		cleanupCtx, cancel := boundedCleanupContext(ctx)
+		defer cancel()
+		accepted, released, releaseErr := s.Coordinator.ReleaseForDevice(cleanupCtx, lease, deviceID)
+		if releaseErr != nil {
+			return RenewResult{}, ErrUnavailable
+		}
+		if accepted && released {
+			if deleteErr := s.Store.DeleteLease(cleanupCtx, userID, deviceID, sessionID, leaseID, "lease.release", traceID); deleteErr != nil {
+				return RenewResult{}, deleteErr
+			}
+		}
 		return RenewResult{}, ErrLeaseNotHeld
 	}
 	renewed, err := s.Coordinator.RenewForDevice(ctx, lease, deviceID, duration)
@@ -132,13 +193,15 @@ func (s Service) Renew(ctx context.Context, userID, deviceID, sessionID, leaseID
 		return RenewResult{}, ErrUnavailable
 	}
 	if err := s.Store.SaveLease(ctx, userID, deviceID, renewed.ID, renewed.SessionID, renewed.HolderDeviceID, renewed.ExpiresAt, renewed.Version, "", traceID); err != nil {
-		if accepted, released, releaseErr := s.Coordinator.ReleaseForDevice(ctx, renewed, deviceID); releaseErr != nil {
+		cleanupCtx, cancel := boundedCleanupContext(ctx)
+		defer cancel()
+		if accepted, released, releaseErr := s.Coordinator.ReleaseForDevice(cleanupCtx, renewed, deviceID); releaseErr != nil {
 			if s.OnRollback != nil {
-				s.OnRollback(ctx, "lease_renewal_cache_rollback_failed", releaseErr, sessionID, leaseID)
+				s.OnRollback(cleanupCtx, "lease_renewal_cache_rollback_failed", releaseErr, sessionID, leaseID)
 			}
 		} else if accepted && released {
-			if deleteErr := s.Store.DeleteLease(ctx, userID, deviceID, sessionID, leaseID, "", traceID); deleteErr != nil && s.OnRollback != nil {
-				s.OnRollback(ctx, "lease_renewal_store_rollback_failed", deleteErr, sessionID, leaseID)
+			if deleteErr := s.Store.DeleteLease(cleanupCtx, userID, deviceID, sessionID, leaseID, "", traceID); deleteErr != nil && s.OnRollback != nil {
+				s.OnRollback(cleanupCtx, "lease_renewal_store_rollback_failed", deleteErr, sessionID, leaseID)
 			}
 		}
 		return RenewResult{}, err
@@ -147,6 +210,9 @@ func (s Service) Renew(ctx context.Context, userID, deviceID, sessionID, leaseID
 }
 
 func (s Service) Release(ctx context.Context, userID, deviceID, sessionID, leaseID uuid.UUID, traceID string) error {
+	unlock := lockSession(sessionID)
+	defer unlock()
+
 	permission, err := s.Store.SessionPermission(ctx, userID, deviceID, sessionID)
 	if err != nil {
 		return err

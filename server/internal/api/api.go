@@ -1684,7 +1684,15 @@ func (a *API) getLease(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ownerPolicy, ownerErr := a.Store.SessionControlPolicy(r.Context(), p.UserID, p.Device.ID, sessionID)
-		if ownerErr != nil || ownerPolicy.PCDeviceID != p.Device.ID {
+		if ownerErr != nil {
+			if errors.Is(ownerErr, store.ErrDenied) || errors.Is(ownerErr, store.ErrNotFound) {
+				writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
+			} else {
+				writeStoreError(w, r, ownerErr)
+			}
+			return
+		}
+		if ownerPolicy.PCDeviceID != p.Device.ID {
 			writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
 			return
 		}
@@ -1696,10 +1704,26 @@ func (a *API) getLease(w http.ResponseWriter, r *http.Request) {
 		senderPermission, permissionErr = a.Store.SessionPermission(
 			senderCtx, p.UserID, senderID, sessionID,
 		)
+		if permissionErr != nil {
+			if errors.Is(permissionErr, store.ErrDenied) || errors.Is(permissionErr, store.ErrNotFound) {
+				writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
+			} else {
+				writeStoreError(w, r, permissionErr)
+			}
+			return
+		}
 		policy, policyErr = a.Store.SessionControlPolicy(
 			senderCtx, p.UserID, senderID, sessionID,
 		)
-		if permissionErr != nil || policyErr != nil || policy.PCDeviceID != p.Device.ID {
+		if policyErr != nil {
+			if errors.Is(policyErr, store.ErrDenied) || errors.Is(policyErr, store.ErrNotFound) {
+				writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
+			} else {
+				writeStoreError(w, r, policyErr)
+			}
+			return
+		}
+		if policy.PCDeviceID != p.Device.ID {
 			writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
 			return
 		}

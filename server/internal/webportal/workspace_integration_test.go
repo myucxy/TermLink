@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/termlink/termlink/server/internal/auth"
+	"github.com/termlink/termlink/server/internal/kv"
 	"github.com/termlink/termlink/server/internal/migrate"
 	"github.com/termlink/termlink/server/internal/presence"
 	"github.com/termlink/termlink/server/internal/realtime"
@@ -50,8 +51,13 @@ func TestWorkspacePostgresThroughTLSProxy(t *testing.T) {
 	repo.AutoTrustDevices = true
 	portal.config.Repository = repo
 	portal.config.Presence = presence.New(0)
-	portal.config.WorkspaceNonces = workspaceNonceFixture{}
-	hub := realtime.NewHub(repo, nil, nil)
+	coordinator, err := kv.NewMemoryCoordinator(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = coordinator.Close() }()
+	portal.config.WorkspaceNonces = coordinator
+	hub := realtime.NewHub(repo, coordinator, nil)
 	defer func() { _ = hub.Close(context.Background()) }()
 	portal.config.WorkspaceRelay = hub.Handler()
 	portal.config.WorkspaceTerminalCore = []byte("\x00asm\x01\x00\x00\x00")
@@ -309,7 +315,16 @@ func TestWorkspacePostgresThroughTLSProxy(t *testing.T) {
 	if ticketResponse.StatusCode != http.StatusNoContent {
 		t.Fatalf("ticket HTTP %d", ticketResponse.StatusCode)
 	}
-	grant := responseCookie(t, ticketResponse, workspaceRelayCookie)
+	var grant *http.Cookie
+	for _, c := range ticketResponse.Cookies() {
+		if strings.HasPrefix(c.Name, workspaceRelayCookie+"-") {
+			grant = c
+			break
+		}
+	}
+	if grant == nil || grant.Path != workspaceRelayPath || !grant.HttpOnly || !grant.Secure || grant.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("invalid relay ticket cookie: %+v", grant)
+	}
 	if host, err := repo.WorkspaceCatalogHost(ctx, ownerID, deviceID, freshPC); err != nil || host.DeviceID != freshDevice || host.KeyEpoch < 1 {
 		t.Fatalf("catalog host: %+v %v", host, err)
 	}
@@ -421,6 +436,24 @@ func TestWorkspacePostgresThroughTLSProxy(t *testing.T) {
 	relayFrame(pcSocket, webSocket, realtimewire.SessionCatalogResponse, realtimewire.PCToAndroid, freshDevice, deviceID, freshPC, 1)
 	relayFrame(webSocket, pcSocket, realtimewire.Subscribe, realtimewire.AndroidToPC, deviceID, freshDevice, activeSession, 2)
 	relayFrame(pcSocket, webSocket, realtimewire.TerminalAttachResult, realtimewire.PCToAndroid, freshDevice, deviceID, activeSession, 2)
+	leasePath := "/app/sessions/" + activeSession.String() + "/lease"
+	leaseReq, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+leasePath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseReq.Header.Set("Origin", proxy.URL)
+	leaseReq.Header.Set("X-TermLink-CSRF", session.CSRF)
+	for k, v := range workspaceStatusProof(private, deviceID, leasePath, portal.now()) {
+		leaseReq.Header.Set(k, v)
+	}
+	leaseResp, err := client.Do(leaseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseResp.Body.Close()
+	if leaseResp.StatusCode != http.StatusOK {
+		t.Fatalf("workspace acquire lease returned %d, want 200", leaseResp.StatusCode)
+	}
 	relayFrame(webSocket, pcSocket, realtimewire.InputEvent, realtimewire.AndroidToPC, deviceID, freshDevice, activeSession, 3)
 	relayFrame(webSocket, pcSocket, realtimewire.AiAgentRequest, realtimewire.AndroidToPC, deviceID, freshDevice, freshPC, 4)
 	relayFrame(pcSocket, webSocket, realtimewire.AiAgentResponse, realtimewire.PCToAndroid, freshDevice, deviceID, freshPC, 4)

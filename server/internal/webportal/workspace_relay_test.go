@@ -76,7 +76,16 @@ func TestWorkspaceRelayTicketBindsBrowserAndIsSingleUse(t *testing.T) {
 		if w.Code != http.StatusNoContent || w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("ticket failed: %d %s", w.Code, w.Body.String())
 		}
-		grant := responseCookie(t, w.Result(), workspaceRelayCookie)
+		var grant *http.Cookie
+		for _, c := range w.Result().Cookies() {
+			if strings.HasPrefix(c.Name, workspaceRelayCookie+"-") {
+				grant = c
+				break
+			}
+		}
+		if grant == nil {
+			t.Fatalf("missing per-ticket relay cookie in %+v", w.Result().Cookies())
+		}
 		if grant.Path != workspaceRelayPath || !grant.HttpOnly || !grant.Secure || grant.SameSite != http.SameSiteStrictMode || grant.MaxAge != 30 {
 			t.Fatal("ticket cookie exceeded its allowed scope")
 		}
@@ -123,8 +132,8 @@ func TestWorkspaceRelayTicketBindsBrowserAndIsSingleUse(t *testing.T) {
 	if accepted != 1 {
 		t.Fatalf("Relay called %d times", accepted)
 	}
-	if clearCookieSeen == "" || !strings.Contains(clearCookieSeen, workspaceRelayCookie+"=") || !strings.Contains(clearCookieSeen, "Max-Age=0") {
-		t.Fatalf("expected clearing cookie header on upgrade, got %q", clearCookieSeen)
+	if clearCookieSeen == "" || !strings.Contains(clearCookieSeen, ticket.Name+"=") || !strings.Contains(clearCookieSeen, "Max-Age=0") {
+		t.Fatalf("expected per-ticket clearing cookie header %q on upgrade, got %q", ticket.Name, clearCookieSeen)
 	}
 }
 

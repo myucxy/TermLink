@@ -148,6 +148,45 @@ func TestMemoryCoordinatorExclusiveModeRejectsOtherDeviceAndAllowsHolderRefresh(
 	}
 }
 
+type scriptedVersionSource struct {
+	mu      sync.Mutex
+	values  []int64
+	current int
+}
+
+func (s *scriptedVersionSource) NextControlLeaseVersion(context.Context) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current >= len(s.values) {
+		return 0, errors.New("exhausted")
+	}
+	v := s.values[s.current]
+	s.current++
+	return v, nil
+}
+
+func TestMemoryCoordinatorNeverRegressesFenceVersion(t *testing.T) {
+	versions := &scriptedVersionSource{values: []int64{10, 9, 10, 11}}
+	coordinator, err := NewMemoryCoordinator(versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = coordinator.Close() })
+	ctx := context.Background()
+	sessionID, holderID := uuid.New(), uuid.New()
+	first, err := coordinator.AcquireWithMode(ctx, sessionID, holderID, 30*time.Second, false)
+	if err != nil || first.Version != 10 {
+		t.Fatalf("first=%+v err=%v", first, err)
+	}
+	if _, err := coordinator.Release(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	second, err := coordinator.AcquireWithMode(ctx, sessionID, holderID, 30*time.Second, false)
+	if err != nil || second.Version != 11 {
+		t.Fatalf("expected retry past stale versions 9 and 10 to 11, got second=%+v err=%v", second, err)
+	}
+}
+
 func TestMemoryCoordinatorLeaseFencesSurviveCoordinatorRestart(t *testing.T) {
 	versions := &memoryVersionSource{}
 	versions.next.Store(281474976710656)
