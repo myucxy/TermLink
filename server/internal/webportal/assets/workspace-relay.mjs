@@ -32,7 +32,7 @@ export function workspaceRelaySocket() {
   return socket;
 }
 
-async function exchangeViaMux({ mux, requiredCapability, routeID, buildEnvelope, outbound, payload, key, expectedType, decode, signal }) {
+async function exchangeViaMux({ mux, requiredCapability, routeID, buildEnvelope, outbound, payload, key, expectedType, decode, signal, onSent }) {
   const caps = await mux.ensureConnected(signal);
   if (requiredCapability && !caps.has(requiredCapability)) {
     throw new Error("当前服务器或主机尚未启用该工作台操作。");
@@ -84,6 +84,7 @@ async function exchangeViaMux({ mux, requiredCapability, routeID, buildEnvelope,
       const built = sealAndSend();
       expectedEnvelope = built.envelope;
       mux.send(built.frame);
+      onSent?.(built.envelope);
     };
     try {
       if (mux.serializeRoute) {
@@ -379,13 +380,14 @@ export async function terminateWorkspaceSession(device, csrf, pcID, sessionID, c
       };
       if (mux) {
         // Relay requires an active session subscription before routing SESSION_TERMINATE_REQUEST (83).
-        let subscribed = false;
+        let subscribeSent = false;
         try {
           await exchangeViaMux({
             mux, requiredCapability: "terminal_attach_v1", routeID: sessionID, outbound, payload: subscribePayload,
             buildEnvelope: (seq) => ({ type: 12, direction: 2, sessionID, senderID: device.id, recipientID: host.deviceID,
               seq, ack: 0n, sentAt: BigInt(Date.now()), keyID }),
             key: inbound, expectedType: 94, signal,
+            onSent() { subscribeSent = true; },
             decode(plain) {
               const res = decodeTerminalAttachResult(plain);
               if (res.requestID !== attachID) throw new Error("结束会话订阅响应不匹配。");
@@ -393,7 +395,6 @@ export async function terminateWorkspaceSession(device, csrf, pcID, sessionID, c
               return res;
             },
           });
-          subscribed = true;
           return await exchangeViaMux({
             mux, requiredCapability: "terminal_attach_v1", routeID: sessionID, outbound, payload: terminatePayload,
             buildEnvelope: (seq) => ({ type: 83, direction: 2, sessionID, senderID: device.id, recipientID: host.deviceID,
@@ -401,13 +402,18 @@ export async function terminateWorkspaceSession(device, csrf, pcID, sessionID, c
             key: inbound, expectedType: 87, signal, decode: decodeTerminate,
           });
         } finally {
-          if (subscribed && mux.isOpen()) {
-            try {
+          if (subscribeSent && mux.isOpen()) {
+            const sendUnsubscribe = () => {
+              if (!mux.isOpen()) return;
               const seq = mux.nextSequence(sessionID);
               const unsubEnv = { type: 13, direction: 2, sessionID, senderID: device.id, recipientID: host.deviceID,
                 seq, ack: 0n, sentAt: BigInt(Date.now()), keyID };
               const sealed = encryptWorkspacePayload(outbound, unsubEnv, new Uint8Array());
               mux.send(encodeWorkspaceEnvelope({ ...unsubEnv, ...sealed }));
+            };
+            try {
+              if (mux.serializeRoute) await mux.serializeRoute(sessionID, sendUnsubscribe);
+              else sendUnsubscribe();
             } catch { /* best-effort unsubscribe */ }
           }
         }

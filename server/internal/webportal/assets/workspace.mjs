@@ -466,7 +466,10 @@ if (form) {
       titleEl.textContent = `${hasLease ? "终端（已控制）" : "终端"} · ${computerName} · ${label}`;
     }
 
+    let controlGeneration = 0;
+
     async function releaseLeaseNow() {
+      controlGeneration += 1;
       clearInterval(terminalLeaseTimer);
       terminalLeaseTimer = null;
       const lease = terminalLease;
@@ -476,8 +479,6 @@ if (form) {
         await terminalHelpers.releaseWorkspaceLease(device, csrf, session.sessionID, lease.lease_id, AbortSignal.timeout(5000));
       }
     }
-
-    let controlGeneration = 0;
 
     async function acquireLeaseNow() {
       if (!terminalControl || !terminalHelpers) return;
@@ -504,13 +505,13 @@ if (form) {
           try {
             const renewed = await terminalHelpers.renewWorkspaceLease(
               device, csrf, session.sessionID, currentLeaseId, AbortSignal.timeout(8000));
-            if (myGen !== controlGeneration || !terminalControl || signal.aborted || !isActiveMounted()) {
+            if (myGen !== controlGeneration || !terminalControl || terminalLease?.lease_id !== currentLeaseId || signal.aborted || !isActiveMounted()) {
               terminalHelpers.releaseWorkspaceLease(device, csrf, session.sessionID, renewed.lease_id, AbortSignal.timeout(4000)).catch(() => {});
               return;
             }
             terminalLease = renewed;
           } catch (error) {
-            if (myGen !== controlGeneration) return;
+            if (myGen !== controlGeneration || terminalLease?.lease_id !== currentLeaseId) return;
             await releaseLeaseNow();
             showTerminalStatus("error", error instanceof Error ? error.message : "终端控制租约已失效。");
           }
@@ -1000,7 +1001,12 @@ if (form) {
             stopBtn.disabled = true;
             try {
               const tabID = `term-${pcID.slice(0, 8)}-${session.sessionID.slice(0, 8)}`;
-              const openControl = mountedTabs.get(tabID)?.getControl?.();
+              const existingTab = mountedTabs.get(tabID);
+              const openControl = existingTab?.getControl?.();
+              if (existingTab && !openControl) {
+                // Close attaching tab first so its in-flight SUBSCRIBE/UNSUBSCRIBE never races with drawer termination.
+                closeTab(tabID);
+              }
               const res = openControl
                 ? await openControl.terminate()
                 : await terminateWorkspaceSession(device, csrf, pcID, session.sessionID, current.signal, { mux: ensureRelayMux() });

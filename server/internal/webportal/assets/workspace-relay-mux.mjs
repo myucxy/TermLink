@@ -145,101 +145,110 @@ export function createWorkspaceRelayMux(device, csrf, {
 
   async function openConnection() {
     await ensureDeviceLock();
-    const setupSignal = AbortSignal.any([lifecycleAbort.signal, AbortSignal.timeout(12000)]);
-    const ticket = await requestTicket(setupSignal);
-    if (ticket.status !== 204) {
-      throw new Error("浏览器设备的 Relay 授权已失效，请刷新后重试。");
-    }
-    setupSignal.throwIfAborted();
-    if (destroyed) throw new Error("工作台连接已关闭。");
+    try {
+      const setupSignal = AbortSignal.any([lifecycleAbort.signal, AbortSignal.timeout(12000)]);
+      const ticket = await requestTicket(setupSignal);
+      if (ticket.status !== 204) {
+        throw new Error("浏览器设备的 Relay 授权已失效，请刷新后重试。");
+      }
+      setupSignal.throwIfAborted();
+      if (destroyed) throw new Error("工作台连接已关闭。");
 
-    const ws = createSocket();
-    const myGen = ++generation;
-    const negotiatedCaps = await new Promise((resolve, reject) => {
-      let settled = false;
-      const done = (err, caps) => {
-        if (settled) return;
-        settled = true;
-        setupSignal.removeEventListener("abort", onAbort);
-        if (err) {
-          try { ws.close(); } catch { /* ignore */ }
-          reject(err);
-        } else {
-          resolve(caps);
-        }
-      };
-      const onAbort = () => done(new Error(destroyed ? "工作台连接已关闭。" : "建立共享 Relay 连接超时，请检查网络或电脑状态。"));
-      ws.addEventListener("open", () => {
-        if (ws.protocol && ws.protocol !== workspaceRelayProtocol) {
-          done(new Error("Relay 协议版本不受支持。"));
-          return;
-        }
-        ws.send(JSON.stringify({
-          role: "android",
-          protocol_versions: [1],
-          capabilities: workspaceMuxCapabilities,
-        }));
-      });
-      ws.addEventListener("error", () => {
-        if (!settled) done(new Error("无法建立加密 Relay 连接，请刷新后重试。"));
-      });
-      ws.addEventListener("close", () => {
-        if (!settled) {
-          done(new Error("主机或 Relay 已离线，请检查设备授权和连接状态。"));
-          return;
-        }
-        if (socket === ws) {
-          socket = null;
-          capabilities = new Set();
-          clearTimeout(rotateTimer);
-          rotateTimer = null;
-          const err = new Error("共享 Relay 连接已断开，正在重连…");
-          for (const sub of Array.from(subscribers)) {
-            try { sub.onDisconnect?.(err); } catch { /* isolate */ }
+      const ws = createSocket();
+      const myGen = ++generation;
+      const negotiatedCaps = await new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (err, caps) => {
+          if (settled) return;
+          settled = true;
+          setupSignal.removeEventListener("abort", onAbort);
+          if (err) {
+            try { ws.close(); } catch { /* ignore */ }
+            reject(err);
+          } else {
+            resolve(caps);
           }
-          if (!destroyed && subscribers.size > 0) scheduleReconnect();
-        }
-      });
-      ws.addEventListener("message", ({ data }) => {
-        if (!settled) {
-          try {
-            if (typeof data !== "string" || data.length > 16384) throw new Error("Relay 握手响应无效。");
-            const welcome = JSON.parse(data);
-            if (welcome.type !== "welcome" || welcome.protocol_version !== 1 || !Array.isArray(welcome.capabilities)) {
-              throw new Error("Relay 握手响应无效。");
+        };
+        const onAbort = () => done(new Error(destroyed ? "工作台连接已关闭。" : "建立共享 Relay 连接超时，请检查网络或电脑状态。"));
+        ws.addEventListener("open", () => {
+          if (ws.protocol && ws.protocol !== workspaceRelayProtocol) {
+            done(new Error("Relay 协议版本不受支持。"));
+            return;
+          }
+          ws.send(JSON.stringify({
+            role: "android",
+            protocol_versions: [1],
+            capabilities: workspaceMuxCapabilities,
+          }));
+        });
+        ws.addEventListener("error", () => {
+          if (!settled) done(new Error("无法建立加密 Relay 连接，请刷新后重试。"));
+        });
+        ws.addEventListener("close", () => {
+          if (!settled) {
+            done(new Error("主机或 Relay 已离线，请检查设备授权和连接状态。"));
+            return;
+          }
+          if (socket === ws) {
+            socket = null;
+            capabilities = new Set();
+            clearTimeout(rotateTimer);
+            rotateTimer = null;
+            const err = new Error("共享 Relay 连接已断开，正在重连…");
+            for (const sub of Array.from(subscribers)) {
+              try { sub.onDisconnect?.(err); } catch { /* isolate */ }
             }
-            done(null, new Set(welcome.capabilities));
-          } catch (err) {
-            done(err);
+            if (!destroyed && subscribers.size > 0) {
+              scheduleReconnect();
+            } else {
+              releaseDeviceLock();
+            }
           }
-          return;
-        }
-        if (destroyed || socket !== ws) return;
-        if (!(data instanceof ArrayBuffer) || data.byteLength > maxFrameBytes) return;
-        const raw = new Uint8Array(data);
-        let envelope;
-        try {
-          envelope = decodeWorkspaceEnvelope(raw);
-        } catch {
-          return;
-        }
-        for (const sub of Array.from(subscribers)) {
-          try { sub.onFrame?.(envelope, raw); } catch { /* isolate subscriber errors */ }
-        }
+        });
+        ws.addEventListener("message", ({ data }) => {
+          if (!settled) {
+            try {
+              if (typeof data !== "string" || data.length > 16384) throw new Error("Relay 握手响应无效。");
+              const welcome = JSON.parse(data);
+              if (welcome.type !== "welcome" || welcome.protocol_version !== 1 || !Array.isArray(welcome.capabilities)) {
+                throw new Error("Relay 握手响应无效。");
+              }
+              done(null, new Set(welcome.capabilities));
+            } catch (err) {
+              done(err);
+            }
+            return;
+          }
+          if (destroyed || socket !== ws) return;
+          if (!(data instanceof ArrayBuffer) || data.byteLength > maxFrameBytes) return;
+          const raw = new Uint8Array(data);
+          let envelope;
+          try {
+            envelope = decodeWorkspaceEnvelope(raw);
+          } catch {
+            return;
+          }
+          for (const sub of Array.from(subscribers)) {
+            try { sub.onFrame?.(envelope, raw); } catch { /* isolate subscriber errors */ }
+          }
+        });
+        if (setupSignal.aborted) onAbort();
+        else setupSignal.addEventListener("abort", onAbort, { once: true });
       });
-      if (setupSignal.aborted) onAbort();
-      else setupSignal.addEventListener("abort", onAbort, { once: true });
-    });
 
-    if (destroyed) {
-      try { ws.close(); } catch { /* ignore */ }
-      throw new Error("工作台连接已关闭。");
+      if (destroyed) {
+        try { ws.close(); } catch { /* ignore */ }
+        throw new Error("工作台连接已关闭。");
+      }
+      socket = ws;
+      capabilities = negotiatedCaps;
+      reconnectAttempt = 0;
+      scheduleRotation(myGen);
+      return negotiatedCaps;
+    } catch (err) {
+      if (!socket) releaseDeviceLock();
+      throw err;
     }
-    socket = ws;
-    capabilities = negotiatedCaps;
-    reconnectAttempt = 0;
-    scheduleRotation(myGen);
-    return negotiatedCaps;
   }
 
   function awaitWithSignal(promise, signal) {
@@ -289,6 +298,11 @@ export function createWorkspaceRelayMux(device, csrf, {
       subscribers.add(listener);
       return () => {
         subscribers.delete(listener);
+        if (subscribers.size === 0 && !socket && !connectPromise) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+          releaseDeviceLock();
+        }
       };
     },
 

@@ -128,4 +128,36 @@ test("workspace relay mux decouples caller abort from shared connection and enfo
   });
   await assert.rejects(lockedMux.ensureConnected(), /另一个标签页或窗口/);
   lockedMux.destroy();
+
+  // Failed setup must release the device lock so a subsequent attempt succeeds.
+  let held = false;
+  let attempts = 0;
+  const fakeLocks = {
+    async request(_name, _opts, cb) {
+      if (held) return cb(null);
+      held = true;
+      try {
+        return await cb({ name: _name });
+      } finally {
+        held = false;
+      }
+    },
+  };
+  const recoveringMux = createWorkspaceRelayMux({ id: "11111111-1111-4111-8111-111111111111" }, "csrf", {
+    rotateAfterMs: 0,
+    locks: fakeLocks,
+    async requestTicket() {
+      attempts += 1;
+      return attempts === 1 ? { status: 401 } : { status: 204 };
+    },
+    createSocket() { return new FakeMuxSocket(); },
+  });
+  await assert.rejects(recoveringMux.ensureConnected(), /授权已失效/);
+  assert.equal(held, false);
+  const recoveredCaps = await recoveringMux.ensureConnected();
+  assert.equal(recoveredCaps.has("terminal_attach_v1"), true);
+  assert.equal(held, true);
+  recoveringMux.destroy();
+  await Promise.resolve();
+  assert.equal(held, false);
 });

@@ -19,6 +19,22 @@ let nextRequestSequence = 0n;
 let cachedWasmModulePromise = null;
 const sessionInputSequences = new Map();
 const sessionLocalInputEpochs = new Map();
+const inputSeqStoragePrefix = "termlink:input-seq:";
+
+function loadPersistedInputSeq(sessionID) {
+  let persisted = 0n;
+  try {
+    const raw = globalThis.localStorage?.getItem(inputSeqStoragePrefix + sessionID);
+    if (raw && /^[1-9]\d{0,19}$/.test(raw)) persisted = BigInt(raw);
+  } catch { /* storage unavailable */ }
+  return persisted;
+}
+
+function savePersistedInputSeq(sessionID, seq) {
+  try {
+    globalThis.localStorage?.setItem(inputSeqStoragePrefix + sessionID, seq.toString());
+  } catch { /* storage unavailable */ }
+}
 
 function loadCachedWasmModule(signal) {
   if (!cachedWasmModulePromise) {
@@ -80,9 +96,13 @@ async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onSt
         const pendingTerminates = new Map();
 
         function nextSessionInputSeq() {
-          const prev = sessionInputSequences.get(sessionID) || 0n;
-          const next = prev + 1n;
+          const clockBase = BigInt(Date.now()) << 10n;
+          const memPrev = sessionInputSequences.get(sessionID) || 0n;
+          const storedPrev = memPrev === 0n ? loadPersistedInputSeq(sessionID) : 0n;
+          const base = memPrev > storedPrev ? memPrev : storedPrev;
+          const next = clockBase > base ? clockBase : base + 1n;
           sessionInputSequences.set(sessionID, next);
+          savePersistedInputSeq(sessionID, next);
           return next;
         }
 
@@ -334,6 +354,9 @@ async function runTerminal(module, device, csrf, pcID, sessionID, { signal, onSt
               // Windows echoes the request sequence. Portable Agents use the snapshot cursor.
               if (frame.seq !== snapshotRequestSequence && frame.seq !== restored.snapshotSequence) {
                 throw new Error("主机快照与请求序号不匹配。");
+              }
+              if (typeof restored.observedLocalInputEpoch === "bigint" && restored.observedLocalInputEpoch > currentLocalInputEpoch()) {
+                sessionLocalInputEpochs.set(sessionID, restored.observedLocalInputEpoch);
               }
               onFrame(workspaceTerminalViewport(terminal.renderFrame()));
               ack = restored.snapshotSequence;

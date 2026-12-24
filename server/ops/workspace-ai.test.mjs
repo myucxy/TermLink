@@ -151,6 +151,10 @@ test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_
         replyObj = { ok: true };
       } else if (payload.action === "attachment.commit") {
         replyObj = { attachmentId: payload.attachmentId };
+      } else if (payload.action === "native-history") {
+        assert.equal(payload.text, "30");
+        assert.equal(payload.cursor, undefined);
+        replyObj = { nativeHistory: { sessions: [], nextCursor: "", truncated: false } };
       } else {
         replyObj = { error: "UNEXPECTED" };
       }
@@ -193,6 +197,8 @@ test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_
     client.uploadAttachment("s1", 3, { ...file, size: 21 * 1024 * 1024 }),
     /20 MiB/,
   );
+  const hist = await client.nativeHistory("zcode", "30");
+  assert.deepEqual(hist.nativeHistory.sessions, []);
   client.close();
   assert.equal(closed, 1);
 });
