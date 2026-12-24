@@ -42,8 +42,9 @@ type memoryLiveKey struct {
 }
 
 type memoryLease struct {
-	lease        Lease
-	participants map[uuid.UUID]time.Time
+	lease             Lease
+	participants      map[uuid.UUID]time.Time
+	participantTokens map[uuid.UUID]int64
 }
 
 type memoryTombstone struct {
@@ -61,10 +62,12 @@ type MemoryCoordinator struct {
 	closed         bool
 	nonces         map[string]memoryExpiry
 	rates          map[string]memoryRate
-	live            map[memoryLiveKey]time.Time
-	leases          map[uuid.UUID]*memoryLease
-	highestVersions map[uuid.UUID]int64
-	tombstones      map[string]memoryTombstone
+	live                map[memoryLiveKey]time.Time
+	leases              map[uuid.UUID]*memoryLease
+	highestVersions     map[uuid.UUID]int64
+	evictedVersionFloor int64
+	nextToken           int64
+	tombstones          map[string]memoryTombstone
 	subscribers    map[uint64]*memoryAuthoritySubscription
 	nextSubscriber uint64
 	lastCleanup    time.Time
@@ -275,7 +278,11 @@ func (m *MemoryCoordinator) AcquireWithMode(ctx context.Context, sessionID, hold
 			m.mu.Unlock()
 			return result, nil
 		}
-		if version <= m.highestVersions[sessionID] {
+		floor := m.highestVersions[sessionID]
+		if m.evictedVersionFloor > floor {
+			floor = m.evictedVersionFloor
+		}
+		if version <= floor {
 			m.mu.Unlock()
 			continue
 		}
@@ -284,23 +291,60 @@ func (m *MemoryCoordinator) AcquireWithMode(ctx context.Context, sessionID, hold
 			return Lease{}, ErrCoordinatorCapacity
 		}
 		expiresAt := now.Add(duration)
-		lease := Lease{SessionID: sessionID, HolderDeviceID: holderID, ID: uuid.New(), Version: version, ExpiresAt: expiresAt}
-		m.leases[sessionID] = &memoryLease{lease: lease, participants: map[uuid.UUID]time.Time{holderID: expiresAt}}
-		m.highestVersions[sessionID] = version
+		m.nextToken++
+		token := m.nextToken
+		lease := Lease{SessionID: sessionID, HolderDeviceID: holderID, ID: uuid.New(), Version: version, ExpiresAt: expiresAt, ParticipantToken: token}
+		m.leases[sessionID] = &memoryLease{
+			lease:             lease,
+			participants:      map[uuid.UUID]time.Time{holderID: expiresAt},
+			participantTokens: map[uuid.UUID]int64{holderID: token},
+		}
+		m.recordHighestVersionLocked(sessionID, version)
 		m.mu.Unlock()
 		return lease, nil
 	}
 	return Lease{}, errors.New("durable lease version regressed")
 }
 
+func (m *MemoryCoordinator) recordHighestVersionLocked(sessionID uuid.UUID, version int64) {
+	if _, exists := m.highestVersions[sessionID]; !exists && len(m.highestVersions) >= memoryLeaseLimit {
+		for candidateID, candidateVersion := range m.highestVersions {
+			if _, active := m.leases[candidateID]; active {
+				continue
+			}
+			if candidateVersion > m.evictedVersionFloor {
+				m.evictedVersionFloor = candidateVersion
+			}
+			delete(m.highestVersions, candidateID)
+			if len(m.highestVersions) < memoryLeaseLimit {
+				break
+			}
+		}
+	}
+	if len(m.highestVersions) < memoryLeaseLimit || m.highestVersions[sessionID] > 0 {
+		if version > m.highestVersions[sessionID] {
+			m.highestVersions[sessionID] = version
+		}
+	} else if version > m.evictedVersionFloor {
+		m.evictedVersionFloor = version
+	}
+}
+
 func (m *MemoryCoordinator) joinLeaseLocked(current *memoryLease, deviceID uuid.UUID, now time.Time, duration time.Duration) Lease {
 	expiresAt := now.Add(duration)
+	m.nextToken++
+	token := m.nextToken
 	current.participants[deviceID] = expiresAt
+	if current.participantTokens == nil {
+		current.participantTokens = map[uuid.UUID]int64{}
+	}
+	current.participantTokens[deviceID] = token
 	if expiresAt.After(current.lease.ExpiresAt) {
 		current.lease.ExpiresAt = expiresAt
 	}
 	result := current.lease
 	result.ExpiresAt = expiresAt
+	result.ParticipantToken = token
 	return result
 }
 
@@ -340,6 +384,36 @@ func (m *MemoryCoordinator) ReleaseForDevice(ctx context.Context, lease Lease, d
 		return false, false, nil
 	}
 	delete(current.participants, deviceID)
+	delete(current.participantTokens, deviceID)
+	if len(current.participants) == 0 {
+		delete(m.leases, lease.SessionID)
+		return true, true, nil
+	}
+	m.updateLeaseExpiryLocked(current)
+	return true, false, nil
+}
+
+// RollbackForDevice conditionally removes deviceID only when its recorded
+// operation token still matches the exact acquisition/renewal being rolled back.
+func (m *MemoryCoordinator) RollbackForDevice(ctx context.Context, lease Lease, deviceID uuid.UUID) (bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.prepareLocked(now); err != nil {
+		return false, false, err
+	}
+	current := m.liveLeaseLocked(lease.SessionID, now)
+	if current == nil || !sameLease(current.lease, lease) {
+		return false, false, nil
+	}
+	if lease.ParticipantToken == 0 || current.participantTokens[deviceID] != lease.ParticipantToken {
+		return false, false, nil
+	}
+	delete(current.participants, deviceID)
+	delete(current.participantTokens, deviceID)
 	if len(current.participants) == 0 {
 		delete(m.leases, lease.SessionID)
 		return true, true, nil
@@ -462,10 +536,17 @@ func (m *MemoryCoordinator) RenewForDevice(ctx context.Context, lease Lease, dev
 		return Lease{}, ErrLeaseHeld
 	}
 	expiresAt := now.Add(duration)
+	m.nextToken++
+	token := m.nextToken
 	current.participants[deviceID] = expiresAt
+	if current.participantTokens == nil {
+		current.participantTokens = map[uuid.UUID]int64{}
+	}
+	current.participantTokens[deviceID] = token
 	m.updateLeaseExpiryLocked(current)
 	result := current.lease
 	result.ExpiresAt = expiresAt
+	result.ParticipantToken = token
 	return result, nil
 }
 

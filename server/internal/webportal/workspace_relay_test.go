@@ -135,6 +135,30 @@ func TestWorkspaceRelayTicketBindsBrowserAndIsSingleUse(t *testing.T) {
 	if clearCookieSeen == "" || !strings.Contains(clearCookieSeen, ticket.Name+"=") || !strings.Contains(clearCookieSeen, "Max-Age=0") {
 		t.Fatalf("expected per-ticket clearing cookie header %q on upgrade, got %q", ticket.Name, clearCookieSeen)
 	}
+
+	// Concurrent upgrades carrying two valid tickets must both succeed by consuming each unused ticket.
+	repository.device.TrustState = "TRUSTED"
+	now = now.Add(time.Second)
+	ticketA := mint()
+	now = now.Add(time.Millisecond)
+	ticketB := mint()
+	dualConnect := func(want int) {
+		r := httptest.NewRequest(http.MethodGet, origin+workspaceRelayPath, nil)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Origin", origin)
+		r.AddCookie(cookie)
+		r.AddCookie(ticketA)
+		r.AddCookie(ticketB)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("dual-ticket connect got %d, want %d: %s", w.Code, want, w.Body.String())
+		}
+	}
+	dualConnect(http.StatusSwitchingProtocols)
+	dualConnect(http.StatusSwitchingProtocols)
+	dualConnect(http.StatusUnauthorized)
 }
 
 type workspaceLeaseRepoFixture struct {

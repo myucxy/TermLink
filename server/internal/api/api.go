@@ -1688,7 +1688,7 @@ func (a *API) getLease(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(ownerErr, store.ErrDenied) || errors.Is(ownerErr, store.ErrNotFound) {
 				writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
 			} else {
-				writeStoreError(w, r, ownerErr)
+				writeError(w, r, http.StatusServiceUnavailable, "LEASE_UNAVAILABLE", ownerErr)
 			}
 			return
 		}
@@ -1708,7 +1708,7 @@ func (a *API) getLease(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(permissionErr, store.ErrDenied) || errors.Is(permissionErr, store.ErrNotFound) {
 				writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
 			} else {
-				writeStoreError(w, r, permissionErr)
+				writeError(w, r, http.StatusServiceUnavailable, "LEASE_UNAVAILABLE", permissionErr)
 			}
 			return
 		}
@@ -1719,7 +1719,7 @@ func (a *API) getLease(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(policyErr, store.ErrDenied) || errors.Is(policyErr, store.ErrNotFound) {
 				writeError(w, r, http.StatusForbidden, "CONTROL_NOT_GRANTED", store.ErrDenied)
 			} else {
-				writeStoreError(w, r, policyErr)
+				writeError(w, r, http.StatusServiceUnavailable, "LEASE_UNAVAILABLE", policyErr)
 			}
 			return
 		}

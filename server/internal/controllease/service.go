@@ -36,6 +36,7 @@ type Coordinator interface {
 	GetLease(ctx context.Context, sessionID uuid.UUID) (kv.Lease, error)
 	RenewForDevice(ctx context.Context, lease kv.Lease, deviceID uuid.UUID, duration time.Duration) (kv.Lease, error)
 	ReleaseForDevice(ctx context.Context, lease kv.Lease, deviceID uuid.UUID) (accepted, released bool, err error)
+	RollbackForDevice(ctx context.Context, lease kv.Lease, deviceID uuid.UUID) (accepted, released bool, err error)
 }
 
 type Service struct {
@@ -116,7 +117,7 @@ func (s Service) Acquire(ctx context.Context, userID, deviceID, sessionID uuid.U
 	if err := s.Store.SaveLease(ctx, userID, deviceID, lease.ID, lease.SessionID, lease.HolderDeviceID, lease.ExpiresAt, lease.Version, "lease.acquire", traceID); err != nil {
 		cleanupCtx, cancel := boundedCleanupContext(ctx)
 		defer cancel()
-		if _, _, rollbackErr := s.Coordinator.ReleaseForDevice(cleanupCtx, lease, deviceID); rollbackErr != nil && s.OnRollback != nil {
+		if _, _, rollbackErr := s.Coordinator.RollbackForDevice(cleanupCtx, lease, deviceID); rollbackErr != nil && s.OnRollback != nil {
 			s.OnRollback(cleanupCtx, "lease_acquire_cache_rollback_failed", rollbackErr, sessionID, lease.ID)
 		}
 		return kv.Lease{}, err
@@ -195,7 +196,7 @@ func (s Service) Renew(ctx context.Context, userID, deviceID, sessionID, leaseID
 	if err := s.Store.SaveLease(ctx, userID, deviceID, renewed.ID, renewed.SessionID, renewed.HolderDeviceID, renewed.ExpiresAt, renewed.Version, "", traceID); err != nil {
 		cleanupCtx, cancel := boundedCleanupContext(ctx)
 		defer cancel()
-		if accepted, released, releaseErr := s.Coordinator.ReleaseForDevice(cleanupCtx, renewed, deviceID); releaseErr != nil {
+		if accepted, released, releaseErr := s.Coordinator.RollbackForDevice(cleanupCtx, renewed, deviceID); releaseErr != nil {
 			if s.OnRollback != nil {
 				s.OnRollback(cleanupCtx, "lease_renewal_cache_rollback_failed", releaseErr, sessionID, leaseID)
 			}

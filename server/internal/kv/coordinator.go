@@ -43,6 +43,7 @@ type Coordinator interface {
 	AcquireWithMode(context.Context, uuid.UUID, uuid.UUID, time.Duration, bool) (Lease, error)
 	Release(context.Context, Lease) (bool, error)
 	ReleaseForDevice(context.Context, Lease, uuid.UUID) (bool, bool, error)
+	RollbackForDevice(context.Context, Lease, uuid.UUID) (bool, bool, error)
 	ForceRelease(context.Context, uuid.UUID) (Lease, bool, error)
 	ForceReleaseForOperation(context.Context, uuid.UUID, uuid.UUID, string) (Lease, bool, error)
 	GetLease(context.Context, uuid.UUID) (Lease, error)

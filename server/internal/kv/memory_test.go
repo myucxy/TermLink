@@ -187,6 +187,34 @@ func TestMemoryCoordinatorNeverRegressesFenceVersion(t *testing.T) {
 	}
 }
 
+func TestMemoryCoordinatorRollbackForDeviceDoesNotEvictNewerRenewal(t *testing.T) {
+	coordinator, _, _ := newMemoryCoordinatorForTest(t)
+	ctx := context.Background()
+	sessionID, deviceID := uuid.New(), uuid.New()
+	first, err := coordinator.AcquireWithMode(ctx, sessionID, deviceID, 30*time.Second, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed, err := coordinator.RenewForDevice(ctx, first, deviceID, 30*time.Second)
+	if err != nil || renewed.ParticipantToken <= first.ParticipantToken {
+		t.Fatalf("renewed=%+v err=%v", renewed, err)
+	}
+	// Rolling back the stale first token must be a no-op and keep the renewed participant active.
+	accepted, released, err := coordinator.RollbackForDevice(ctx, first, deviceID)
+	if err != nil || accepted || released {
+		t.Fatalf("stale rollback accepted=%t released=%t err=%v", accepted, released, err)
+	}
+	active, err := coordinator.IsLeaseParticipantActive(ctx, renewed, deviceID)
+	if err != nil || !active {
+		t.Fatalf("participant evicted by stale rollback: active=%t err=%v", active, err)
+	}
+	// Rolling back the exact current token succeeds and releases the lease.
+	accepted, released, err = coordinator.RollbackForDevice(ctx, renewed, deviceID)
+	if err != nil || !accepted || !released {
+		t.Fatalf("exact rollback accepted=%t released=%t err=%v", accepted, released, err)
+	}
+}
+
 func TestMemoryCoordinatorLeaseFencesSurviveCoordinatorRestart(t *testing.T) {
 	versions := &memoryVersionSource{}
 	versions.next.Store(281474976710656)

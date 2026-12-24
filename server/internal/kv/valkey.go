@@ -129,11 +129,12 @@ func (s *valkeyAuthoritySubscription) Receive(ctx context.Context) (AuthorityMes
 func (s *valkeyAuthoritySubscription) Close() error { return s.subscription.Close() }
 
 type Lease struct {
-	SessionID      uuid.UUID `json:"session_id"`
-	HolderDeviceID uuid.UUID `json:"holder_device_id"`
-	ID             uuid.UUID `json:"lease_id"`
-	Version        int64     `json:"version"`
-	ExpiresAt      time.Time `json:"expires_at"`
+	SessionID        uuid.UUID `json:"session_id"`
+	HolderDeviceID   uuid.UUID `json:"holder_device_id"`
+	ID               uuid.UUID `json:"lease_id"`
+	Version          int64     `json:"version"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	ParticipantToken int64     `json:"-"`
 }
 
 var ErrLeaseHeld = errors.New("control lease already held")
@@ -237,14 +238,19 @@ if current then
   if not collaborative and current_holder~=ARGV[1] then
     return nil
   end
-  redis.call('ZADD',KEYS[3],expires,ARGV[1])
+  local prev_score=redis.call('ZSCORE',KEYS[3],ARGV[1])
+  if prev_score and tonumber(prev_score)>=expires then
+    expires=tonumber(prev_score)+1
+  end
+  local participant_score=expires
+  redis.call('ZADD',KEYS[3],participant_score,ARGV[1])
   local latest=redis.call('ZRANGE',KEYS[3],-1,-1,'WITHSCORES')
   if latest[2] and tonumber(latest[2])>expires then
     expires=tonumber(latest[2])
   end
   redis.call('PEXPIREAT',KEYS[1],expires)
   redis.call('PEXPIREAT',KEYS[3],expires)
-  return current
+  return {current,tostring(participant_score)}
 end
 local version
 if ARGV[4] and ARGV[4]~='' then
@@ -269,7 +275,7 @@ redis.call('PSETEX',KEYS[1],ARGV[3],value)
 redis.call('DEL',KEYS[3])
 redis.call('ZADD',KEYS[3],expires,ARGV[1])
 redis.call('PEXPIREAT',KEYS[3],expires)
-return value`)
+return {value,tostring(expires)}`)
 
 // Acquire atomically creates or joins the session's shared control lease. A
 // join preserves the first holder's compatibility field, lease ID, and fencing
@@ -303,7 +309,7 @@ func (v *Valkey) AcquireWithMode(ctx context.Context, sessionID, holderID uuid.U
 			version = strconv.FormatInt(allocated, 10)
 		}
 		now := time.Now().UTC()
-		value, err := acquireScript.Run(ctx, v.Client, []string{key, key + ":version", key + ":participants"}, holderID.String(), leaseID.String(), duration.Milliseconds(), version, modeArg).Text()
+		res, err := acquireScript.Run(ctx, v.Client, []string{key, key + ":version", key + ":participants"}, holderID.String(), leaseID.String(), duration.Milliseconds(), version, modeArg).Slice()
 		if err != nil && strings.Contains(err.Error(), "STALE_LEASE_VERSION") {
 			continue
 		}
@@ -313,11 +319,24 @@ func (v *Valkey) AcquireWithMode(ctx context.Context, sessionID, holderID uuid.U
 		if err != nil {
 			return Lease{}, err
 		}
+		if len(res) != 2 {
+			return Lease{}, errors.New("invalid lease state")
+		}
+		value, ok := res[0].(string)
+		tokenText, tokOK := res[1].(string)
+		if !ok || !tokOK {
+			return Lease{}, errors.New("invalid lease state")
+		}
+		token, err := strconv.ParseInt(tokenText, 10, 64)
+		if err != nil {
+			return Lease{}, err
+		}
 		lease, err := parseLeaseValue(sessionID, value)
 		if err != nil {
 			return Lease{}, err
 		}
 		lease.ExpiresAt = now.Add(duration)
+		lease.ParticipantToken = token
 		return lease, nil
 	}
 	return Lease{}, errors.New("durable lease version regressed")
@@ -366,6 +385,42 @@ func (v *Valkey) ReleaseForDevice(ctx context.Context, lease Lease, deviceID uui
 	value := lease.HolderDeviceID.String() + "|" + lease.ID.String() + "|" + fmt.Sprint(lease.Version)
 	key := "lease:" + lease.SessionID.String()
 	result, err := releaseForDeviceScript.Run(ctx, v.Client, []string{key, key + ":participants"}, value, deviceID.String()).Int()
+	if err != nil {
+		return false, false, err
+	}
+	return result == 1 || result == 2, result == 2, nil
+}
+
+var rollbackForDeviceScript = redis.NewScript(`
+local current=redis.call('GET',KEYS[1])
+if not current or current~=ARGV[1] then return 0 end
+local clock=redis.call('TIME')
+local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
+redis.call('ZREMRANGEBYSCORE',KEYS[2],'-inf',now)
+local score=redis.call('ZSCORE',KEYS[2],ARGV[2])
+if not score or tostring(math.floor(tonumber(score)))~=ARGV[3] then return 0 end
+local removed=redis.call('ZREM',KEYS[2],ARGV[2])
+if removed==0 then return 0 end
+local remaining=redis.call('ZCARD',KEYS[2])
+if remaining==0 then
+  redis.call('DEL',KEYS[1],KEYS[2])
+  return 2
+end
+local latest=redis.call('ZRANGE',KEYS[2],-1,-1,'WITHSCORES')
+redis.call('PEXPIREAT',KEYS[1],latest[2])
+redis.call('PEXPIREAT',KEYS[2],latest[2])
+return 1`)
+
+// RollbackForDevice conditionally removes deviceID only when its exact
+// participant score still matches the acquisition/renewal being rolled back,
+// preventing a distributed rollback from evicting a newer renewal on another node.
+func (v *Valkey) RollbackForDevice(ctx context.Context, lease Lease, deviceID uuid.UUID) (accepted, released bool, err error) {
+	if lease.ParticipantToken <= 0 {
+		return false, false, nil
+	}
+	value := lease.HolderDeviceID.String() + "|" + lease.ID.String() + "|" + fmt.Sprint(lease.Version)
+	key := "lease:" + lease.SessionID.String()
+	result, err := rollbackForDeviceScript.Run(ctx, v.Client, []string{key, key + ":participants"}, value, deviceID.String(), strconv.FormatInt(lease.ParticipantToken, 10)).Int()
 	if err != nil {
 		return false, false, err
 	}
@@ -494,33 +549,42 @@ if redis.call('ZCARD',KEYS[2])==0 then
   end
 end
 local score=redis.call('ZSCORE',KEYS[2],ARGV[2])
-if not score or tonumber(score)<=now then return 0 end
-redis.call('ZADD',KEYS[2],expires,ARGV[2])
+if not score or tonumber(score)<=now then return '' end
+if tonumber(score)>=expires then
+  expires=tonumber(score)+1
+end
+local participant_score=expires
+redis.call('ZADD',KEYS[2],participant_score,ARGV[2])
 local latest=redis.call('ZRANGE',KEYS[2],-1,-1,'WITHSCORES')
 if latest[2] and tonumber(latest[2])>expires then
   expires=tonumber(latest[2])
 end
 redis.call('PEXPIREAT',KEYS[1],expires)
 redis.call('PEXPIREAT',KEYS[2],expires)
-return 1`)
+return tostring(participant_score)`)
 
 func (v *Valkey) Renew(ctx context.Context, lease Lease, duration time.Duration) (Lease, error) {
 	return v.RenewForDevice(ctx, lease, lease.HolderDeviceID, duration)
 }
 
-// RenewForDevice refreshes the shared lease and the calling Android's
+// RenewForDevice refreshes the shared lease and the calling device's
 // participant lifetime without changing the protocol-visible first holder.
 func (v *Valkey) RenewForDevice(ctx context.Context, lease Lease, deviceID uuid.UUID, duration time.Duration) (Lease, error) {
 	value := lease.HolderDeviceID.String() + "|" + lease.ID.String() + "|" + fmt.Sprint(lease.Version)
 	key := "lease:" + lease.SessionID.String()
 	now := time.Now().UTC()
-	result, err := renewScript.Run(ctx, v.Client, []string{key, key + ":participants"}, value, deviceID.String(), duration.Milliseconds()).Int()
+	tokenText, err := renewScript.Run(ctx, v.Client, []string{key, key + ":participants"}, value, deviceID.String(), duration.Milliseconds()).Text()
 	if err != nil {
 		return Lease{}, err
 	}
-	if result != 1 {
+	if tokenText == "" {
 		return Lease{}, ErrLeaseHeld
 	}
+	token, err := strconv.ParseInt(tokenText, 10, 64)
+	if err != nil {
+		return Lease{}, err
+	}
 	lease.ExpiresAt = now.Add(duration)
+	lease.ParticipantToken = token
 	return lease, nil
 }
