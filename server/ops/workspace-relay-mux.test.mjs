@@ -157,7 +157,10 @@ test("workspace relay mux decouples caller abort from shared connection and enfo
   const recoveredCaps = await recoveringMux.ensureConnected();
   assert.equal(recoveredCaps.has("terminal_attach_v1"), true);
   assert.equal(held, true);
-  recoveringMux.destroy();
+  const unsub = recoveringMux.subscribe({});
+  unsub();
   await Promise.resolve();
+  assert.equal(recoveringMux.isOpen(), false);
   assert.equal(held, false);
+  recoveringMux.destroy();
 });

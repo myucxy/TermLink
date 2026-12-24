@@ -298,9 +298,12 @@ export function createWorkspaceRelayMux(device, csrf, {
       subscribers.add(listener);
       return () => {
         subscribers.delete(listener);
-        if (subscribers.size === 0 && !socket && !connectPromise) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
+        if (subscribers.size === 0 && !connectPromise) {
+          clearTimers();
+          const idleSocket = socket;
+          socket = null;
+          capabilities = new Set();
+          try { idleSocket?.close(1000, "workspace idle"); } catch { /* ignore */ }
           releaseDeviceLock();
         }
       };

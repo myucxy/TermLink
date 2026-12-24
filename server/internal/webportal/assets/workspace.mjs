@@ -487,7 +487,9 @@ if (form) {
       try {
         const lease = await terminalHelpers.acquireWorkspaceLease(device, csrf, session.sessionID, AbortSignal.timeout(10000));
         if (myGen !== controlGeneration || !terminalControl || signal.aborted || !isActiveMounted()) {
-          terminalHelpers.releaseWorkspaceLease(device, csrf, session.sessionID, lease.lease_id, AbortSignal.timeout(4000)).catch(() => {});
+          if (terminalLease?.lease_id !== lease.lease_id) {
+            terminalHelpers.releaseWorkspaceLease(device, csrf, session.sessionID, lease.lease_id, AbortSignal.timeout(4000)).catch(() => {});
+          }
           return;
         }
         terminalLease = lease;
@@ -506,7 +508,9 @@ if (form) {
             const renewed = await terminalHelpers.renewWorkspaceLease(
               device, csrf, session.sessionID, currentLeaseId, AbortSignal.timeout(8000));
             if (myGen !== controlGeneration || !terminalControl || terminalLease?.lease_id !== currentLeaseId || signal.aborted || !isActiveMounted()) {
-              terminalHelpers.releaseWorkspaceLease(device, csrf, session.sessionID, renewed.lease_id, AbortSignal.timeout(4000)).catch(() => {});
+              if (terminalLease?.lease_id !== renewed.lease_id) {
+                terminalHelpers.releaseWorkspaceLease(device, csrf, session.sessionID, renewed.lease_id, AbortSignal.timeout(4000)).catch(() => {});
+              }
               return;
             }
             terminalLease = renewed;
@@ -826,8 +830,14 @@ if (form) {
     };
   }
 
+  const terminatingSessions = new Set();
+
   function openTerminalTab(pcID, computerName, session, label) {
     if (!device || !terminalEnabled || !panelsRoot) return;
+    if (terminatingSessions.has(session.sessionID)) {
+      status.textContent = "该会话正在结束中，请稍候。";
+      return;
+    }
     const tabID = `term-${pcID.slice(0, 8)}-${session.sessionID.slice(0, 8)}`;
     try {
       const { created } = tabStore.open({
@@ -999,6 +1009,7 @@ if (form) {
             ev.stopPropagation();
             if (!window.confirm(`确定结束会话“${label}”？主机上的终端进程将被终止。`)) return;
             stopBtn.disabled = true;
+            terminatingSessions.add(session.sessionID);
             try {
               const tabID = `term-${pcID.slice(0, 8)}-${session.sessionID.slice(0, 8)}`;
               const existingTab = mountedTabs.get(tabID);
@@ -1019,6 +1030,8 @@ if (form) {
             } catch (err) {
               statusEl.textContent = err instanceof Error ? err.message : "结束会话失败。";
               stopBtn.disabled = false;
+            } finally {
+              terminatingSessions.delete(session.sessionID);
             }
           });
           row.append(stopBtn);

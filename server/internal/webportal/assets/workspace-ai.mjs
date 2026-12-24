@@ -557,6 +557,8 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
 
   let selectGeneration = 0;
   let lastCatalogHostId = "";
+  let viewMode = "conversation";
+  let sendingSessionId = "";
 
   function isCurrentSession(sessionId, gen) {
     return gen === selectGeneration && activeSessionId === sessionId && !signal.aborted;
@@ -565,6 +567,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
   function applySessionUpdate(sessionId, gen, incoming, { livePatch = false } = {}) {
     if (!isCurrentSession(sessionId, gen) || !incoming || incoming.id !== sessionId) return false;
     activeSession = mergeWorkspaceAiSession(activeSession, incoming);
+    if (viewMode !== "conversation") return true;
     if (livePatch) patchConversationLive();
     else renderConversationOnly();
     return true;
@@ -587,8 +590,16 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
 
   async function selectSession(sessionId) {
     stopSync();
+    viewMode = "conversation";
     const mySelectGen = ++selectGeneration;
     activeSessionId = sessionId;
+    activeSession = null;
+    if (liveView) {
+      if (liveView.input) liveView.input.disabled = true;
+      if (liveView.sendBtn) liveView.sendBtn.disabled = true;
+      if (liveView.attachBtn) liveView.attachBtn.hidden = true;
+      liveView = null;
+    }
     pendingAttachments = [];
     pendingFileRefs = [];
     rightDrawerTab = "";
@@ -737,6 +748,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
             return;
           }
           createBtn.disabled = true;
+          const createGen = selectGeneration;
           setStatus(`正在启动 ${workspaceAiAgentName(chosenAgent.id, chosenAgent.name)} 会话…`);
           try {
             const res = await client.create({
@@ -751,7 +763,9 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
             }, { requestSignal: signal });
             if (res.error) throw new Error(`创建失败（${res.error}）。`);
             await refreshCatalog();
-            if (res.session?.id) await selectSession(res.session.id);
+            if (res.session?.id && selectGeneration === createGen && !signal.aborted) {
+              await selectSession(res.session.id);
+            }
           } catch (err) {
             setStatus(err.message || "创建会话失败。");
             createBtn.disabled = false;
@@ -800,6 +814,10 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
   }
 
   async function openNativeHistory(agent, cursor = "", accumulated = []) {
+    stopSync();
+    viewMode = "native-history";
+    liveView = null;
+    const historyGen = selectGeneration;
     const main = root.querySelector(".workspace-ai-main");
     if (!main) return;
     if (!accumulated.length) {
@@ -808,6 +826,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     }
     try {
       const res = await client.nativeHistory(agent.id, cursor, { requestSignal: signal });
+      if (viewMode !== "native-history" || selectGeneration !== historyGen || signal.aborted) return;
       if (res.error) throw new Error(res.error);
       const page = res.nativeHistory || {};
       const seen = new Set(accumulated.map((item) => item.nativeId));
@@ -829,12 +848,15 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
           el("button", {
             type: "button", class: "button button-primary", text: "导入并接续",
             async onClick(e) {
+              const importGen = selectGeneration;
               e.target.disabled = true;
               setStatus("正在导入电脑历史会话…");
               const imported = await client.importNative(agent.id, entry.nativeId, { requestSignal: signal });
               if (imported.error) { setStatus(`导入失败（${imported.error}）。`); e.target.disabled = false; return; }
               await refreshCatalog();
-              if (imported.session?.id) await selectSession(imported.session.id);
+              if (imported.session?.id && selectGeneration === importGen && !signal.aborted) {
+                await selectSession(imported.session.id);
+              }
             },
           }),
         ])) : [el("p", { class: "portal-muted", text: "电脑端暂无可导入的原生历史会话。" })]);
@@ -851,15 +873,24 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
       main.replaceChildren(
         el("div", { class: "workspace-ai-row" }, [
           el("h3", { text: `电脑原生历史 · ${workspaceAiAgentName(agent.id, agent.name)}` }),
-          el("button", { type: "button", class: "button button-quiet", text: "返回", onClick: () => render() }),
+          el("button", { type: "button", class: "button button-quiet", text: "返回", onClick: () => {
+            viewMode = "conversation";
+            render();
+            if (activeSessionId) startSyncLoop(activeSessionId);
+          } }),
         ]),
         list,
         ...footer,
       );
     } catch (err) {
+      if (viewMode !== "native-history" || selectGeneration !== historyGen || signal.aborted) return;
       main.replaceChildren(
         el("p", { class: "portal-muted", text: `读取原生历史失败：${err.message}` }),
-        el("button", { type: "button", class: "button button-quiet", text: "返回", onClick: () => render() }),
+        el("button", { type: "button", class: "button button-quiet", text: "返回", onClick: () => {
+          viewMode = "conversation";
+          render();
+          if (activeSessionId) startSyncLoop(activeSessionId);
+        } }),
       );
     }
   }
@@ -1005,6 +1036,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
   }
 
   function patchConversationLive() {
+    if (viewMode !== "conversation") return;
     if (!activeSession || !liveView || !liveView.messagesBox.isConnected || liveView.sessionId !== activeSession.id) {
       renderConversationOnly();
       return;
@@ -1048,7 +1080,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
       pendingBox.replaceChildren(...buildPendingNodes(s));
     }
 
-    const canSend = Boolean(s.canControl && s.state === "idle");
+    const canSend = Boolean(s.canControl && s.state === "idle" && sendingSessionId !== s.id);
     if (input) {
       input.disabled = !canSend;
       input.placeholder = s.canControl ? "输入消息…（Ctrl/Cmd + Enter 发送）" : "当前为只读状态，请先点击「接管控制权」";
@@ -1058,6 +1090,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
   }
 
   function renderConversationOnly() {
+    if (viewMode !== "conversation") return;
     const main = root.querySelector(".workspace-ai-main");
     if (!main || !activeSession) return;
     const s = activeSession;
@@ -1204,28 +1237,35 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
 
     // Composer
     const input = el("textarea", { rows: 3, placeholder: s.canControl ? "输入消息…（Ctrl/Cmd + Enter 发送）" : "当前为只读状态，请先点击「接管控制权」" });
-    input.disabled = !s.canControl || s.state !== "idle";
+    const isSending = sendingSessionId === s.id;
+    input.disabled = !s.canControl || s.state !== "idle" || isSending;
     const sendPrompt = async () => {
+      if (!isCurrentSession(s.id, renderGen) || sendingSessionId === s.id) return;
       const text = input.value.trim();
       if (!text && !pendingAttachments.length && !pendingFileRefs.length) return;
+      sendingSessionId = s.id;
       input.disabled = true;
+      if (liveView?.sendBtn) liveView.sendBtn.disabled = true;
       try {
         const res = await client.send(s.id, s.controlVersion, {
           text,
           attachmentIds: pendingAttachments.map((a) => a.id),
           fileReferences: [...pendingFileRefs],
         }, { requestSignal: signal });
+        if (sendingSessionId === s.id) sendingSessionId = "";
         if (!isCurrentSession(s.id, renderGen)) return;
-        if (res.error) { setStatus(`发送失败（${res.error}）。`); input.disabled = false; return; }
+        if (res.error) { setStatus(`发送失败（${res.error}）。`); input.disabled = false; if (liveView?.sendBtn) liveView.sendBtn.disabled = false; return; }
         input.value = "";
         pendingAttachments = [];
         pendingFileRefs = [];
         if (res.session) applySessionUpdate(s.id, renderGen, res.session);
         else renderConversationOnly();
       } catch (err) {
+        if (sendingSessionId === s.id) sendingSessionId = "";
         if (!isCurrentSession(s.id, renderGen)) return;
         setStatus(err.message || "发送失败。");
         input.disabled = false;
+        if (liveView?.sendBtn) liveView.sendBtn.disabled = false;
       }
     };
     input.addEventListener("keydown", (e) => {
@@ -1271,8 +1311,8 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     input.value = draftText;
     input.addEventListener("input", () => { draftText = input.value; });
     const attachBtn = el("button", { type: "button", class: "button button-quiet", text: "添加附件", onClick: () => fileInput.click() });
-    attachBtn.hidden = !(s.capabilities?.attachments && s.canControl && s.state === "idle");
-    const sendBtn = el("button", { type: "button", class: "button button-primary", text: "发送", disabled: !s.canControl || s.state !== "idle", onClick: () => { draftText = ""; sendPrompt(); } });
+    attachBtn.hidden = !(s.capabilities?.attachments && s.canControl && s.state === "idle" && !isSending);
+    const sendBtn = el("button", { type: "button", class: "button button-primary", text: "发送", disabled: !s.canControl || s.state !== "idle" || isSending, onClick: () => { draftText = ""; sendPrompt(); } });
     liveView = { sessionId: s.id, headerTitle, headerSub, planBox, messagesBox, pendingBox, pendingSig, input, sendBtn, attachBtn };
 
     main.replaceChildren(
