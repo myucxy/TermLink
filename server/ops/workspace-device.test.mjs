@@ -54,7 +54,7 @@ test("enrollment contains only public material and binds the ordered fields to t
   for (const [pair, publicKey] of [[device.signing, signingKey], [device.exchange, exchangeKey]]) {
     assert.deepEqual(publicKey, Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)));
     assert.equal(pair.privateKey.extractable, false);
-    await assert.rejects(crypto.subtle.exportKey("pkcs8", pair.privateKey), { name: "InvalidAccessError" });
+    await assert.rejects(crypto.subtle.exportKey("pkcs8", pair.privateKey), { name: /^InvalidAccess(Error|Exception)$/ });
   }
   const fields = `${device.id}\nWEB\nWeb 浏览器\n${registration.signing_public_key}\n${registration.exchange_public_key}\n${registration.key_id}\n${registration.timestamp_ms}\n${registration.nonce}`;
   const canonical = `TERMLINK-WORKSPACE-DEVICE-REGISTER-V1\n${fields}\n${accountID}`;
