@@ -100,6 +100,7 @@ public sealed class MacProcessSupervisor(string agentExecutable, string ipcEndpo
         try
         {
             if (await IsAgentRunningAsync(cancellationToken).ConfigureAwait(false)) return;
+            if (await UnixDomainSocketTransport.IsEndpointListeningAsync(ipcEndpoint, cancellationToken).ConfigureAwait(false)) return;
             if (!File.Exists(agentExecutable)) throw new FileNotFoundException("The macOS Agent executable is missing.", agentExecutable);
             var start = new ProcessStartInfo
             {
@@ -128,8 +129,10 @@ public sealed class MacProcessSupervisor(string agentExecutable, string ipcEndpo
         {
             using var process = Process.GetProcessById(id);
             if (process.HasExited) return ValueTask.FromResult(false);
+            var actual = process.MainModule?.FileName;
+            if (string.IsNullOrEmpty(actual)) return ValueTask.FromResult(false);
             return ValueTask.FromResult(
-                string.Equals(Path.GetFullPath(agentExecutable), process.MainModule?.FileName, StringComparison.Ordinal));
+                string.Equals(PosixPathResolution.Canonicalize(agentExecutable), PosixPathResolution.Canonicalize(actual), StringComparison.Ordinal));
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
@@ -156,7 +159,7 @@ public sealed class MacProcessSupervisor(string agentExecutable, string ipcEndpo
                     // still false. An unknown path is not a foreign identity:
                     // keep observing this authenticated PID until it really exits.
                     if (!string.IsNullOrEmpty(executable) &&
-                        !string.Equals(Path.GetFullPath(agentExecutable), executable, StringComparison.Ordinal) && !process.HasExited)
+                        !string.Equals(PosixPathResolution.Canonicalize(agentExecutable), PosixPathResolution.Canonicalize(executable), StringComparison.Ordinal) && !process.HasExited)
                         throw new InvalidDataException("PC_AGENT_PROCESS_IDENTITY_MISMATCH");
                 }
                 catch (InvalidOperationException) when (process.HasExited) { }

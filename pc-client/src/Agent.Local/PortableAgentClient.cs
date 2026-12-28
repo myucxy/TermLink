@@ -222,11 +222,22 @@ public sealed class PortableAgentClient : IAgentClient, IAsyncDisposable
             if (startAgent) await supervisor.EnsureAgentRunningAsync(cancellationToken).ConfigureAwait(false);
         }
         finally { lifecycle.Release(); }
-        await using var stream = await transport.ConnectAsync(
-            options.Endpoint, options.ConnectTimeout, cancellationToken).ConfigureAwait(false);
+        await using var stream = await ConnectWithStartupRetryAsync(startAgent, cancellationToken).ConfigureAwait(false);
         var request = LocalAgentProtocol.CreateRequest(command, payload, authenticationKey, DateTimeOffset.UtcNow);
-        await LocalAgentProtocol.WriteAsync(stream, request, cancellationToken).ConfigureAwait(false);
-        var response = await LocalAgentProtocol.ReadAsync<LocalAgentResponse>(stream, cancellationToken).ConfigureAwait(false);
+        LocalAgentResponse response;
+        var ioTimeout = CommandIoTimeout(command);
+        using var ioDeadline = ioTimeout is { } bounded ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        if (ioDeadline is not null && ioTimeout is { } timeout) ioDeadline.CancelAfter(timeout);
+        var ioToken = ioDeadline?.Token ?? cancellationToken;
+        try
+        {
+            await LocalAgentProtocol.WriteAsync(stream, request, ioToken).ConfigureAwait(false);
+            response = await LocalAgentProtocol.ReadAsync<LocalAgentResponse>(stream, ioToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && ioDeadline?.IsCancellationRequested == true)
+        {
+            throw new TimeoutException("LOCAL_AGENT_TIMEOUT");
+        }
         LocalAgentProtocol.AuthenticateResponse(response, request, authenticationKey, DateTimeOffset.UtcNow);
         if (!response.Success) throw new AgentClientOperationException(response.Code);
         if (response.Payload is null)
@@ -244,6 +255,46 @@ public sealed class PortableAgentClient : IAgentClient, IAsyncDisposable
             throw new InvalidDataException("LOCAL_AGENT_RESPONSE_PAYLOAD_INVALID", error);
         }
     }
+
+    private async ValueTask<Stream> ConnectWithStartupRetryAsync(bool startAgent, CancellationToken cancellationToken)
+    {
+        if (!startAgent)
+            return await transport.ConnectAsync(options.Endpoint, options.ConnectTimeout, cancellationToken).ConfigureAwait(false);
+        var retryWindow = options.ConnectTimeout < TimeSpan.FromSeconds(5) ? options.ConnectTimeout : TimeSpan.FromSeconds(5);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            var remaining = retryWindow - watch.Elapsed;
+            if (remaining <= TimeSpan.Zero) remaining = TimeSpan.FromMilliseconds(25);
+            var attemptTimeout = remaining < options.ConnectTimeout ? remaining : options.ConnectTimeout;
+            try
+            {
+                return await transport.ConnectAsync(options.Endpoint, attemptTimeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (System.Net.Sockets.SocketException error) when (
+                error.SocketErrorCode is System.Net.Sockets.SocketError.ConnectionRefused or
+                    System.Net.Sockets.SocketError.AddressNotAvailable or
+                    System.Net.Sockets.SocketError.NotConnected or
+                    System.Net.Sockets.SocketError.TryAgain or
+                    System.Net.Sockets.SocketError.WouldBlock &&
+                !cancellationToken.IsCancellationRequested)
+            {
+                var afterFailure = retryWindow - watch.Elapsed;
+                if (afterFailure <= TimeSpan.FromMilliseconds(25)) throw;
+                var delay = afterFailure - TimeSpan.FromMilliseconds(25);
+                if (delay > TimeSpan.FromMilliseconds(100)) delay = TimeSpan.FromMilliseconds(100);
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private TimeSpan? CommandIoTimeout(LocalAgentCommand command) => command switch
+    {
+        LocalAgentCommand.BeginAccountAuthorization or LocalAgentCommand.Shutdown => null,
+        LocalAgentCommand.DetectCapabilities or LocalAgentCommand.DetectAiAgents => TimeSpan.FromSeconds(60),
+        LocalAgentCommand.GetStatus => options.ConnectTimeout < TimeSpan.FromSeconds(15) ? options.ConnectTimeout : TimeSpan.FromSeconds(15),
+        _ => TimeSpan.FromSeconds(30),
+    };
 
     private async ValueTask<byte[]> GetOrCreateKeyAsync(CancellationToken cancellationToken)
     {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 using System.Diagnostics;
 using TermLink.Platform.MacOS;
+using TermLink.Platform.Unix;
 
 /// <summary>Only observes owned authored fixture processes; never starts an Agent.</summary>
 internal static class MacProcessExitValidation
@@ -34,12 +35,23 @@ internal static class MacProcessExitValidation
             }
 
             var pidPath = Path.Combine(root, "fixture.pid");
+            var symlinkDir = Path.Combine(root, "Resources", "dotnet", "agent");
+            Directory.CreateDirectory(symlinkDir);
+            var symlinkExecutable = Path.Combine(symlinkDir, "fixture-symlink");
+            File.CreateSymbolicLink(symlinkExecutable, executable);
             var supervisor = new MacProcessSupervisor(executable, Path.Combine(root, "unused.sock"), pidPath);
+            var symlinkSupervisor = new MacProcessSupervisor(symlinkExecutable, Path.Combine(root, "unused.sock"), pidPath);
             using (var child = await LaunchAsync(executable))
             {
                 await File.WriteAllTextAsync(pidPath, child.Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 try
                 {
+                    Require(await supervisor.IsAgentRunningAsync(CancellationToken.None),
+                        "Running owned executable was not recognized.");
+                    Require(await symlinkSupervisor.IsAgentRunningAsync(CancellationToken.None),
+                        "Running owned executable was not recognized through a bundle-style symlink.");
+                    await RejectAsync<TimeoutException>(() => symlinkSupervisor.WaitForExitAsync(child.Id, TimeSpan.FromMilliseconds(50), CancellationToken.None).AsTask(),
+                        "Symlinked bundle executable was rejected as a foreign identity.");
                     var foreign = new MacProcessSupervisor("/usr/bin/false", Path.Combine(root, "unused.sock"), pidPath);
                     await RejectAsync<InvalidDataException>(() => foreign.WaitForExitAsync(child.Id, TimeSpan.FromSeconds(1), CancellationToken.None).AsTask(),
                         "An active foreign executable was accepted.");
@@ -61,6 +73,22 @@ internal static class MacProcessExitValidation
                 }
                 finally { await CleanupAsync(child); }
             }
+            var socketDir = Path.Combine("/tmp", "tl-mac-ipc-" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(socketDir);
+            File.SetUnixFileMode(socketDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            try
+            {
+                var activeEndpoint = Path.Combine(socketDir, "a.sock");
+                var transport = new UnixDomainSocketTransport();
+                await using (await transport.ListenAsync(activeEndpoint, CancellationToken.None))
+                {
+                    var noSpawn = new MacProcessSupervisor(Path.Combine(root, "does-not-exist"), activeEndpoint, Path.Combine(root, "missing.pid"));
+                    await noSpawn.EnsureAgentRunningAsync(CancellationToken.None);
+                    Require(!File.Exists(Path.Combine(root, "missing.pid")),
+                        "EnsureAgentRunningAsync spawned or recorded a duplicate PID while an active same-user socket was already listening.");
+                }
+            }
+            finally { Directory.Delete(socketDir, recursive: true); }
             Console.WriteLine("PASS macOS process exit: active foreign identity, timeout, cancellation, already exited, matching PID cleanup and other PID preservation");
 
             // The original identity check reproducibly rejects the transient

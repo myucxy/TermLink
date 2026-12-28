@@ -12,6 +12,11 @@ if (!args.Contains("--agent", StringComparer.Ordinal))
 }
 
 var endpoint = RequiredOption(args, "--ipc");
+if (await TermLink.Platform.Unix.UnixDomainSocketTransport.IsEndpointListeningAsync(endpoint, CancellationToken.None))
+{
+    Console.Error.WriteLine("A local TermLink Agent is already listening on the IPC socket.");
+    return 14;
+}
 IPlatformServices platform;
 IAsyncDisposable? platformLifetime;
 if (OperatingSystem.IsLinux())
@@ -56,6 +61,11 @@ try
         Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; shutdown.Cancel(); };
         await server.RunAsync(shutdown.Token);
         return 0;
+    }
+    catch (TermLink.Platform.Unix.LocalAgentAlreadyRunningException)
+    {
+        Console.Error.WriteLine("A local TermLink Agent is already listening on the IPC socket.");
+        return 14;
     }
     finally { CryptographicOperations.ZeroMemory(key); }
 }

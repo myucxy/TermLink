@@ -33,7 +33,7 @@ public sealed partial class RelayConnectionService
         var result = new Dictionary<Guid, AiRecipient>();
         foreach (var value in root.GetProperty("items").EnumerateArray()) {
             if (result.Count >= PcContractLimits.MaximumDevices) throw new RelayOperationException("AI_AUTHORITY_INVALID");
-            if (value.GetProperty("device_type").GetString() is not ("ANDROID" or "IOS") ||
+            if (value.GetProperty("device_type").GetString() is not ("ANDROID" or "IOS" or "WEB") ||
                 value.GetProperty("permission").GetString() is not ("VIEW" or "CONTROL" or "MANAGE")) continue;
             if (value.TryGetProperty("expires_at", out var expires) && expires.ValueKind != JsonValueKind.Null &&
                 expires.GetDateTimeOffset() <= DateTimeOffset.UtcNow) continue;

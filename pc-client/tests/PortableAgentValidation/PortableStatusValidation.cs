@@ -105,7 +105,20 @@ internal static class PortableStatusValidation
             handler.WaitForCancellation=false;
             Require((await client.DetectCapabilitiesAsync(CancellationToken.None)).Checks.Count==report.Checks.Count,
                 "Cancelled detection prevented the next authenticated request.");
-            Console.WriteLine("PASS actual status IPC: empty/nonempty immutable capability sets, ordinal membership, string-array compatibility and malformed payload rejection");
+            handler.HangStatus = true;
+            await using (var shortTimeoutClient = new PortableAgentClient(new(endpoint, TimeSpan.FromMilliseconds(250)),
+                new StatusSecrets(key), transport, new StatusSupervisor()))
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var error = await RequireThrowsAsync<TimeoutException>(() => shortTimeoutClient.GetStatusAsync(false, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
+                Require(error.Message == "LOCAL_AGENT_TIMEOUT" && watch.Elapsed < TimeSpan.FromSeconds(2),
+                    $"Status timeout did not fail via LOCAL_AGENT_TIMEOUT within budget ({error.Message}, {watch.ElapsedMilliseconds}ms).");
+            }
+            handler.HangStatus = false;
+            handler.Payload = source;
+            Require((await client.GetStatusAsync(false, CancellationToken.None)).StatusKnown,
+                "A timed-out status request poisoned subsequent status recovery.");
+            Console.WriteLine("PASS actual status IPC: empty/nonempty immutable capability sets, ordinal membership, string-array compatibility, bounded IO timeout and malformed payload rejection");
         }
         finally
         {
@@ -152,6 +165,7 @@ internal static class PortableStatusValidation
         public object Payload { get; set; } = payload;
         public List<bool> Refreshes { get; } = [];
         public bool WaitForCancellation {get;set;}
+        public bool HangStatus {get;set;}
         public TaskCompletionSource DetectionStarted {get;}=new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource DetectionCancelled {get;}=new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async ValueTask<LocalAgentCommandResult> HandleAsync(LocalAgentCommand command, JsonElement? payload, CancellationToken token)
@@ -168,6 +182,10 @@ internal static class PortableStatusValidation
                 return LocalAgentCommandResult.Ok(Payload);
             }
             Require(command == LocalAgentCommand.GetStatus, "Status regression requested an unrelated command.");
+            if (HangStatus)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), token);
+            }
             Refreshes.Add(payload!.Value.GetProperty("force_refresh").GetBoolean());
             return LocalAgentCommandResult.Ok(Payload);
         }

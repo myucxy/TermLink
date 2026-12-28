@@ -88,6 +88,7 @@ public sealed class LinuxProcessSupervisor(string agentExecutable, string ipcEnd
         try
         {
             if (await IsAgentRunningAsync(cancellationToken).ConfigureAwait(false)) return;
+            if (await UnixDomainSocketTransport.IsEndpointListeningAsync(ipcEndpoint, cancellationToken).ConfigureAwait(false)) return;
             if (!File.Exists(agentExecutable)) throw new FileNotFoundException("The Linux Agent executable is missing.", agentExecutable);
             var start = new ProcessStartInfo
             {
@@ -99,7 +100,7 @@ public sealed class LinuxProcessSupervisor(string agentExecutable, string ipcEnd
             start.ArgumentList.Add("--agent");
             start.ArgumentList.Add("--ipc");
             start.ArgumentList.Add(ipcEndpoint);
-            var process = Process.Start(start) ?? throw new InvalidOperationException("The Linux Agent did not start.");
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("The Linux Agent did not start.");
             var directory = Path.GetDirectoryName(pidPath)!;
             Directory.CreateDirectory(directory);
             File.WriteAllText(pidPath + ".new", process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -118,8 +119,9 @@ public sealed class LinuxProcessSupervisor(string agentExecutable, string ipcEnd
             using var process = Process.GetProcessById(id);
             if (process.HasExited) return ValueTask.FromResult(false);
             var procExecutable = new FileInfo($"/proc/{id}/exe").ResolveLinkTarget(true)?.FullName;
+            if (string.IsNullOrEmpty(procExecutable)) return ValueTask.FromResult(false);
             return ValueTask.FromResult(string.Equals(
-                Path.GetFullPath(agentExecutable), procExecutable, StringComparison.Ordinal));
+                PosixPathResolution.Canonicalize(agentExecutable), PosixPathResolution.Canonicalize(procExecutable), StringComparison.Ordinal));
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
         {

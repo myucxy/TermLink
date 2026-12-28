@@ -71,17 +71,34 @@ static async Task ValidateIpcAsync(string testRoot)
 {
     var endpoint = Path.Combine(testRoot, "ipc", "agent.sock");
     var transport = new UnixDomainSocketTransport();
-    await using var listener = await transport.ListenAsync(endpoint, CancellationToken.None);
-    var accept = listener.AcceptAsync(CancellationToken.None).AsTask();
-    await using var client = await transport.ConnectAsync(endpoint, TimeSpan.FromSeconds(2), CancellationToken.None);
-    await using var server = await accept;
-    var message = "same-user-认证"u8.ToArray();
-    await client.WriteAsync(message);
-    var received = new byte[message.Length];
-    await server.ReadExactlyAsync(received);
-    Require(received.SequenceEqual(message), "Unix socket bytes were changed.");
-    var mode = GetUnixMode(endpoint);
-    Require(mode == (UnixFileMode.UserRead | UnixFileMode.UserWrite), "Unix socket mode is not 0600.");
+    Require(!await UnixDomainSocketTransport.IsEndpointListeningAsync(endpoint, CancellationToken.None), "Missing socket was reported as listening.");
+    await using (var listener = await transport.ListenAsync(endpoint, CancellationToken.None))
+    {
+        var accept = listener.AcceptAsync(CancellationToken.None).AsTask();
+        await using var client = await transport.ConnectAsync(endpoint, TimeSpan.FromSeconds(2), CancellationToken.None);
+        await using var server = await accept;
+        var message = "same-user-认证"u8.ToArray();
+        await client.WriteAsync(message);
+        var received = new byte[message.Length];
+        await server.ReadExactlyAsync(received);
+        Require(received.SequenceEqual(message), "Unix socket bytes were changed.");
+        var mode = GetUnixMode(endpoint);
+        Require(mode == (UnixFileMode.UserRead | UnixFileMode.UserWrite), "Unix socket mode is not 0600.");
+        Require(await UnixDomainSocketTransport.IsEndpointListeningAsync(endpoint, CancellationToken.None), "Active Unix socket listener was not detected.");
+        await RequireThrowsAsync<LocalAgentAlreadyRunningException>(
+            () => transport.ListenAsync(endpoint, CancellationToken.None).AsTask(),
+            "Duplicate listener did not fail with LocalAgentAlreadyRunningException.");
+        Require(await UnixDomainSocketTransport.IsEndpointListeningAsync(endpoint, CancellationToken.None),
+            "Failed duplicate listener removed or disrupted the live Unix socket.");
+    }
+    Require(!await UnixDomainSocketTransport.IsEndpointListeningAsync(endpoint, CancellationToken.None), "Disposed socket was still reported as listening.");
+
+    var target = Path.Combine(testRoot, "canonical-target");
+    var link = Path.Combine(testRoot, "canonical-link");
+    await File.WriteAllTextAsync(target, "ok");
+    File.CreateSymbolicLink(link, target);
+    Require(string.Equals(PosixPathResolution.Canonicalize(target), PosixPathResolution.Canonicalize(link), StringComparison.Ordinal),
+        "PosixPathResolution.Canonicalize did not resolve a symbolic link to its canonical target.");
 }
 
 static async Task ValidatePtyAsync(string testRoot)

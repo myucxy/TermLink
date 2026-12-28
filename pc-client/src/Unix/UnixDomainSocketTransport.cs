@@ -39,18 +39,27 @@ public sealed class UnixDomainSocketTransport : ILocalIpcTransport
         Directory.CreateDirectory(directory);
         EnsurePrivateDirectory(directory);
         RemoveStaleEndpoint(path);
+        var bound = false;
         var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
             socket.Bind(new UnixDomainSocketEndPoint(path));
+            bound = true;
             SetPrivateFileMode(path);
             socket.Listen(32);
             return ValueTask.FromResult<ILocalIpcListener>(new Listener(socket, path));
         }
+        catch (SocketException error) when (!bound && error.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            socket.Dispose();
+            if (IsSameUserListenerActive(path))
+                throw new LocalAgentAlreadyRunningException("A local Agent is already listening on the Unix socket.");
+            throw;
+        }
         catch
         {
             socket.Dispose();
-            if (File.Exists(path)) File.Delete(path);
+            if (bound && File.Exists(path)) File.Delete(path);
             throw;
         }
     }
@@ -73,6 +82,49 @@ public sealed class UnixDomainSocketTransport : ILocalIpcTransport
         return path;
     }
 
+    public static async ValueTask<bool> IsEndpointListeningAsync(string endpoint, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()) return false;
+        string path;
+        try { path = ValidateEndpoint(endpoint); }
+        catch (Exception error) when (error is ArgumentException or PathTooLongException) { return false; }
+        if (!File.Exists(path)) return false;
+        using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        probeTimeout.CancelAfter(TimeSpan.FromMilliseconds(500));
+        using var probe = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        try
+        {
+            await probe.ConnectAsync(new UnixDomainSocketEndPoint(path), probeTimeout.Token).ConfigureAwait(false);
+            UnixPeerCredentials.RequireCurrentUser(probe);
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error) when (error is SocketException or IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSameUserListenerActive(string path)
+    {
+        if (!File.Exists(path)) return false;
+        using var probe = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        try
+        {
+            probe.Connect(new UnixDomainSocketEndPoint(path));
+            UnixPeerCredentials.RequireCurrentUser(probe);
+            return true;
+        }
+        catch (Exception error) when (error is SocketException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     private static void RemoveStaleEndpoint(string path)
     {
         if (!File.Exists(path)) return;
@@ -81,12 +133,13 @@ public sealed class UnixDomainSocketTransport : ILocalIpcTransport
         {
             probe.Connect(new UnixDomainSocketEndPoint(path));
             UnixPeerCredentials.RequireCurrentUser(probe);
-            throw new IOException("A local Agent is already listening on the Unix socket.");
+            throw new LocalAgentAlreadyRunningException("A local Agent is already listening on the Unix socket.");
         }
         catch (SocketException error) when (error.SocketErrorCode is SocketError.ConnectionRefused or
             SocketError.AddressNotAvailable or SocketError.NotConnected)
         {
-            File.Delete(path);
+            try { File.Delete(path); }
+            catch (FileNotFoundException) { }
         }
     }
 
@@ -153,6 +206,27 @@ public sealed class UnixDomainSocketTransport : ILocalIpcTransport
             return ValueTask.CompletedTask;
         }
     }
+}
+
+public sealed class LocalAgentAlreadyRunningException(string message) : IOException(message);
+
+public static class PosixPathResolution
+{
+    public static string Canonicalize(string path)
+    {
+        var full = Path.GetFullPath(path);
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux()) return full;
+        var resolved = RealPath(full, IntPtr.Zero);
+        if (resolved == IntPtr.Zero) return full;
+        try { return Marshal.PtrToStringUTF8(resolved) ?? full; }
+        finally { Free(resolved); }
+    }
+
+    [DllImport("libc", EntryPoint = "realpath", ExactSpelling = true)]
+    private static extern IntPtr RealPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr resolvedPath);
+
+    [DllImport("libc", EntryPoint = "free", ExactSpelling = true)]
+    private static extern void Free(IntPtr pointer);
 }
 
 internal static class UnixPeerCredentials
