@@ -430,10 +430,10 @@ function renderAiRichContent(text) {
   for (const block of parseAiRichBlocks(text)) {
     if (block.type === "code") {
       const copyBtn = el("button", {
-        type: "button", class: "button button-quiet", text: "复制",
+        type: "button", class: "button button-quiet button-xs", text: "复制",
         async onClick() {
           try {
-            await navigator.clipboard?.writeText(block.content);
+            await navigator.clipboard.writeText(block.content);
             copyBtn.textContent = "已复制";
             setTimeout(() => { copyBtn.textContent = "复制"; }, 1500);
           } catch { copyBtn.textContent = "复制失败"; }
@@ -492,11 +492,29 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
+const featureStates = new Map([
+  ["available", ["可用", "state-ACTIVE"]],
+  ["requires_auth", ["待授权", "state-WARNING"]],
+  ["unsupported", ["不支持", ""]],
+  ["not-reported", ["未报告", ""]],
+  ["error", ["错误", "state-ERROR"]],
+  ["failed", ["失败", "state-ERROR"]],
+]);
+
+function buildFeatureRow(item) {
+  const [label, tone] = featureStates.get(item.status) || [item.status || "未知", ""];
+  return el("li", { class: "workspace-ai-feature" }, [
+    el("strong", { text: item.label || item.name }),
+    el("span", { class: `portal-state ${tone}`, text: label }),
+    item.detail ? el("p", { class: "portal-muted", text: item.detail }) : null,
+  ]);
+}
+
 /**
  * Mounts the full 12-Agent interactive AI Workspace inside any host container (tab panel or dialog).
  * Returns a controller handle `{ destroy(), focus() }` that tears down the E2EE Relay connection cleanly.
  */
-export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pcID, computerName, onStateChange, mux = null } = {}) {
+export function mountWorkspaceAiView(root, { statusEl, titleEl, summary, toggleSessions, device, csrf, pcID, computerName, onStateChange, mux = null } = {}) {
   const controller = new AbortController();
   const { signal } = controller;
   let client = null;
@@ -519,7 +537,10 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
 
   function setStatus(msg, state) {
     if (!signal.aborted) {
-      if (statusEl) statusEl.textContent = msg;
+      if (statusEl) {
+        statusEl.textContent = msg;
+        if (state) statusEl.dataset.state = state;
+      }
       if (state) onStateChange?.(state, msg);
     }
   }
@@ -581,9 +602,10 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     }
     if (res.hostId) lastCatalogHostId = res.hostId;
     catalog = res;
+    viewMode = "conversation";
     if (activeSessionId) {
       const still = (catalog.sessions || []).find((s) => s.id === activeSessionId);
-      if (!still) { activeSessionId = ""; activeSession = null; stopSync(); }
+      if (!still) { activeSessionId = ""; activeSession = null; draftText = ""; stopSync(); }
     }
     render();
   }
@@ -592,9 +614,11 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     stopSync();
     viewMode = "conversation";
     const mySelectGen = ++selectGeneration;
+    if (activeSessionId !== sessionId) draftText = "";
     activeSessionId = sessionId;
     activeSession = null;
     if (liveView) {
+      if (liveView.drawer) liveView.drawer.hidden = true;
       if (liveView.input) liveView.input.disabled = true;
       if (liveView.sendBtn) liveView.sendBtn.disabled = true;
       if (liveView.attachBtn) liveView.attachBtn.hidden = true;
@@ -608,7 +632,8 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     if (mySelectGen !== selectGeneration || activeSessionId !== sessionId || signal.aborted) return;
     if (res.error) { setStatus(`读取会话失败（${res.error}）。`); return; }
     activeSession = res.session;
-    setStatus(`已连接会话 · ${workspaceAiAgentName(activeSession.agentId, activeSession.agentName)}`);
+    setStatus(computerName ? `已连接 · ${computerName}` : "已连接");
+    toggleSessions?.(false);
     render();
     startSyncLoop(sessionId);
   }
@@ -665,11 +690,16 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
       setStatus("主机暂无可用的原生 AI Agent，请先在电脑端安装并刷新。");
       return;
     }
+    viewMode = "create";
+    liveView = null;
+    summary?.replaceChildren(titleEl);
+    toggleSessions?.(false);
     let chosenAgent = available[0];
     let dirMode = "managed";
     let customDir = "";
     let chosenMode = chosenAgent.configuration?.permissionModes?.[0]?.id || "ask";
     let confirmedMode = "";
+    let manualModel = false;
     let chosenModel = "";
     let chosenProvider = "";
     let chosenEffort = "";
@@ -684,6 +714,8 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
       const agentSelect = el("select", {
         onChange(e) {
           chosenAgent = available.find((a) => a.id === e.target.value) || available[0];
+          manualModel = false;
+          chosenModel = chosenProvider = chosenEffort = "";
           chosenMode = chosenAgent.configuration?.permissionModes?.[0]?.id || "ask";
           confirmedMode = "";
           renderForm();
@@ -728,16 +760,74 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
         body.append(el("label", { class: "workspace-ai-confirm" }, [chk, ` 我确认在此会话启用「${activeModeObj.label || chosenMode}」权限`]));
       }
 
-      const modelInput = el("input", { type: "text", value: chosenModel, placeholder: "可选：留空使用 Agent 默认模型", onInput(e) { chosenModel = e.target.value.trim(); } });
-      const effortInput = el("input", { type: "text", value: chosenEffort, placeholder: "可选：推理档位（如 low/medium/high）", onInput(e) { chosenEffort = e.target.value.trim(); } });
-      body.append(el("label", {}, ["模型（可选）：", modelInput]));
-      if (chosenAgent.protocol === "zcode") {
+      const models = cachedModels.get(chosenAgent.id) || [];
+      const selected = models.find((m) => chosenModel
+        ? m.modelId === chosenModel && (m.providerId || "") === chosenProvider : m.isDefault);
+      const custom = manualModel || Boolean(chosenModel && !selected);
+      const modelInput = el("input", {
+        type: "text", value: chosenModel, placeholder: "留空使用 Agent 默认模型",
+        onInput(e) { chosenModel = e.target.value.trim(); manualModel = Boolean(chosenModel); },
+      });
+      const modelSelect = el("select", {
+        onChange(e) {
+          const option = models[e.target.selectedIndex - 1];
+          manualModel = e.target.value === "custom";
+          chosenModel = option?.modelId || "";
+          chosenProvider = option?.providerId || "";
+          chosenEffort = "";
+          renderForm();
+        },
+      }, [
+        el("option", { text: "使用 Agent 默认模型", value: "" }),
+        ...models.map((m, index) => el("option", {
+          text: m.providerId ? `${m.providerId} · ${m.name || m.modelId}` : m.name || m.modelId,
+          selected: !custom && Boolean(chosenModel) && m === selected, value: String(index),
+        })),
+        el("option", { text: "自定义模型", value: "custom", selected: custom }),
+      ]);
+      const modelRow = el("div", { class: "workspace-ai-row" }, [
+        el("label", {}, ["模型（可选）：", models.length ? modelSelect : modelInput]),
+      ]);
+      if (chosenAgent.configuration?.modelListing) {
+        const loadModels = el("button", {
+          type: "button", class: "button button-quiet button-md", text: models.length ? "刷新模型" : "加载模型列表",
+          async onClick() {
+            const agentId = chosenAgent.id;
+            loadModels.disabled = true;
+            try {
+              const res = await client.models(agentId, "", { requestSignal: signal });
+              if (!loadModels.isConnected || chosenAgent.id !== agentId) return;
+              if (res.error) throw new Error(res.error);
+              cachedModels.set(agentId, res.models || []);
+              setStatus(res.models?.length ? "已加载可选模型。" : "主机未返回模型列表，可手动填写。");
+              renderForm();
+            } catch (error) {
+              if (loadModels.isConnected) setStatus(`读取模型失败（${error.message}），可手动填写。`);
+            } finally {
+              loadModels.disabled = false;
+            }
+          },
+        });
+        modelRow.append(loadModels);
+      }
+      body.append(modelRow);
+      if (models.length && custom) body.append(el("label", {}, ["模型 ID：", modelInput]));
+      if (chosenAgent.protocol === "zcode" && (!models.length || custom)) {
         body.append(el("label", {}, ["ZCode Provider ID（选填）：", el("input", { type: "text", value: chosenProvider, placeholder: "切换 ZCode 模型时与 Model ID 配对填写", onInput(e) { chosenProvider = e.target.value.trim(); } })]));
       }
-      body.append(el("label", {}, ["推理档位（可选）：", effortInput]));
+      const efforts = custom ? [] : selected?.reasoning?.options || [];
+      if (efforts.length && !efforts.some((option) => option.value === chosenEffort)) chosenEffort = "";
+      const effortInput = el("input", { type: "text", value: chosenEffort, placeholder: "可选：推理档位（如 low/medium/high）", onInput(e) { chosenEffort = e.target.value.trim(); } });
+      const effortSelect = efforts.length ? el("select", {
+        onChange(e) { chosenEffort = e.target.value; },
+      }, [
+        el("option", { value: "", text: "使用 Agent 默认档位" }),
+        ...efforts.map((option) => el("option", { value: option.value, text: option.value, selected: chosenEffort === option.value })),
+      ]) : effortInput;
+      body.append(el("label", {}, ["推理档位（可选）：", effortSelect]));
 
       const createBtn = el("button", {
-        type: "button", class: "button button-primary", text: "创建并进入会话",
+        type: "button", class: "button button-primary button-md", text: "创建并进入会话",
         async onClick() {
           if (activeModeObj?.requiresConfirmation && confirmedMode !== chosenMode) {
             setStatus("请先勾选确认高权限模式后再创建。");
@@ -774,7 +864,10 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
       });
       body.append(el("div", { class: "workspace-ai-row" }, [
         createBtn,
-        el("button", { type: "button", class: "button button-quiet", text: "返回", onClick: () => render() }),
+        el("button", { type: "button", class: "button button-quiet button-md", text: "返回", onClick: () => {
+          viewMode = "conversation";
+          render();
+        } }),
       ]));
     };
     renderForm();
@@ -808,7 +901,9 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
             el("button", { type: "button", class: "button button-quiet", text: "关闭", onClick: () => { box.remove(); resolve(""); } }));
         }
       };
-      root.querySelector(".workspace-ai-main")?.prepend(box);
+      const main = root.querySelector(".workspace-ai-main");
+      main?.prepend(box);
+      if (main) main.scrollTop = 0;
       load(currentPath);
     });
   }
@@ -816,6 +911,8 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
   async function openNativeHistory(agent, cursor = "", accumulated = []) {
     stopSync();
     viewMode = "native-history";
+    summary?.replaceChildren(titleEl);
+    toggleSessions?.(false);
     liveView = null;
     const historyGen = selectGeneration;
     const main = root.querySelector(".workspace-ai-main");
@@ -895,69 +992,100 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     }
   }
 
+  function updateChips() {
+    if (!liveView || liveView.sessionId !== activeSessionId) return;
+    liveView.chips.replaceChildren(
+      ...pendingAttachments.map((a) => el("span", { class: "portal-state", text: `📎 ${a.name}` })),
+      ...pendingFileRefs.map((path) => el("span", { class: "portal-state", text: `📄 ${path}` })),
+    );
+  }
+
+  function referenceFile(path) {
+    if (!path || pendingFileRefs.includes(path) || liveView?.sessionId !== activeSessionId) return;
+    pendingFileRefs.push(path);
+    updateChips();
+  }
+
   function renderDrawerContent(container) {
-    if (!activeSession || !rightDrawerTab) { container.replaceChildren(); return; }
+    const sessionId = activeSession?.id;
+    const gen = selectGeneration;
+    const isCurrentDrawer = () => container.isConnected && isCurrentSession(sessionId, gen);
+    if (!sessionId || !rightDrawerTab) return;
     if (rightDrawerTab === "features") {
       container.replaceChildren(el("p", { class: "portal-muted", text: "正在读取 Agent 能力与 Skills / MCP…" }));
-      client.agentFeatures(activeSession.id, { requestSignal: signal }).then((res) => {
-        if (rightDrawerTab !== "features") return;
+      client.agentFeatures(sessionId, { requestSignal: signal }).then((res) => {
+        if (!isCurrentDrawer()) return;
         if (res.error) { container.replaceChildren(el("p", { class: "portal-muted", text: `读取失败：${res.error}` })); return; }
         const f = res.agentFeatures || {};
-        container.replaceChildren(
+        container.replaceChildren(...[
           el("h4", { text: "协议能力" }),
-          el("ul", { class: "workspace-ai-meta-list" }, (f.features || []).map((item) =>
-            el("li", { text: `${item.label}：${item.status}（${item.detail}）` }))),
+          el("ul", { class: "workspace-ai-meta-list" }, (f.features || []).map(buildFeatureRow)),
+          f.tools?.length ? el("h4", { text: `工具清单 (${f.tools.length})` }) : null,
+          f.tools?.length ? el("ul", { class: "workspace-ai-meta-list" }, f.tools.map(buildFeatureRow)) : null,
           (f.skills || []).length ? el("h4", { text: `技能清单 (${f.skills.length})` }) : null,
           (f.skills || []).length ? el("ul", { class: "workspace-ai-meta-list" }, f.skills.map((s) => el("li", { text: `${s.name}${s.description ? ` — ${s.description}` : ""}` }))) : null,
           (f.commands || []).length ? el("h4", { text: `命令 (${f.commands.length})` }) : null,
           (f.commands || []).length ? el("ul", { class: "workspace-ai-meta-list" }, f.commands.map((c) => el("li", { text: `/${c.name}${c.description ? ` — ${c.description}` : ""}` }))) : null,
-        );
-      }).catch((err) => container.replaceChildren(el("p", { class: "portal-muted", text: err.message })));
+        ].filter(Boolean));
+      }).catch((err) => {
+        if (isCurrentDrawer()) container.replaceChildren(el("p", { class: "portal-muted", text: err.message }));
+      });
     } else if (rightDrawerTab === "files") {
       const loadDir = async (dir) => {
         container.replaceChildren(el("p", { class: "portal-muted", text: "正在读取工作区与电脑文件…" }));
         try {
           const [artRes, fileRes] = await Promise.all([
-            client.artifacts(activeSession.id, "", { requestSignal: signal }).catch(() => ({})),
+            client.artifacts(sessionId, "", { requestSignal: signal }).catch(() => ({})),
             client.files(dir, 0, { requestSignal: signal }).catch(() => ({})),
           ]);
+          if (!isCurrentDrawer()) return;
           const listing = fileRes.directories || {};
           const artifacts = artRes.artifacts?.items || [];
           const previewBox = el("pre", { class: "workspace-ai-preview", hidden: true });
+          let previewRevision = 0;
           const openPreview = async (path, version = "") => {
+            if (!isCurrentDrawer()) return;
+            const revision = ++previewRevision;
             previewBox.hidden = false;
             previewBox.textContent = "正在读取文件内容…";
-            const read = await client.readArtifact(activeSession.id, path, 0, version, { requestSignal: signal });
-            if (read.error) { previewBox.textContent = `无法读取文件（${read.error}）。`; return; }
-            previewBox.textContent = read.artifacts?.text ?? read.artifacts?.content ?? "(空文件或二进制文件)";
+            try {
+              const read = await client.readArtifact(sessionId, path, 0, version, { requestSignal: signal });
+              if (!isCurrentDrawer() || revision !== previewRevision) return;
+              if (read.error) throw new Error(read.error);
+              previewBox.textContent = read.artifacts?.text ?? read.artifacts?.content ?? "(空文件或二进制文件)";
+            } catch (error) {
+              if (isCurrentDrawer() && revision === previewRevision) previewBox.textContent = `无法读取文件（${error.message}）。`;
+            }
           };
-          container.replaceChildren(
+          container.replaceChildren(...[
             el("h4", { text: "工作区文件 & 变更" }),
             activeSession.diff ? el("button", {
-              type: "button", class: "button button-quiet", text: "查看当前 Diff",
+              type: "button", class: "button button-quiet button-xs", text: "查看当前 Diff",
               async onClick() {
+                if (!isCurrentDrawer()) return;
+                previewRevision += 1;
                 previewBox.hidden = false;
                 previewBox.replaceChildren(renderDiffLines(activeSession.diff));
               },
             }) : null,
             artifacts.length ? el("ul", { class: "workspace-ai-dir-list" }, artifacts.slice(0, 40).map((a) =>
               el("li", {}, [
-                el("button", { type: "button", class: "button button-quiet", text: `📄 ${a.relativePath || a.path}`, onClick: () => openPreview(a.path, a.version || "") }),
-                el("button", { type: "button", class: "button button-quiet", text: "引用", onClick: () => { if (!pendingFileRefs.includes(a.path)) { pendingFileRefs.push(a.path); renderConversationOnly(); } } }),
+                el("button", { type: "button", class: "button button-quiet button-xs", text: `📄 ${a.relativePath || a.path}`, title: a.relativePath || a.path, onClick: () => openPreview(a.path, a.version || "") }),
+                el("button", { type: "button", class: "button button-quiet button-xs", text: "引用", onClick: () => referenceFile(a.path) }),
               ]))) : null,
             el("h4", { text: `目录浏览：${listing.currentPath || dir}` }),
-            listing.parentPath ? el("button", { type: "button", class: "button button-quiet", text: "上级目录", onClick: () => loadDir(listing.parentPath) }) : null,
+            listing.parentPath ? el("button", { type: "button", class: "button button-quiet button-xs", text: "上级目录", onClick: () => loadDir(listing.parentPath) }) : null,
             el("ul", { class: "workspace-ai-dir-list" }, (listing.entries || []).slice(0, 60).map((entry) =>
               el("li", {}, entry.isDirectory
-                ? [el("button", { type: "button", class: "button button-quiet", text: `📁 ${entry.name}`, onClick: () => loadDir(entry.path) })]
+                ? [el("button", { type: "button", class: "button button-quiet button-xs", text: `📁 ${entry.name}`, title: entry.name, onClick: () => loadDir(entry.path) })]
                 : [
-                    el("span", { text: `📄 ${entry.name}` }),
-                    el("button", { type: "button", class: "button button-quiet", text: "引用到提问", onClick: () => { if (!pendingFileRefs.includes(entry.path)) { pendingFileRefs.push(entry.path); renderConversationOnly(); } } }),
+                    el("span", { text: `📄 ${entry.name}`, title: entry.name }),
+                    el("button", { type: "button", class: "button button-quiet button-xs", text: "引用", onClick: () => referenceFile(entry.path) }),
                   ]))),
             previewBox,
-          );
+          ].filter(Boolean));
         } catch (err) {
-          container.replaceChildren(el("p", { class: "portal-muted", text: `加载文件失败：${err.message}` }));
+          if (isCurrentDrawer()) container.replaceChildren(el("p", { class: "portal-muted", text: `加载文件失败：${err.message}` }));
         }
       };
       loadDir(activeSession.directory || "");
@@ -1071,8 +1199,11 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
         nextNodes.push(buildMessageNode(s, msg, keepOpen));
       }
     }
-    messagesBox.replaceChildren(...nextNodes);
-    if (wasNearBottom) messagesBox.scrollTop = messagesBox.scrollHeight;
+    if (nextNodes.length !== messagesBox.children.length ||
+        nextNodes.some((node, index) => messagesBox.children[index] !== node)) {
+      messagesBox.replaceChildren(...nextNodes);
+      if (wasNearBottom) messagesBox.scrollTop = messagesBox.scrollHeight;
+    }
 
     const pendingSig = JSON.stringify((s.pending || []).map((p) => [p.id, p.kind, p.title, p.summary, p.canApprove]));
     if (pendingSig !== liveView.pendingSig) {
@@ -1095,6 +1226,9 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     if (!main || !activeSession) return;
     const s = activeSession;
     const cfg = s.capabilities?.configuration || {};
+    const previousMessages = liveView?.sessionId === s.id ? liveView.messagesBox : null;
+    const previousOffset = previousMessages && previousMessages.scrollHeight - previousMessages.scrollTop - previousMessages.clientHeight >= 48
+      ? previousMessages.scrollTop : null;
     const messagesBox = el("div", { class: "workspace-ai-messages" });
     for (const msg of s.messages || []) {
       messagesBox.append(buildMessageNode(s, msg, false));
@@ -1105,7 +1239,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     const pendingSig = JSON.stringify((s.pending || []).map((p) => [p.id, p.kind, p.title, p.summary, p.canApprove]));
 
     // Live configuration bar (Model / Effort / Permission Mode)
-    const configBar = el("div", { class: "workspace-ai-toolbar" });
+    const configBar = document.createDocumentFragment();
     const renderGen = selectGeneration;
     const modelCacheKey = `${s.agentId}\0${s.id}`;
     if (cfg.modelListing && s.canControl && s.state === "idle") {
@@ -1124,6 +1258,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
       }));
       if (models.length) {
         const modelSel = el("select", {
+          "aria-label": "切换模型",
           async onChange(e) {
             const chosen = models.find((m) => `${m.providerId || ""}\0${m.modelId}` === e.target.value);
             if (!chosen) return;
@@ -1144,6 +1279,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     }
     if (cfg.permissionSwitch && (cfg.permissionModes || []).length > 1 && s.canControl && s.state === "idle") {
       const permSel = el("select", {
+        "aria-label": "切换权限模式",
         async onChange(e) {
           const nextMode = e.target.value;
           const opt = cfg.permissionModes.find((m) => m.id === nextMode);
@@ -1164,6 +1300,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     }
     if (cfg.reasoningSwitch && (s.reasoning?.options || []).length > 0 && s.canControl && s.state === "idle") {
       const effSel = el("select", {
+        "aria-label": "切换推理档位",
         async onChange(e) {
           const res = await client.configure(s.id, s.controlVersion, s.settingsVersion, {
             modelId: s.modelId || "", providerId: s.providerId || "", permissionMode: s.permissionMode, reasoningEffort: e.target.value,
@@ -1174,6 +1311,33 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
         },
       }, s.reasoning.options.map((o) => el("option", { value: o.value, selected: o.value === s.reasoningEffort, text: `推理：${o.value}` })));
       configBar.append(effSel);
+    }
+
+    // Only replace the drawer contents. Late responses stay in the detached view.
+    const drawer = el("aside", { class: "workspace-ai-drawer", "aria-label": "会话辅助面板" });
+    const drawerButtons = new Map();
+    function drawerToggle(tab, openText, closeText) {
+      const button = el("button", {
+        type: "button", class: "button button-quiet",
+        onClick() {
+          if (!isCurrentSession(s.id, renderGen)) return;
+          rightDrawerTab = rightDrawerTab === tab ? "" : tab;
+          updateDrawer();
+        },
+      });
+      drawerButtons.set(tab, { button, openText, closeText });
+      return button;
+    }
+    function updateDrawer() {
+      drawer.hidden = !rightDrawerTab;
+      for (const [tab, { button, openText, closeText }] of drawerButtons) {
+        button.setAttribute("aria-expanded", String(rightDrawerTab === tab));
+        button.textContent = rightDrawerTab === tab ? closeText : openText;
+      }
+      const content = el("div");
+      drawer.replaceChildren(content);
+      drawer.scrollTop = 0;
+      if (rightDrawerTab) renderDrawerContent(content);
     }
 
     // Session actions
@@ -1215,16 +1379,10 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
           else if (res.session) { await refreshCatalog(); if (isCurrentSession(s.id, renderGen)) await selectSession(res.session.id); }
         },
       }) : null,
-      el("button", {
-        type: "button", class: "button button-quiet", text: rightDrawerTab === "files" ? "收起文件" : "文件与 Diff",
-        onClick() { rightDrawerTab = rightDrawerTab === "files" ? "" : "files"; renderConversationOnly(); },
-      }),
-      el("button", {
-        type: "button", class: "button button-quiet", text: rightDrawerTab === "features" ? "收起能力" : "能力/MCP/Skills",
-        onClick() { rightDrawerTab = rightDrawerTab === "features" ? "" : "features"; renderConversationOnly(); },
-      }),
+      drawerToggle("files", "文件与 Diff", "收起文件"),
+      drawerToggle("features", "能力/MCP/Skills", "收起能力"),
       (s.state === "idle" || s.state === "running") && s.canControl ? el("button", {
-        type: "button", class: "button button-quiet", text: "结束会话",
+        type: "button", class: "button button-danger", text: "结束会话",
         async onClick() {
           if (!window.confirm("确认结束电脑上的此 AI 会话进程？")) return;
           const res = await client.end(s.id, s.controlVersion, { requestSignal: signal });
@@ -1255,7 +1413,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
         if (sendingSessionId === s.id) sendingSessionId = "";
         if (!isCurrentSession(s.id, renderGen)) return;
         if (res.error) { setStatus(`发送失败（${res.error}）。`); input.disabled = false; if (liveView?.sendBtn) liveView.sendBtn.disabled = false; return; }
-        input.value = "";
+        input.value = draftText = "";
         pendingAttachments = [];
         pendingFileRefs = [];
         if (res.session) applySessionUpdate(s.id, renderGen, res.session);
@@ -1277,6 +1435,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
       async onChange(e) {
         const file = e.target.files?.[0];
         if (!file) return;
+        e.target.value = "";
         setStatus(`正在加密上传附件 ${file.name}…`);
         try {
           const uploadSignal = syncAbort ? AbortSignal.any([signal, syncAbort.signal]) : signal;
@@ -1288,7 +1447,7 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
           if (!isCurrentSession(s.id, renderGen) || uploadSignal.aborted) return;
           pendingAttachments.push(uploaded);
           setStatus(`附件 ${uploaded.name} 已上传，等待随消息发送。`);
-          renderConversationOnly();
+          updateChips();
         } catch (err) {
           if (!isCurrentSession(s.id, renderGen)) return;
           setStatus(err.message || "上传附件失败。");
@@ -1296,8 +1455,8 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
       },
     });
 
-    const drawer = el("div", { class: "workspace-ai-drawer" });
-    renderDrawerContent(drawer);
+    updateDrawer();
+    const chips = el("div", { class: "workspace-ai-chips" });
 
     const headerSummary = `${workspaceAiAgentName(s.agentId, s.agentName)} · ${sessionStateLabels[s.state] || s.state}${s.modelId ? ` · ${s.modelId}` : ""}${s.permissionMode ? ` · ${s.permissionMode}` : ""}`;
     const headerTitle = el("strong", { text: s.title || s.directory || s.id.slice(0, 8) });
@@ -1312,27 +1471,21 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     input.addEventListener("input", () => { draftText = input.value; });
     const attachBtn = el("button", { type: "button", class: "button button-quiet", text: "添加附件", onClick: () => fileInput.click() });
     attachBtn.hidden = !(s.capabilities?.attachments && s.canControl && s.state === "idle" && !isSending);
-    const sendBtn = el("button", { type: "button", class: "button button-primary", text: "发送", disabled: !s.canControl || s.state !== "idle" || isSending, onClick: () => { draftText = ""; sendPrompt(); } });
-    liveView = { sessionId: s.id, headerTitle, headerSub, planBox, messagesBox, pendingBox, pendingSig, input, sendBtn, attachBtn };
+    const sendBtn = el("button", { type: "button", class: "button button-primary", text: "发送", disabled: !s.canControl || s.state !== "idle" || isSending, onClick: sendPrompt });
+    liveView = { sessionId: s.id, headerTitle, headerSub, planBox, messagesBox, pendingBox, pendingSig, input, sendBtn, attachBtn, chips, drawer };
+    updateChips();
 
-    main.replaceChildren(
-      el("div", { class: "workspace-ai-conv-header" }, [headerTitle, headerSub]),
-      actionBar,
-      configBar,
-      planBox,
-      rightDrawerTab ? drawer : null,
-      messagesBox,
-      pendingBox,
-      (pendingAttachments.length || pendingFileRefs.length) ? el("div", { class: "workspace-ai-chips" }, [
-        ...pendingAttachments.map((a) => el("span", { class: "portal-state", text: `📎 ${a.name}` })),
-        ...pendingFileRefs.map((p) => el("span", { class: "portal-state", text: `📄 ${p}` })),
-      ]) : null,
-      el("div", { class: "workspace-ai-composer" }, [
-        input,
-        el("div", { class: "workspace-ai-row" }, [attachBtn, fileInput, sendBtn]),
-      ]),
-    );
-    messagesBox.scrollTop = messagesBox.scrollHeight;
+    const heading = summary || el("div", { class: "workspace-ai-conv-header" });
+    heading.replaceChildren(headerTitle, headerSub);
+    const composer = el("div", { class: "workspace-ai-composer" }, [
+      input,
+      el("div", { class: "workspace-ai-row" }, [attachBtn, fileInput, sendBtn]),
+    ]);
+    const thread = el("div", { class: "workspace-ai-thread" }, [messagesBox, pendingBox, chips, composer]);
+    actionBar.append(configBar);
+    main.replaceChildren(actionBar, planBox, el("div", { class: "workspace-ai-body" }, [thread, drawer]));
+    if (!summary) main.prepend(heading);
+    messagesBox.scrollTop = previousOffset ?? messagesBox.scrollHeight;
   }
 
   function render() {
@@ -1369,7 +1522,9 @@ export function mountWorkspaceAiView(root, { statusEl, titleEl, device, csrf, pc
     if (activeSession) {
       renderConversationOnly();
     } else {
-      main.replaceChildren(el("div", { class: "portal-empty-state", text: "选择左侧 AI 会话，或点击「新建 AI 会话」/「历史」开始端到端加密对话。" }));
+      summary?.replaceChildren(titleEl);
+      toggleSessions?.(true);
+      main.replaceChildren(el("div", { class: "portal-empty-state", text: "从会话列表中选择已有会话，或点击「新建 AI 会话」或「历史」开始端到端加密对话。" }));
     }
   }
 

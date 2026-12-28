@@ -15,15 +15,18 @@ const closeAllTabsButton = document.querySelector("[data-workspace-close-all-tab
 const panelsRoot = document.querySelector("#workspace-panels");
 const overviewPanel = document.querySelector('[data-tab-panel="overview"]');
 
+const form = document.querySelector("#workspace-device");
 const terminalEnabled = shell?.dataset.terminalEnabled === "true";
 const drawerStorageKey = "termlink.workspace.drawer";
-const narrowMedia = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
+const narrowMedia = window.matchMedia?.("(max-width: 960px)");
+const compactAiMedia = window.matchMedia?.("(max-width: 1279px)");
 
 function setDrawerOpen(open, persist = true) {
   if (!shell) return;
   const value = Boolean(open);
   shell.dataset.drawerOpen = value ? "true" : "false";
   drawerToggle?.setAttribute("aria-expanded", value ? "true" : "false");
+  if (drawer) drawer.inert = !value;
   if (drawerBackdrop) {
     drawerBackdrop.hidden = !(value && narrowMedia?.matches);
   }
@@ -32,8 +35,8 @@ function setDrawerOpen(open, persist = true) {
   }
 }
 
-if (shell) {
-  let initialOpen = !(narrowMedia?.matches);
+function restoreDrawer() {
+  let initialOpen = !narrowMedia?.matches;
   if (!narrowMedia?.matches) {
     try {
       const saved = sessionStorage.getItem(drawerStorageKey);
@@ -41,25 +44,30 @@ if (shell) {
       if (saved === "1") initialOpen = true;
     } catch { /* ignore */ }
   }
-  setDrawerOpen(initialOpen, false);
+  const compactAi = compactAiMedia?.matches && shell.dataset.activeKind === "ai";
+  setDrawerOpen(initialOpen && !compactAi, false);
+}
+
+if (shell) {
+  restoreDrawer();
   drawerToggle?.addEventListener("click", () => {
     setDrawerOpen(shell.dataset.drawerOpen !== "true", true);
   });
   drawerBackdrop?.addEventListener("click", () => setDrawerOpen(false, false));
-  narrowMedia?.addEventListener("change", (ev) => {
-    if (ev.matches) {
-      setDrawerOpen(false, false);
-    } else {
-      let savedOpen = true;
-      try { savedOpen = sessionStorage.getItem(drawerStorageKey) !== "0"; } catch { /* ignore */ }
-      setDrawerOpen(savedOpen, false);
-    }
+  narrowMedia?.addEventListener("change", restoreDrawer);
+  compactAiMedia?.addEventListener("change", () => {
+    if (shell.dataset.activeKind === "ai") restoreDrawer();
   });
+  if (!form) {
+    overviewNavButton?.addEventListener("click", () => {
+      if (narrowMedia?.matches) setDrawerOpen(false, false);
+    });
+  }
 }
 
-const form = document.querySelector("#workspace-device");
 if (form) {
   const status = document.querySelector("#workspace-device-status");
+  const deviceCard = form.closest(".workspace-device-card");
   const button = form.querySelector("button[type=submit]");
   const csrf = form.elements.namedItem("csrf").value;
   const account = form.dataset.account;
@@ -79,6 +87,16 @@ if (form) {
   const aiButtons = document.querySelectorAll("[data-workspace-ai]");
 
   const tabStore = createWorkspaceTabStore({ maxTabs: 12 });
+  for (const link of document.querySelectorAll("[data-workspace-refresh]")) {
+    link.addEventListener("click", (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const count = tabStore.closableCount();
+      if (count > 0 && !window.confirm(`刷新将关闭当前的 ${count} 个会话标签并断开连接。要继续吗？`)) {
+        event.preventDefault();
+      }
+    });
+  }
+
   /** @type {Map<string, { panel: HTMLElement, destroy: () => void, focus?: () => void }>} */
   const mountedTabs = new Map();
   /** @type {Map<string, { controller?: AbortController, sessions: Array<any>, loaded: boolean }>} */
@@ -91,6 +109,7 @@ if (form) {
   }
 
   function show(message, canRegister = false, pillText = "") {
+    deviceCard.classList.remove("is-trusted");
     status.textContent = message;
     button.disabled = !canRegister;
     setRelayActionsEnabled(false);
@@ -120,6 +139,11 @@ if (form) {
     if (!tabBar || !panelsRoot) return;
     const tabs = tabStore.list();
     const activeId = tabStore.activeId();
+    const kind = tabStore.active().kind;
+    const switchingTab = tabBar.dataset.activeTab !== activeId;
+    const previousKind = shell.dataset.activeKind;
+    shell.dataset.activeKind = kind;
+    if (switchingTab && compactAiMedia?.matches && (kind === "ai" || previousKind === "ai")) restoreDrawer();
     const frag = document.createDocumentFragment();
     for (const tab of tabs) {
       const isActive = tab.id === activeId;
@@ -197,6 +221,10 @@ if (form) {
       tabCountBadge.textContent = `${openCount} 个活动标签`;
     }
     if (closeAllTabsButton) closeAllTabsButton.hidden = openCount === 0;
+    if (switchingTab) {
+      tabBar.dataset.activeTab = activeId;
+      tabBar.querySelector(".workspace-tab-item.is-active")?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
   }
 
   function activateTab(id) {
@@ -206,7 +234,8 @@ if (form) {
     if (mounted?.focus) {
       requestAnimationFrame(() => mounted.focus());
     }
-    if (narrowMedia?.matches && id !== WORKSPACE_OVERVIEW_TAB_ID) {
+    if ((narrowMedia?.matches && id !== WORKSPACE_OVERVIEW_TAB_ID) ||
+        (compactAiMedia?.matches && tabStore.active().kind === "ai")) {
       setDrawerOpen(false, false);
     }
   }
@@ -263,8 +292,8 @@ if (form) {
   const terminalLabels = {
     connecting: "正在连接终端…",
     restoring: "正在恢复终端画面…",
-    live: "已连接，正在实时查看。点击“获取控制权”可输入命令。",
-    controlling: "已获取终端控制权，可直接在终端区域输入或使用快捷按键。",
+    live: "已连接 · 只读",
+    controlling: "已获取控制权",
     ended: "主机已结束会话，画面仍可查看。",
     interrupted: "主机会话已中断，画面仍可查看。",
     archived: "正在查看主机保存的最后画面。",
@@ -327,6 +356,7 @@ if (form) {
     header.className = "workspace-terminal-header";
     const titleEl = document.createElement("h2");
     titleEl.textContent = `终端 · ${computerName} · ${label}`;
+    titleEl.title = titleEl.textContent;
     const controlButton = document.createElement("button");
     controlButton.type = "button";
     controlButton.className = "button button-primary";
@@ -334,7 +364,7 @@ if (form) {
     controlButton.hidden = true;
     const terminateButton = document.createElement("button");
     terminateButton.type = "button";
-    terminateButton.className = "button button-quiet";
+    terminateButton.className = "button button-danger";
     terminateButton.textContent = "结束会话";
     terminateButton.hidden = true;
     const closeButton = document.createElement("button");
@@ -342,7 +372,8 @@ if (form) {
     closeButton.className = "button button-quiet";
     closeButton.textContent = "关闭标签";
     closeButton.addEventListener("click", () => closeTab(tabID));
-    header.append(titleEl, controlButton, terminateButton, closeButton);
+    const actions = document.createElement("div");
+    actions.className = "workspace-terminal-actions";
 
     const terminalStatus = document.createElement("p");
     terminalStatus.className = "workspace-terminal-status";
@@ -356,7 +387,7 @@ if (form) {
     for (const [key, text, disabled] of [["older", "上一屏", false], ["newer", "下一屏", true], ["live", "返回实时", true]]) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "button button-quiet";
+      btn.className = "button button-quiet button-xs";
       btn.textContent = text;
       btn.disabled = disabled;
       historyButtons[key] = btn;
@@ -385,15 +416,18 @@ if (form) {
     ]) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "button button-quiet";
+      btn.className = "button button-quiet button-xs";
       btn.dataset.terminalKey = key;
       btn.textContent = text;
-      if (aria) btn.setAttribute("aria-label", aria);
+      if (aria) {
+        btn.setAttribute("aria-label", aria);
+        btn.classList.add("workspace-terminal-arrow");
+      }
       keysBar.append(btn);
     }
     const resizeButton = document.createElement("button");
     resizeButton.type = "button";
-    resizeButton.className = "button button-quiet";
+    resizeButton.className = "button button-quiet button-xs";
     resizeButton.textContent = "同步尺寸";
     keysBar.append(resizeButton);
 
@@ -407,23 +441,22 @@ if (form) {
     inputField.spellcheck = false;
     const sendBtn = document.createElement("button");
     sendBtn.type = "submit";
-    sendBtn.className = "button button-quiet";
+    sendBtn.className = "button button-primary";
     sendBtn.textContent = "发送";
     inputForm.append(inputField, sendBtn);
     keysBar.append(inputForm);
 
-    const actionsFooter = document.createElement("footer");
-    actionsFooter.className = "workspace-terminal-actions";
-    actionsFooter.hidden = true;
     const copyButton = document.createElement("button");
     copyButton.type = "button";
     copyButton.className = "button button-quiet";
-    copyButton.textContent = "复制当前画面";
+    copyButton.hidden = true;
+    copyButton.textContent = "复制画面";
+    copyButton.title = "复制当前画面";
     const copyStatus = document.createElement("span");
     copyStatus.setAttribute("role", "status");
-    actionsFooter.append(copyButton, copyStatus);
-
-    panel.append(header, terminalStatus, historyBar, terminalViewport, keysBar, actionsFooter);
+    actions.append(controlButton, copyButton, terminateButton, closeButton);
+    header.append(titleEl, terminalStatus, actions, copyStatus);
+    panel.append(header, historyBar, terminalViewport, keysBar);
 
     const controller = new AbortController();
     const { signal } = controller;
@@ -442,6 +475,7 @@ if (form) {
     let isComposing = false;
     let lastSyncedCols = 0;
     let lastSyncedRows = 0;
+    let copyTimer;
     let autoResizeTimer = null;
     let resizeObserver = null;
 
@@ -463,7 +497,6 @@ if (form) {
       controlButton.textContent = hasLease ? "释放控制权" : "获取控制权";
       terminateButton.hidden = !canControl;
       keysBar.hidden = !(canControl && hasLease);
-      titleEl.textContent = `${hasLease ? "终端（已控制）" : "终端"} · ${computerName} · ${label}`;
     }
 
     let controlGeneration = 0;
@@ -593,7 +626,7 @@ if (form) {
           if (isActiveMounted() && pendingFrame) {
             renderTerminal(pendingFrame);
             visibleFrame = pendingFrame;
-            actionsFooter.hidden = !navigator.clipboard?.writeText;
+            copyButton.hidden = !navigator.clipboard?.writeText;
           }
           pendingFrame = undefined;
         });
@@ -748,7 +781,11 @@ if (form) {
       } catch {
         notice = "剪贴板不可用，可直接选中并复制文字。";
       }
-      if (isActiveMounted()) copyStatus.textContent = notice;
+      if (isActiveMounted()) {
+        copyStatus.textContent = notice;
+        clearTimeout(copyTimer);
+        copyTimer = setTimeout(() => { copyStatus.textContent = ""; }, 3000);
+      }
     });
     historyButtons.older.addEventListener("click", () => pageHistory(1));
     historyButtons.newer.addEventListener("click", () => pageHistory(-1));
@@ -822,6 +859,7 @@ if (form) {
       destroy() {
         controlGeneration += 1;
         clearTimeout(autoResizeTimer);
+        clearTimeout(copyTimer);
         resizeObserver?.disconnect();
         cancelAnimationFrame(frameCallback);
         releaseLeaseNow().catch(() => {});
@@ -885,7 +923,7 @@ if (form) {
       panel.dataset.tabPanel = tabID;
 
       const header = document.createElement("header");
-      header.className = "workspace-terminal-header";
+      header.className = "workspace-ai-header";
       const titleEl = document.createElement("h2");
       titleEl.textContent = `AI 工作区 · ${computerName}`;
       const closeButton = document.createElement("button");
@@ -893,7 +931,11 @@ if (form) {
       closeButton.className = "button button-quiet";
       closeButton.textContent = "关闭标签";
       closeButton.addEventListener("click", () => closeTab(tabID));
-      header.append(titleEl, closeButton);
+      const sessionsButton = document.createElement("button");
+      sessionsButton.type = "button";
+      sessionsButton.className = "button button-quiet workspace-ai-sessions-toggle";
+      sessionsButton.textContent = "会话";
+      sessionsButton.setAttribute("aria-controls", `sessions-${tabID}`);
 
       const statusEl = document.createElement("p");
       statusEl.className = "workspace-terminal-status";
@@ -901,8 +943,20 @@ if (form) {
       statusEl.textContent = "正在加载 AI 工作区模块…";
 
       const root = document.createElement("div");
+      root.id = `sessions-${tabID}`;
       root.className = "workspace-ai-root";
-      panel.append(header, statusEl, root);
+      const summary = document.createElement("div");
+      summary.className = "workspace-ai-conv-header";
+      summary.append(titleEl);
+      header.append(sessionsButton, summary, statusEl, closeButton);
+      panel.append(header, root);
+      const toggleSessions = (open) => {
+        root.dataset.sessionsOpen = String(open);
+        sessionsButton.textContent = open ? "收起列表" : "会话列表";
+        sessionsButton.setAttribute("aria-expanded", String(open));
+      };
+      toggleSessions(true);
+      sessionsButton.addEventListener("click", () => toggleSessions(root.dataset.sessionsOpen !== "true"));
 
       let destroyed = false;
       let aiView = null;
@@ -918,11 +972,13 @@ if (form) {
       panelsRoot.append(panel);
       activateTab(tabID);
 
-      const { mountWorkspaceAiView } = await import("./workspace-ai.mjs?v=3");
+      const { mountWorkspaceAiView } = await import("./workspace-ai.mjs?v=4");
       if (destroyed) return;
       aiView = mountWorkspaceAiView(root, {
         statusEl,
         titleEl,
+        summary,
+        toggleSessions,
         device,
         csrf,
         pcID,
@@ -1103,8 +1159,10 @@ if (form) {
     item.addEventListener("click", async () => {
       if (!device || item.disabled) return;
       setDrawerOpen(true, !narrowMedia?.matches);
+      const card = findDrawerHostCard(item.dataset.workspaceCatalog);
+      card?.querySelector("[data-drawer-host-sessions]")?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
       await loadDrawerHostSessions(item.dataset.workspaceCatalog, item.dataset.computer || "");
-      findDrawerHostCard(item.dataset.workspaceCatalog)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     });
   }
 
@@ -1125,7 +1183,8 @@ if (form) {
     const state = await request(path, await workspaceProof(device, "POST", path));
     switch (state) {
       case "TRUSTED":
-        show("此浏览器已登记。可在个人中心查看或撤销授权。", false, "浏览器已授权");
+        show("此浏览器已授权", false, "浏览器已授权");
+        deviceCard.classList.add("is-trusted");
         setRelayActionsEnabled(true);
         break;
       case "UNREGISTERED": show("当前账号没有此浏览器的登记记录。", true, "待登记浏览器"); break;

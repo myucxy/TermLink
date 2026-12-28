@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   createWorkspaceAiClient,
   mergeWorkspaceAiSession,
+  mountWorkspaceAiView,
   parseAiRichBlocks,
   workspaceAiAgentName,
   workspaceAiAgents,
@@ -90,7 +91,7 @@ test("merges incremental AI session changes in order and resets on stream change
   assert.deepEqual(reset.messages.map((m) => m.id), ["m9"]);
 });
 
-test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_RESPONSE (93)", async (t) => {
+function installAiFixture(t, responses = {}) {
   let closed = 0;
   t.mock.method(globalThis, "fetch", async (path) => {
     if (path === `/app/pcs/${pcID}/catalog-host`) {
@@ -130,7 +131,9 @@ test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_
       const decoded = decodeAiResponse(plain);
       const payload = JSON.parse(decoded.json);
       let replyObj;
-      if (payload.action === "catalog") {
+      if (Object.hasOwn(responses, payload.action)) {
+        replyObj = await responses[payload.action](payload);
+      } else if (payload.action === "catalog") {
         replyObj = {
           hostId: "host-1",
           agents: workspaceAiAgents.map((a) => ({ id: a.id, name: a.name, status: "available" })),
@@ -176,6 +179,11 @@ test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_
   Object.defineProperty(globalThis, "WebSocket", { value: FakeAiSocket, configurable: true });
   t.after(() => Object.defineProperty(globalThis, "WebSocket", originalWebSocket));
 
+  return () => closed;
+}
+
+test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_RESPONSE (93)", async (t) => {
+  const closedCount = installAiFixture(t);
   const client = await createWorkspaceAiClient(browser, "fixture-csrf", pcID);
   const [cat, mods] = await Promise.all([client.catalog(), client.models("zcode")]);
   assert.equal(cat.agents.length, 12);
@@ -200,5 +208,125 @@ test("createWorkspaceAiClient multiplexes E2EE AI_AGENT_REQUEST (92) / AI_AGENT_
   const hist = await client.nativeHistory("zcode", "30");
   assert.deepEqual(hist.nativeHistory.sessions, []);
   client.close();
-  assert.equal(closed, 1);
+  assert.equal(closedCount(), 1);
+});
+
+// Node runs this suite before the browser dependencies are installed. Keep a
+// small element tree so the actual view handlers, parentage and identity run.
+class Element {
+  constructor(tag) { this.tagName = tag.toUpperCase(); }
+  className = "";
+  dataset = {};
+  children = [];
+  listeners = new Map();
+  setAttribute(name, value) { this[name] = value; }
+  addEventListener(type, listener) { this.listeners.set(type, listener); }
+  trigger(type, fields = {}) { return this.listeners.get(type)({ target: Object.assign(this, fields) }); }
+  append(...items) {
+    for (const child of items) {
+      if (child.tagName === "FRAGMENT") this.append(...child.children);
+      else {
+        this.children.push(child);
+        child.parent = this;
+      }
+    }
+  }
+  replaceChildren(...items) {
+    for (const child of this.children) child.parent = null;
+    this.children = [];
+    this.append(...items);
+  }
+  get isConnected() { return this.tagName === "ROOT" || Boolean(this.parent?.isConnected); }
+  find(predicate) {
+    if (predicate(this)) return this;
+    for (const child of this.children) {
+      const match = child.find(predicate);
+      if (match) return match;
+    }
+  }
+  querySelector(selector) { return this.find((node) => node.className.split(" ").includes(selector.slice(1))); }
+  button(text) { return this.find((node) => node.tagName === "BUTTON" && node.textContent === text); }
+}
+
+test("AI drawer, references and uploads preserve the reading position, draft and expanded tools", async (t) => {
+  const agent = { id: "codex", strategy: "native", status: "available", configuration: { modelListing: true } };
+  const session = {
+    id: "s1", agentId: agent.id, canControl: true, state: "idle", capabilities: { attachments: true },
+    messages: [
+      { id: "m1", role: "user", text: "查看示例" },
+      { id: "m2", role: "tool", text: "工具详情" },
+      { id: "m3", role: "assistant", text: "```js\nconst a = 1;\n```" },
+    ],
+  };
+  const delayed = Promise.withResolvers();
+  let featuresCalls = 0;
+  installAiFixture(t, {
+    catalog: () => ({ agents: [agent], sessions: [session, { ...session, id: "s2", title: "另一个会话" }] }),
+    poll: ({ sessionId }) => ({ session: { ...session, id: sessionId } }),
+    "agent.features": () => ++featuresCalls === 1 ? delayed.promise : ({
+      agentFeatures: { features: [{ label: "MCP", status: "requires_auth", detail: "需要登录" }] },
+    }),
+    artifacts: () => ({ artifacts: { items: [{ path: "src/main.js" }] } }),
+    files: () => ({ directories: { entries: [] } }),
+    models: () => ({ models: [{ modelId: "model-1", name: "Model 1", reasoning: { options: [{ value: "high" }] } }] }),
+  });
+  globalThis.document = {
+    createElement: (tag) => new Element(tag),
+    createDocumentFragment: () => new Element("fragment"),
+    createTextNode: (text) => Object.assign(new Element("text"), { textContent: text }),
+  };
+  const root = new Element("root");
+  const summary = new Element("header");
+  const view = mountWorkspaceAiView(root, { device: browser, csrf: "fixture-csrf", pcID, summary, titleEl: new Element("h2") });
+  t.after(() => { view.destroy(); delete globalThis.document; });
+  await view.ready;
+  await root.querySelector(".workspace-ai-session-item").trigger("click");
+  const messages = root.querySelector(".workspace-ai-messages");
+  const tool = messages.querySelector(".msg-tool");
+  const input = root.find((node) => node.tagName === "TEXTAREA");
+  messages.scrollTop = 218;
+  tool.open = true;
+  input.trigger("input", { value: "未发送草稿" });
+  assert.ok(messages.querySelector(".msg-user"));
+  assert.ok(messages.querySelector(".msg-assistant"));
+  assert.match(messages.button("复制").className, /button-xs/);
+
+  const features = root.button("能力/MCP/Skills");
+  features.trigger("click");
+  await t.waitFor(() => assert.equal(featuresCalls, 1));
+  root.button("文件与 Diff").trigger("click");
+  await t.waitFor(() => assert.ok(root.button("引用")));
+  delayed.resolve({ agentFeatures: { features: [{ label: "过时结果", status: "available" }] } });
+  const reference = root.button("引用");
+  reference.trigger("click");
+  reference.trigger("click");
+  const chips = root.querySelector(".workspace-ai-chips");
+  assert.equal(chips.children.length, 1);
+  await root.find((node) => node.type === "file").trigger("change", {
+    files: [{ name: "notes.txt", size: 1, arrayBuffer: async () => Uint8Array.of(42).buffer }],
+  });
+  assert.equal(chips.children.length, 2);
+  assert.equal(root.button("引用"), reference);
+  features.trigger("click");
+  await t.waitFor(() => assert.ok(root.querySelector(".state-WARNING")));
+  assert.equal(root.querySelector(".state-WARNING").textContent, "待授权");
+  assert.equal(features["aria-expanded"], "true");
+  features.trigger("click");
+  assert.equal(root.querySelector(".workspace-ai-drawer").hidden, true);
+  assert.equal(root.querySelector(".workspace-ai-messages"), messages);
+  assert.equal(messages.scrollTop, 218);
+  assert.equal(messages.querySelector(".msg-tool").open, true);
+  assert.equal(input.isConnected, true);
+  assert.equal(input.value, "未发送草稿");
+
+  root.button("新建 AI 会话").trigger("click");
+  await root.button("加载模型列表").trigger("click");
+  const option = root.find((node) => node.textContent === "Model 1");
+  option.parent.trigger("change", { selectedIndex: 1, value: "0" });
+  assert.ok(root.find((node) => node.tagName === "OPTION" && node.value === "high"));
+  root.button("返回").trigger("click");
+  assert.equal(root.find((node) => node.tagName === "TEXTAREA").value, "未发送草稿");
+  await root.find((node) => node.textContent === "另一个会话").parent.trigger("click");
+  assert.equal(root.find((node) => node.tagName === "TEXTAREA").value, "");
+  assert.equal(root.querySelector(".workspace-ai-chips").children.length, 0);
 });
