@@ -44,20 +44,25 @@ public static class PosixAiAgentDiscoveryValidation
     {
         var agents = await new PosixAiAgentDiscovery(_ => null,
             desktopApplicationExists: _ => false).DiscoverAsync(CancellationToken.None);
-        Require(agents.Select(agent => agent.Id).SequenceEqual(["codex", "claude", "opencode", "grok", "zcode"]),
-            "AI discovery must preserve five existing brands in stable order.");
+        Require(agents.Select(agent => agent.Id).SequenceEqual(
+            ["codex", "claude", "opencode", "grok", "zcode", "agy", "gemini", "copilot", "qwen", "kimi", "cursor", "kiro"]),
+            "AI discovery must preserve all twelve official brands in stable order.");
         Require(agents.All(agent => agent.Status == "missing" && agent.Path == "" && agent.DetectionCode == "AI_CLI_MISSING" && agent.ProtocolStatus == "not_checked"),
             "Missing CLIs were advertised as ready.");
         RequireLocalOnly(agents);
         cases++;
 
         var desktop = await new PosixAiAgentDiscovery(_ => null,
-            desktopApplicationExists: path => path == "/Applications/Claude.app" || path == "/Applications/ZCode.app")
+            desktopApplicationExists: path => path is "/Applications/Claude.app" or "/Applications/ZCode.app" or "/Applications/Antigravity.app" or "/Applications/Cursor.app" or "/Applications/Kiro.app")
             .DiscoverAsync(CancellationToken.None);
         Require(Agent(desktop, "claude") is { Status: "desktop_only", Path: "/Applications/Claude.app", ProtocolStatus: "not_checked" },
             "Desktop installation without public CLI was not reported separately.");
-        Require(Agent(desktop, "zcode").Status == "desktop_only" && Agent(desktop, "codex").Status == "missing",
-            "ZCode desktop fallback was missing or changed an unrelated CLI.");
+        Require(Agent(desktop, "zcode").Status == "desktop_only" &&
+            Agent(desktop, "agy").Status == "desktop_only" &&
+            Agent(desktop, "cursor").Status == "desktop_only" &&
+            Agent(desktop, "kiro").Status == "desktop_only" &&
+            Agent(desktop, "codex").Status == "missing",
+            "Desktop fallback was missing or changed an unrelated CLI.");
         RequireLocalOnly(desktop);
         cases++;
     }
@@ -71,31 +76,48 @@ public static class PosixAiAgentDiscoveryValidation
         var grok = await ScriptAsync(root, "grok", "[ \"$GROK_DISABLE_AUTOUPDATER\" = 1 ] || exit 8\n" +
             ProbeScript("Grok Build 0.2.1 (Node.js v22.4.0)", "Use stdio transport", "agent --help"));
         var zcode = await ScriptAsync(root, "zcode", ProbeScript("0.17.0", "app-server", "--help"));
+        var agy = await ScriptAsync(root, "agy", ProbeScript("Antigravity CLI 1.0.0", "Start ACP server", "acp --help"));
+        var gemini = await ScriptAsync(root, "gemini", ProbeScript("gemini-cli 0.5.0", "  --acp  run ACP transport", "--help"));
+        var copilot = await ScriptAsync(root, "copilot", ProbeScript("GitHub Copilot CLI 0.1.0", "  --acp  ACP stdio mode", "--help"));
+        var qwen = await ScriptAsync(root, "qwen", ProbeScript("qwen-code 0.4.0", "  --acp  run ACP mode", "--help"));
+        var kimi = await ScriptAsync(root, "kimi", ProbeScript("kimi-cli 1.1.0", "run acp server", "acp --help"));
+        var cursor = await ScriptAsync(root, "cursor-agent", ProbeScript("cursor-agent 2.0.0", "run acp server", "acp --help"));
+        var kiro = await ScriptAsync(root, "kiro-cli", ProbeScript("kiro-cli 1.3.0", "run acp server", "acp --help"));
         var agents = await Discovery(new()
         {
             ["codex"] = codex, ["claude"] = claude, ["node"] = node,
             ["opencode"] = opencode, ["grok"] = grok, ["zcode"] = zcode,
+            ["agy"] = agy, ["gemini"] = gemini, ["copilot"] = copilot,
+            ["qwen"] = qwen, ["kimi"] = kimi, ["cursor-agent"] = cursor, ["kiro-cli"] = kiro,
         }).DiscoverAsync(CancellationToken.None);
         Require(agents.All(agent => agent.Status == "detected" && agent.ProtocolStatus == "available" && agent.DetectionCode == "AI_PROTOCOL_AVAILABLE"),
-            "Successful version/help probes did not detect all five protocols.");
+            "Successful version/help probes did not detect all twelve protocols.");
         Require(Agent(agents, "codex").Version == "0.162.1" && Agent(agents, "claude").Version == "2.1.29" &&
-            Agent(agents, "opencode").Version == "1.2.3", "Versions on stderr or without brand prefixes were rejected.");
-        Require(agents.Select(agent => agent.Protocol).SequenceEqual(["codex", "claude", "acp", "acp", "zcode"]),
-            "Protocol names changed from existing Windows agent semantics.");
+            Agent(agents, "opencode").Version == "1.2.3" && Agent(agents, "agy").Version == "1.0.0" &&
+            Agent(agents, "copilot").Version == "0.1.0",
+            "Versions on stderr, without brand prefixes, or with official aliases were rejected.");
+        Require(agents.Select(agent => agent.Protocol).SequenceEqual(
+            ["codex", "claude", "acp", "acp", "zcode", "acp", "acp", "acp", "acp", "acp", "acp", "acp"]),
+            "Protocol names changed from official agent semantics.");
         RequireLocalOnly(agents);
-        cases += 5;
+        cases += 12;
     }
 
     private static async Task ValidateProtocolFailuresAsync(string root)
     {
         var tools = new Dictionary<string, string>();
-        foreach (var id in new[] { "codex", "claude", "opencode", "grok", "zcode" })
-            tools[id] = await ScriptAsync(root, "unsupported-" + id, ProbeScript("1.2.3", "app-serverish stream-jsonish XACP stdioish", id == "opencode" ? "acp --help" : id == "grok" ? "agent --help" : "--help"));
+        foreach (var (exe, helpArgs) in new[]
+        {
+            ("codex", "--help"), ("claude", "--help"), ("opencode", "acp --help"), ("grok", "agent --help"),
+            ("zcode", "--help"), ("agy", "acp --help"), ("gemini", "--help"), ("copilot", "--help"),
+            ("qwen", "--help"), ("kimi", "acp --help"), ("cursor-agent", "acp --help"), ("kiro-cli", "acp --help"),
+        })
+            tools[exe] = await ScriptAsync(root, "unsupported-" + exe, ProbeScript("1.2.3", "app-serverish stream-jsonish XACP --acpish stdioish", helpArgs));
         var agents = await Discovery(tools).DiscoverAsync(CancellationToken.None);
         Require(agents.All(agent => agent.Status == "detected" && agent.ProtocolStatus == "incompatible" && agent.DetectionCode == "AI_PROTOCOL_UNSUPPORTED"),
             "An unsupported help response or a protocol substring was accepted.");
         RequireLocalOnly(agents);
-        cases += 5;
+        cases += 12;
 
         var failing = await ScriptAsync(root, "help-fails", "if [ \"$*\" = --version ]; then printf '1.2.3\\n'; else printf 'app-server\\n'; exit 5; fi\n");
         var failed = Agent(await Discovery(new() { ["codex"] = failing }).DiscoverAsync(CancellationToken.None), "codex");
