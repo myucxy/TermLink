@@ -19,8 +19,8 @@ public sealed class NativeTerminalWindow : Window
     private readonly Border terminalBorder = new() { BorderThickness = new Thickness(1) };
     private readonly Border terminalInnerBorder = new() { BorderThickness = new Thickness(1) };
     private readonly TextBlock status = new() { IsVisible = false, TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly Button shellCommands = new() { Content = "命令定位", Padding = new Thickness(7, 1), FontSize = 11 };
-    private readonly Button resumeInput = new() { Content = "检查后继续输入", Padding = new Thickness(7, 1), FontSize = 11, IsVisible = false };
+    private readonly Button shellCommands = new() { Content = "命令定位", Classes = { "toolbar" } };
+    private readonly Button resumeInput = new() { Content = "检查后继续输入", Classes = { "toolbar" }, IsVisible = false };
     private readonly TextBlock signalStatus = new() { FontSize = 11, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
     private readonly NativeTerminalAlerts alerts = new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TermLink"));
     private readonly NativeTerminalClipboard terminalClipboard;
@@ -45,17 +45,16 @@ public sealed class NativeTerminalWindow : Window
             message => { status.Text = message; status.IsVisible = true; });
         Title = "TermLink · CLI"; Width = 1000; Height = 650; MinWidth = 240; MinHeight = 160;
         terminalInnerBorder.Child = surface; terminalBorder.Child = terminalInnerBorder;
-        var directory = new Button { Content = "当前目录", Width = 70, Padding = new Thickness(7, 1), FontSize = 11 };
+        var directory = new Button { Content = "当前目录", Classes = { "toolbar" } };
         directory.Click += (_, _) => Queue(NativeDisplayProtocol.ShellQuery, [0]);
-        shellCommands.Width = 70;
         shellCommands.Click += (_, _) => Queue(NativeDisplayProtocol.ShellQuery, [1]);
         resumeInput.Click += (_, _) => ResumeReliableInput();
         resumeInput.Margin = new Thickness(0, 0, 4, 0);
-        var menu = new WrapPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, MinHeight = 24 };
+        var menu = new WrapPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, LineSpacing = 4 };
         directory.Margin = new Thickness(0, 0, 4, 0);
         shellCommands.Margin = new Thickness(0, 0, 4, 0);
         menu.Children.Add(directory); menu.Children.Add(shellCommands); menu.Children.Add(resumeInput);
-        var alertMenu = new Button { Content = "提醒", Width = 46, Padding = new Thickness(7, 1), FontSize = 11 };
+        var alertMenu = new Button { Content = "提醒", Classes = { "toolbar" } };
         alertMenu.Click += (_, _) => {
             var settings = alerts.Settings();
             var notify = new CheckBox { Content = "本机终端提醒", IsChecked = settings.Alerts, FontSize = 12, MinHeight = 32 };
@@ -73,26 +72,21 @@ public sealed class NativeTerminalWindow : Window
         };
         alertMenu.Margin = new Thickness(0, 0, 4, 0);
         menu.Children.Add(alertMenu);
-        var themeMenu = new Button { Content = "主题", Width = 46, Padding = new Thickness(7, 1), FontSize = 11 };
+        var themeMenu = new Button { Content = "主题", Classes = { "toolbar" } };
         themeMenu.Margin = new Thickness(0, 0, 4, 0);
         var themeChoices = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal,
             Spacing = 4, IsVisible = false, Margin = new Thickness(0, 0, 4, 0) };
         themeMenu.Click += (_, _) => themeChoices.IsVisible = !themeChoices.IsVisible;
-        foreach (var (label, width, variant) in new (string, double, Avalonia.Styling.ThemeVariant)[] {
-            ("跟随系统", 65, Avalonia.Styling.ThemeVariant.Default),
-            ("浅色", 44, Avalonia.Styling.ThemeVariant.Light),
-            ("深色", 44, Avalonia.Styling.ThemeVariant.Dark),
+        foreach (var (label, variant) in new (string, Avalonia.Styling.ThemeVariant)[] {
+            ("跟随系统", Avalonia.Styling.ThemeVariant.Default),
+            ("浅色", Avalonia.Styling.ThemeVariant.Light),
+            ("深色", Avalonia.Styling.ThemeVariant.Dark),
         }) {
-            var choice = new Button { Content = label, Width = width, Padding = new Thickness(4, 1), FontSize = 11 };
+            var choice = new Button { Content = label, Classes = { "toolbar" } };
             choice.Click += (_, _) => { RequestedThemeVariant = variant; themeChoices.IsVisible = false; };
             themeChoices.Children.Add(choice);
         }
         menu.Children.Add(themeMenu); menu.Children.Add(themeChoices); menu.Children.Add(signalStatus);
-        SizeChanged += (_, _) => {
-            var narrow = ClientSize.Width < 420;
-            directory.Width = shellCommands.Width = narrow ? 60 : 70;
-            alertMenu.Width = themeMenu.Width = narrow ? 40 : 46;
-        };
         var panel = new DockPanel(); DockPanel.SetDock(menu, Dock.Top); panel.Children.Add(menu);
         DockPanel.SetDock(status, Dock.Top); panel.Children.Add(status); panel.Children.Add(terminalBorder); Content = panel;
         surface.TextRequested += text => { GoLive(); Queue(NativeDisplayProtocol.Text, NativeDisplayProtocol.Utf8.GetBytes(text)); };

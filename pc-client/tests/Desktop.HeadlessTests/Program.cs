@@ -4,7 +4,12 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless;
+using Avalonia.Controls.Primitives;
+using Avalonia.Styling;
+using Avalonia.VisualTree;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
+using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using TermLink.Desktop;
@@ -224,11 +229,12 @@ public static class Program
                 noticeOverlay.VerticalAlignment == Avalonia.Layout.VerticalAlignment.Bottom &&
                 Grid.GetRow(noticeOverlay) == 1 && noticeOverlay.GetValue(Panel.ZIndexProperty) > 0,
             "Notices are not rendered as a bottom-right overlay above page content.");
-        Require(devicesContentRoot.Margin.Right >= 16 &&
-                settingsContentRoot.Margin.Right >= 16 &&
-                !settingsContentScroll.AllowAutoHide &&
-                !ScrollViewer.GetAllowAutoHide(sessionList),
-            "Compact-window scrollbars can still auto-hide over edge-aligned content.");
+        Require(devicesContentRoot.Margin.Right == 0 && settingsContentRoot.Margin.Right == 0 &&
+                settingsContentScroll.AllowAutoHide && ScrollViewer.GetAllowAutoHide(sessionList) &&
+                ScrollViewer.GetVerticalScrollBarVisibility(sessionList) == ScrollBarVisibility.Auto,
+            "Content has a redundant scrollbar gutter or an always-visible scrollbar.");
+        Require(window.Width == 980 && window.Height == 680 && window.MinWidth == 820 && window.MinHeight == 600,
+            "The main window lost the compact layout or its new default size.");
 
         viewModel.Navigate("sessions");
         Dispatcher.UIThread.RunJobs();
@@ -236,6 +242,16 @@ public static class Program
                 currentPageSubtitle.Text == viewModel.SessionCountText,
             "The session page did not move its count into the shared header.");
         Require(sessionList.ItemsPanelRoot is VirtualizingStackPanel, "The session list is not virtualized.");
+        viewModel.Sessions.AiSessions.Add(new AiSessionSummary("a", "Task", "ZCode", "/tmp", "interrupted"));
+        viewModel.Sessions.AiSessions.Add(new AiSessionSummary("b", "Task", "Codex", "/tmp", "exited"));
+        viewModel.Sessions.Search = "Task";
+        Dispatcher.UIThread.RunJobs();
+        var dots = sessionList.GetVisualDescendants().OfType<Border>()
+            .Where(b => b.Classes.Contains("status-dot") && b.DataContext is AiSessionRow).ToArray();
+        Require(dots.Length == 2 && dots[0].Classes.Contains("warning") && !dots[1].Classes.Contains("warning") &&
+                dots.All(b => !b.Classes.Contains("online")), "Stopped AI sessions were marked online.");
+        viewModel.Sessions.AiSessions.Clear();
+        viewModel.Sessions.Search = "";
         viewModel.Navigate("settings");
         viewModel.SelectSettingsSection("agents");
         await DrainCommandAsync(viewModel.DetectAiAgentsCommand);
@@ -248,8 +264,11 @@ public static class Program
         Require(viewModel.Settings.AiAgents.Single().Strategy == "native", "ZCode must use the native session strategy.");
         Require(typeof(MainWindowViewModel).GetProperty("SaveZcodeRemoteCommand") == null &&
             typeof(SettingsPageViewModel).GetProperty("ZcodeRemoteUrl") == null, "Retired URL entry point remained exposed.");
+        await ValidateAgentLayoutAsync(window, viewModel, settingsContentScroll);
         viewModel.SelectSettingsSection("commands");
         Dispatcher.UIThread.RunJobs();
+        Require(!commandList.GetVisualAncestors().Contains(settingsContentScroll) && settingsContentScroll.Offset == Vector.Zero,
+            "Commands share a nested scroll container or retained the previous settings offset.");
         Require(currentPageTitle.Text == PresentationText.Settings &&
                 currentPageSubtitle.Text == PresentationText.Commands,
             "The settings page did not move its selected section into the shared header.");
@@ -657,6 +676,17 @@ public static class Program
         Require(!closeProbe.IsVisible && controlLifetime.ExitRequested,
             "Explicit control-UI exit did not allow the window to close.");
 
+        var terminal = new NativeTerminalWindow("termlink-display-" + Guid.NewGuid().ToString("N"), Environment.ProcessId);
+        try
+        {
+            // Inspect the actual toolbar without connecting to a SessionHost.
+            var toolbar = ((DockPanel)terminal.Content!).Children.OfType<WrapPanel>().Single();
+            var buttons = toolbar.GetLogicalDescendants().OfType<Button>().ToArray();
+            Require(buttons.Length >= 8 && buttons.All(b => b.Classes.Contains("toolbar") && double.IsNaN(b.Width)),
+                "Native terminal actions no longer share the compact auto-width toolbar style.");
+        }
+        finally { terminal.Close(); }
+
         VerifyHiddenStartupBehavior(snapshot);
         if (uiOnly) Console.WriteLine("SKIP single-instance activation (--ui-only, requires a named pipe).");
         else VerifySingleInstanceActivation();
@@ -691,6 +721,92 @@ public static class Program
         Console.WriteLine(
             $"Avalonia headless shell passed: cached pages, virtualized 100-session list, About/integration, commands, overlay focus and Escape, tray-window lifecycle and failure isolation, navigation P95={p95:F3} ms.");
         window.Close();
+    }
+
+    private static async Task ValidateAgentLayoutAsync(MainWindow window, MainWindowViewModel model, ScrollViewer scroll)
+    {
+        var items = RequireControl<ItemsControl>(window, "AgentCards");
+        var search = RequireControl<TextBox>(window, "AgentSearch");
+        for (var i = 1; i < 12; i++)
+            model.Settings.AiAgents.Add(new AiAgentCapability($"cli{i}", $"CLI {i}", "", "1", i % 2 == 0 ? "missing" : "runtime_blocked")
+                { Protocol = "acp", DetectionCode = "AI_RUNTIME_BLOCKED" });
+
+        foreach (var theme in new[] { ThemeVariant.Light, ThemeVariant.Dark })
+        foreach (var (width, height, columns) in new[] { (820, 600, 2), (980, 680, 2), (1440, 900, 3) })
+        {
+            window.RequestedThemeVariant = theme;
+            window.Width = width;
+            window.Height = height;
+            Dispatcher.UIThread.RunJobs();
+            var cards = items.GetVisualDescendants().OfType<Border>().Where(b => b.Classes.Contains("agent-card")).ToArray();
+            Require(items.ItemsPanelRoot is UniformGrid grid && grid.Columns == columns && cards.Length == 12 &&
+                    cards[0].Bounds.Width >= 245 && cards.All(c => Math.Abs(c.Bounds.Height - cards[0].Bounds.Height) < 1),
+                $"Agent grid failed at {width} ({theme}), width {items.Bounds.Width}, columns {(items.ItemsPanelRoot as UniformGrid)?.Columns}.");
+            var actions = cards.Take(columns).Select(c => c.GetVisualDescendants().OfType<Button>().First()).ToArray();
+            Require(actions.All(b => b.Bounds.Height == 32 && b.TranslatePoint(default, items)?.Y == actions[0].TranslatePoint(default, items)?.Y),
+                "Card actions have different heights or baselines.");
+            Require(search.Bounds.Width >= 205 && search.Bounds.Height == 38 && !items.GetVisualDescendants().OfType<Expander>().Any(),
+                $"Search or card density regressed at {width} ({search.Bounds}).");
+            var thumb = scroll.GetVisualDescendants().OfType<ScrollBar>()
+                .Single(b => b.IsVisible && b.Orientation == Avalonia.Layout.Orientation.Vertical)
+                .GetVisualDescendants().OfType<Thumb>().Single();
+            Require(thumb.Bounds.Width == 6 && (thumb.RenderTransform?.Value.M11 ?? 1) == 1 &&
+                    thumb.TranslatePoint(default, items)?.X >= items.Bounds.Width,
+                "The scrollbar thumb is hidden by the Fluent transform or overlaps the card edge.");
+            var top = search.TranslatePoint(default, window);
+            scroll.Offset = new Vector(0, 120);
+            Dispatcher.UIThread.RunJobs();
+            Require(scroll.Offset.Y > 0 && search.TranslatePoint(default, window) == top, "Agent search scrolled with the cards.");
+            scroll.Offset = Vector.Zero;
+        }
+        window.Width = 980;
+        window.Height = 680;
+        window.RequestedThemeVariant = ThemeVariant.Default;
+        Dispatcher.UIThread.RunJobs();
+        items.MaxWidth = 500;
+        Dispatcher.UIThread.RunJobs();
+        Require(items.ItemsPanelRoot is UniformGrid { Columns: 1 }, "A narrow card area must switch to one column.");
+        items.ClearValue(Control.MaxWidthProperty);
+        model.Settings.AiAgentFilter = "missing";
+        model.Settings.AiAgentSearch = "ACP";
+        Dispatcher.UIThread.RunJobs();
+        Require(items.ItemCount == 11, "Filtering by protocol and readiness returned the wrong cards.");
+        model.Settings.AiAgentFilter = "ready";
+        model.Settings.AiAgentSearch = "";
+        Dispatcher.UIThread.RunJobs();
+        Require(items.ItemCount == 1, "The ready filter did not remove missing tools.");
+        model.Settings.AiAgentFilter = "all";
+        Dispatcher.UIThread.RunJobs();
+        var details = items.GetVisualDescendants().OfType<Button>().First(b => b.Command == model.ShowAgentDetailsCommand);
+        details.Focus();
+        details.Command!.Execute(details.CommandParameter);
+        await DrainCommandAsync(model.ShowAgentDetailsCommand);
+        Require(model.BlockingOverlayVisible && RequireControl<Button>(window, "CloseAgentDetailsButton").IsFocused &&
+                RequireControl<SelectableTextBlock>(window, "AgentPathText").Text == model.Settings.AiAgents[0].Path,
+            "Agent details did not receive focus or display the selected path.");
+        var copy = RequireControl<Button>(window, "CopyAgentPathButton");
+        copy.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Dispatcher.UIThread.RunJobs();
+        Require(window.Clipboard is not null && await window.Clipboard.TryGetTextAsync() == model.SelectedAgent!.Path,
+            "Copy path did not put the unmodified executable path on the headless clipboard.");
+        PressEscape(window);
+        await DrainCommandAsync(model.CloseAgentDetailsCommand);
+        Require(!model.BlockingOverlayVisible && model.SelectedAgent == null && details.IsFocused,
+            "Agent details did not clear selection and return focus on Escape.");
+        var missing = model.Settings.AiAgents[1];
+        model.ShowAgentDetailsCommand.Execute(missing);
+        await DrainCommandAsync(model.ShowAgentDetailsCommand);
+        Require(!copy.IsEffectivelyVisible && RequireControl<Border>(window, "AgentDetailsOverlay")
+                .GetVisualDescendants().OfType<SelectableTextBlock>().Any(t => t.IsEffectivelyVisible && t.Text == missing.DetectionSummary),
+            "An absent executable showed a copy action or hid the detection warning.");
+        PressEscape(window);
+        await DrainCommandAsync(model.CloseAgentDetailsCommand);
+        scroll.Offset = new Vector(0, 180);
+        Require(scroll.Offset.Y > 0, "Settings scroll reset fixture did not overflow.");
+        model.SelectSettingsSection("general");
+        Dispatcher.UIThread.RunJobs();
+        Require(scroll.Offset == Vector.Zero, "A new settings page kept the previous scroll offset.");
+        Console.WriteLine("PASS Agent grid at 820, 980 and 1440 in both themes, sticky toolbar, filters, copy path, warnings and focus return");
     }
 
     private static void PressEscape(Window window)

@@ -131,6 +131,10 @@ internal static class MacUsabilityValidation
         await store.RefreshAsync(true);
         model.Navigate("sessions");
         Dispatcher.UIThread.RunJobs();
+        Require(window.FindControl<ComboBox>("TerminalShellPicker")?.Bounds.Height == 38 &&
+                window.FindControl<TextBox>("TerminalDirectoryInput")?.Bounds.Height == 38 &&
+                window.FindControl<Button>("CreateTerminalButton")?.Bounds.Height == 38,
+            "Shell, working directory and create action should be the same height.");
         var end = window.FindControl<ListBox>("SessionList")!.GetVisualDescendants().OfType<Button>()
             .Single(button => button.Command == model.StopSessionCommand);
         Require(Equals(end.Content, PresentationText.EndSession) && Equals(end.CommandParameter, session.SessionId),
@@ -310,6 +314,7 @@ internal static class MacUsabilityValidation
 
     private sealed class MacClient : IAgentClient
     {
+        public bool SupportsTerminalCreation => true;
         public bool FailNext { get; set; }
         public Exception? StopSessionFailure { get; set; }
         public Guid? StopSessionRequested { get; private set; }

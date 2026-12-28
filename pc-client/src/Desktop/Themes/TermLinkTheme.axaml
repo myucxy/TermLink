@@ -3,6 +3,8 @@
   <ResourceDictionary.ThemeDictionaries>
     <ResourceDictionary x:Key="Dark">
       <SolidColorBrush x:Key="TermLinkBackgroundBrush" Color="#0B0F14" />
+      <SolidColorBrush x:Key="TermLinkPrimaryContainerBrush" Color="#243459" />
+      <SolidColorBrush x:Key="TermLinkScrollThumbBrush" Color="#8093A6BF" />
       <SolidColorBrush x:Key="TermLinkSurfaceBrush" Color="#121820" />
       <SolidColorBrush x:Key="TermLinkSurfaceVariantBrush" Color="#1B2430" />
       <SolidColorBrush x:Key="TermLinkSurfaceElevatedBrush" Color="#222C39" />
@@ -22,6 +24,8 @@
     </ResourceDictionary>
     <ResourceDictionary x:Key="Light">
       <SolidColorBrush x:Key="TermLinkBackgroundBrush" Color="#F7F8FC" />
+      <SolidColorBrush x:Key="TermLinkPrimaryContainerBrush" Color="#E2E8FF" />
+      <SolidColorBrush x:Key="TermLinkScrollThumbBrush" Color="#80616C82" />
       <SolidColorBrush x:Key="TermLinkSurfaceBrush" Color="#FFFFFF" />
       <SolidColorBrush x:Key="TermLinkSurfaceVariantBrush" Color="#E6E9F2" />
       <SolidColorBrush x:Key="TermLinkSurfaceElevatedBrush" Color="#F0F2F8" />
@@ -41,6 +45,7 @@
     </ResourceDictionary>
   </ResourceDictionary.ThemeDictionaries>
 
+  <x:Double x:Key="TermLinkControlHeight">38</x:Double>
   <x:Double x:Key="TermLinkCornerRadius">8</x:Double>
   <x:Double x:Key="TermLinkContentMaxWidth">1180</x:Double>
 

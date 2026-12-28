@@ -24,19 +24,36 @@
 
   <Style Selector="Button">
     <Setter Property="CornerRadius" Value="8" />
-    <Setter Property="MinHeight" Value="38" />
-    <Setter Property="Padding" Value="14,8" />
+    <Setter Property="MinHeight" Value="{StaticResource TermLinkControlHeight}" />
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkOnSurfaceBrush}" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Padding" Value="14,6" />
     <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.compact">
+    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="Padding" Value="10,5" />
+    <Setter Property="FontSize" Value="12" />
+  </Style>
+  <Style Selector="Button.toolbar">
+    <Setter Property="MinHeight" Value="26" />
+    <Setter Property="Padding" Value="8,3" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="CornerRadius" Value="6" />
   </Style>
   <Style Selector="Button:focus-visible">
     <Setter Property="BorderBrush" Value="{DynamicResource TermLinkPrimaryBrush}" />
-    <Setter Property="BorderThickness" Value="2" />
   </Style>
   <Style Selector="Button.primary">
     <Setter Property="Background" Value="{DynamicResource TermLinkPrimaryBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkOnPrimaryBrush}" />
   </Style>
-  <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
+  <Style Selector="Button.primary:pointerover /template/ ContentPresenter, Button.primary:pressed /template/ ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource TermLinkPrimaryBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkOnPrimaryBrush}" />
     <Setter Property="Opacity" Value="0.9" />
   </Style>
   <Style Selector="Button.subtle">
@@ -57,14 +74,16 @@
     <Setter Property="Background" Value="{DynamicResource TermLinkDangerContainerBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkDangerBrush}" />
   </Style>
-  <Style Selector="Button.danger:pointerover /template/ ContentPresenter">
+  <Style Selector="Button.danger:pointerover /template/ ContentPresenter, Button.danger:pressed /template/ ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource TermLinkDangerContainerBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkDangerBrush}" />
     <Setter Property="Opacity" Value="0.88" />
   </Style>
   <Style Selector="Button.icon">
-    <Setter Property="Width" Value="42" />
-    <Setter Property="Height" Value="42" />
-    <Setter Property="MinWidth" Value="42" />
-    <Setter Property="MinHeight" Value="42" />
+    <Setter Property="Width" Value="{StaticResource TermLinkControlHeight}" />
+    <Setter Property="Height" Value="{StaticResource TermLinkControlHeight}" />
+    <Setter Property="MinWidth" Value="{StaticResource TermLinkControlHeight}" />
+    <Setter Property="MinHeight" Value="{StaticResource TermLinkControlHeight}" />
     <Setter Property="Padding" Value="9" />
     <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
   </Style>
@@ -117,21 +136,29 @@
   <Style Selector="Button.section-nav">
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkMutedBrush}" />
-    <Setter Property="HorizontalContentAlignment" Value="Left" />
-    <Setter Property="Padding" Value="12,8" />
-    <Setter Property="Margin" Value="0,0,6,0" />
+    <Setter Property="CornerRadius" Value="18" />
+    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="FontSize" Value="13" />
+    <Setter Property="Padding" Value="10,5" />
   </Style>
   <Style Selector="Button.section-nav:pointerover /template/ ContentPresenter">
     <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkOnSurfaceBrush}" />
   </Style>
   <Style Selector="Button.section-nav.selected">
-    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
+    <Setter Property="Background" Value="{DynamicResource TermLinkPrimaryContainerBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource TermLinkPrimaryBrush}" />
   </Style>
+  <Style Selector="UniformGrid.appearance > Button">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="CornerRadius" Value="6" />
+  </Style>
+  <Style Selector="UniformGrid.appearance > Button.selected">
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceBrush}" />
+  </Style>
   <Style Selector="Border.agent-badge">
-    <Setter Property="Width" Value="26" />
-    <Setter Property="Height" Value="26" />
+    <Setter Property="Width" Value="28" />
+    <Setter Property="Height" Value="28" />
     <Setter Property="CornerRadius" Value="6" />
     <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
   </Style>
@@ -159,7 +186,6 @@
   <Style Selector="ListBox.clean">
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderThickness" Value="0" />
-    <Setter Property="Padding" Value="0" />
   </Style>
   <Style Selector="ListBox.clean > ListBoxItem">
     <Setter Property="Background" Value="Transparent" />
@@ -176,6 +202,9 @@
     <Setter Property="Height" Value="9" />
     <Setter Property="CornerRadius" Value="5" />
     <Setter Property="Background" Value="{DynamicResource TermLinkMutedBrush}" />
+  </Style>
+  <Style Selector="Border.status-dot.active">
+    <Setter Property="Background" Value="{DynamicResource TermLinkPrimaryBrush}" />
   </Style>
   <Style Selector="Border.status-dot.online">
     <Setter Property="Background" Value="{DynamicResource TermLinkPositiveBrush}" />
@@ -221,8 +250,118 @@
     <Setter Property="BorderBrush" Value="{DynamicResource TermLinkDangerBrush}" />
   </Style>
 
-  <Style Selector="TextBox">
+  <Style Selector="Border.status-pill > TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkMutedBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="FontSize" Value="12" />
+  </Style>
+  <Style Selector="Border.status-pill.positive > TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkPositiveBrush}" />
+  </Style>
+  <Style Selector="Border.status-pill.warning > TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkWarningBrush}" />
+  </Style>
+  <Style Selector="Border.status-pill.error > TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkDangerBrush}" />
+  </Style>
+  <Style Selector="TextBox, ComboBox">
     <Setter Property="CornerRadius" Value="8" />
-    <Setter Property="MinHeight" Value="40" />
+    <Setter Property="MinHeight" Value="{StaticResource TermLinkControlHeight}" />
+    <Setter Property="Padding" Value="10,5" />
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkOnSurfaceBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource TermLinkOutlineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+  </Style>
+  <Style Selector="TextBox:focus, ComboBox:focus-within">
+    <Setter Property="BorderBrush" Value="{DynamicResource TermLinkPrimaryBrush}" />
+  </Style>
+  <Style Selector="TextBox">
+    <Setter Property="PlaceholderForeground" Value="{DynamicResource TermLinkMutedBrush}" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+  <Style Selector="ComboBox">
+    <Setter Property="PlaceholderForeground" Value="{DynamicResource TermLinkMutedBrush}" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="MaxDropDownHeight" Value="240" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+  </Style>
+  <Style Selector="ComboBoxItem:selected">
+    <Setter Property="Background" Value="{DynamicResource TermLinkPrimaryContainerBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkPrimaryBrush}" />
+  </Style>
+  <Style Selector="Expander">
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkOnSurfaceBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource TermLinkOutlineBrush}" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="12,8" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+  </Style>
+  <Style Selector="Expander /template/ ToggleButton">
+    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
+    <Setter Property="Padding" Value="10,5" />
+  </Style>
+  <Style Selector="CheckBox">
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkOnSurfaceBrush}" />
+    <Setter Property="MinHeight" Value="32" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Padding" Value="8,4,0,4" />
+  </Style>
+  <Style Selector="ProgressBar">
+    <Setter Property="Background" Value="{DynamicResource TermLinkSurfaceVariantBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkPrimaryBrush}" />
+    <Setter Property="CornerRadius" Value="4" />
+  </Style>
+  <Style Selector="ScrollViewer">
+    <Setter Property="AllowAutoHide" Value="True" />
+    <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+  </Style>
+  <!-- Place the overlay thumb in the existing page margin, outside the card edges. -->
+  <Style Selector="ScrollViewer.page-scroll, ListBox.clean">
+    <Setter Property="Margin" Value="0,0,-10,0" />
+    <Setter Property="Padding" Value="0,0,10,0" />
+  </Style>
+  <Style Selector="ScrollBar">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource TermLinkScrollThumbBrush}" />
+  </Style>
+  <Style Selector="ScrollBar:vertical">
+    <Setter Property="Width" Value="10" />
+    <Setter Property="MinWidth" Value="0" />
+  </Style>
+  <Style Selector="ScrollBar:horizontal">
+    <Setter Property="Height" Value="10" />
+    <Setter Property="MinHeight" Value="0" />
+  </Style>
+  <Style Selector="ScrollBar /template/ Rectangle#TrackRect">
+    <Setter Property="Fill" Value="Transparent" />
+  </Style>
+  <Style Selector="ScrollBar /template/ RepeatButton#PART_LineUpButton, ScrollBar /template/ RepeatButton#PART_LineDownButton,
+                   ScrollBar /template/ RepeatButton#PART_LineLeftButton, ScrollBar /template/ RepeatButton#PART_LineRightButton">
+    <Setter Property="IsVisible" Value="False" />
+  </Style>
+  <Style Selector="ScrollBar:vertical /template/ Thumb, ScrollBar:horizontal /template/ Thumb">
+    <Setter Property="RenderTransform" Value="scale(1)" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Background" Value="{DynamicResource TermLinkScrollThumbBrush}" />
+  </Style>
+  <Style Selector="ScrollBar:pointerover /template/ Thumb">
+    <Setter Property="Background" Value="{DynamicResource TermLinkMutedBrush}" />
+  </Style>
+  <Style Selector="ScrollBar:vertical /template/ Thumb">
+    <Setter Property="MinWidth" Value="0" />
+    <Setter Property="Width" Value="6" />
+  </Style>
+  <Style Selector="ScrollBar:horizontal /template/ Thumb">
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="Height" Value="6" />
+  </Style>
+  <Style Selector="ScrollBar:vertical:pointerover /template/ Thumb">
+    <Setter Property="Width" Value="8" />
+  </Style>
+  <Style Selector="ScrollBar:horizontal:pointerover /template/ Thumb">
+    <Setter Property="Height" Value="8" />
   </Style>
 </Styles>

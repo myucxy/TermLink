@@ -58,6 +58,25 @@ public sealed class ConnectionPageViewModel : ObservableObject
     public AgentConnectionState State { get => state; internal set => SetProperty(ref state, value); }
 }
 
+public abstract record SessionRow
+{
+    internal abstract object Key { get; }
+}
+
+public sealed record SessionHeading(string Title) : SessionRow
+{
+    internal override object Key => (typeof(SessionHeading), Title);
+}
+
+public sealed record AiSessionRow(AiSessionSummary Session) : SessionRow
+{
+    internal override object Key => Session.Id;
+    public bool IsRunning => Session.State == "running";
+    public bool IsActive => Session.State is "starting" or "idle";
+    public bool IsWarning => Session.State is "interrupted" or "suspended" or "approval";
+    public bool IsError => Session.State is "error" or "failed" or "disconnected";
+}
+
 public sealed record SessionListItemViewModel(
     Guid SessionId,
     string Title,
@@ -68,8 +87,9 @@ public sealed record SessionListItemViewModel(
     bool IsHealthy,
     bool IsWarning,
     bool IsError,
-    bool CanStop)
+    bool CanStop) : SessionRow
 {
+    internal override object Key => SessionId;
     public SessionDataPlaneCarrier Carrier { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string? TerminalDiagnostic { get; init; }
@@ -87,20 +107,37 @@ public sealed class SessionsPageViewModel : PageViewModel
     public ObservableCollection<SessionListItemViewModel> VisibleItems { get; } = new();
     public ObservableCollection<AiSessionSummary> AiSessions { get; } = new();
     public ObservableCollection<AiSessionSummary> VisibleAiSessions { get; } = new();
+    public bool HasAiSessions => VisibleAiSessions.Count > 0;
+    public bool HasTerminalSessions => VisibleItems.Count > 0;
+    public ObservableCollection<SessionRow> VisibleRows { get; } = new();
+    public bool HasVisibleRows => VisibleRows.Count > 0;
     private string search = "";
     public string Search { get => search; set { if (SetProperty(ref search, value)) Filter(); } }
     private string aiStatus = "";
     public string AiStatus { get => aiStatus; internal set => SetProperty(ref aiStatus, value); }
-    public bool HasAiSessions => VisibleAiSessions.Count > 0;
-    public bool HasTerminalSessions => VisibleItems.Count > 0;
     public bool IsSearching => !string.IsNullOrWhiteSpace(Search);
-    public bool HasNoSearchResults => IsSearching && !HasTerminalSessions && !HasAiSessions;
+    public bool HasNoSearchResults => IsSearching && !HasVisibleRows;
     internal void Filter() {
         bool Matches(string value) => value.Contains(Search.Trim(), StringComparison.CurrentCultureIgnoreCase);
         ObservableCollectionDiff.Apply(VisibleItems, Items.Where(item => Matches(item.Title + " " + item.ShellType)).ToArray(), item => item.SessionId);
         ObservableCollectionDiff.Apply(VisibleAiSessions, AiSessions.Where(item => Matches(item.Title + " " + item.Agent + " " + item.Directory)).ToArray(), item => item.Id);
+
+        // A single virtualizing panel owns the scroll offset for both groups.
+        var rows = new List<SessionRow>(VisibleAiSessions.Count + VisibleItems.Count + 2);
+        if (HasAiSessions)
+        {
+            rows.Add(new SessionHeading(PresentationText.AiSessions));
+            rows.AddRange(VisibleAiSessions.Select(item => new AiSessionRow(item)));
+        }
+        if (HasTerminalSessions)
+        {
+            rows.Add(new SessionHeading(PresentationText.TerminalSessions));
+            rows.AddRange(VisibleItems);
+        }
+        ObservableCollectionDiff.Apply(VisibleRows, rows, row => row.Key);
         RaisePropertyChanged(nameof(HasAiSessions));
         RaisePropertyChanged(nameof(HasTerminalSessions));
+        RaisePropertyChanged(nameof(HasVisibleRows));
         RaisePropertyChanged(nameof(IsSearching));
         RaisePropertyChanged(nameof(HasNoSearchResults));
     }
@@ -372,6 +409,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     private string noticeCode = string.Empty;
     private long noticeVersion;
     private bool confirmationVisible;
+    private AiAgentCapability? selectedAgent;
     private string terminalDiagnosticText = string.Empty;
     private string confirmationTitle = string.Empty;
     private string confirmationDetail = string.Empty;
@@ -537,6 +575,20 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
         });
         CloseTerminalDiagnosticCommand = new AsyncCommand((_, _) => { TerminalDiagnosticText = string.Empty; return Task.CompletedTask; });
         OpenSessionDirectoryCommand = new AsyncCommand((path, token) => RunDesktopOperationAsync(t => RequireDesktopOperations().OpenSessionDirectoryAsync(path as string ?? "", t), token));
+        ShowAgentDetailsCommand = new AsyncCommand((parameter, _) =>
+        {
+            if (!BlockingOverlayVisible && parameter is AiAgentCapability agent)
+            {
+                ClearNotice();
+                SelectedAgent = agent;
+            }
+            return Task.CompletedTask;
+        });
+        CloseAgentDetailsCommand = new AsyncCommand((_, _) =>
+        {
+            SelectedAgent = null;
+            return Task.CompletedTask;
+        });
         OpenAgentHelpCommand = new AsyncCommand((id, token) => RunDesktopOperationAsync(t => RequireDesktopOperations().OpenAgentHelpAsync(id as string ?? "", t), token));
         RepairTerminalIntegrationCommand = new AsyncCommand((_, cancellationToken) =>
             RunDesktopOperationAsync(token => RequireDesktopOperations().RepairTerminalIntegrationAsync(token), cancellationToken), _ => SupportsWindowsTerminalIntegration);
@@ -653,6 +705,8 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public AsyncCommand UpdateActionCommand { get; }
     public AsyncCommand OpenDiagnosticsDirectoryCommand { get; }
     public AsyncCommand OpenSessionDirectoryCommand { get; }
+    public AsyncCommand ShowAgentDetailsCommand { get; }
+    public AsyncCommand CloseAgentDetailsCommand { get; }
     public AsyncCommand OpenAgentHelpCommand { get; }
     public AsyncCommand RepairTerminalIntegrationCommand { get; }
     public AsyncCommand OpenTerminalIntegrationSettingsCommand { get; }
@@ -711,7 +765,20 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public bool IsWarningNotice => NoticeSeverity == UiNoticeSeverity.Warning;
     public bool IsErrorNotice => NoticeSeverity == UiNoticeSeverity.Error;
     public bool ConfirmationVisible { get => confirmationVisible; private set { if (SetProperty(ref confirmationVisible, value)) RaisePropertyChanged(nameof(BlockingOverlayVisible)); } }
-    public bool BlockingOverlayVisible => ConfirmationVisible || UpdateProgressVisible || TerminalDiagnosticVisible || Settings.CommandEditorOpen || Settings.TerminalIntegrationEditorOpen;
+    public AiAgentCapability? SelectedAgent
+    {
+        get => selectedAgent;
+        private set
+        {
+            if (!SetProperty(ref selectedAgent, value)) return;
+            RaisePropertyChanged(nameof(AgentDetailsVisible));
+            RaisePropertyChanged(nameof(AgentDirectory));
+            RaisePropertyChanged(nameof(BlockingOverlayVisible));
+        }
+    }
+    public bool AgentDetailsVisible => SelectedAgent is not null;
+    public string? AgentDirectory => SelectedAgent is { HasPath: true } agent ? Path.GetDirectoryName(agent.Path) : null;
+    public bool BlockingOverlayVisible => AgentDetailsVisible || ConfirmationVisible || UpdateProgressVisible || TerminalDiagnosticVisible || Settings.CommandEditorOpen || Settings.TerminalIntegrationEditorOpen;
     public string TerminalDiagnosticText {
         get => terminalDiagnosticText;
         private set { if (SetProperty(ref terminalDiagnosticText, value)) {
@@ -795,7 +862,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     public void Navigate(string? key)
     {
         if (key is "connection") key = "devices";
-        if (key is "account" or "diagnostics")
+        if (key is "account" or "diagnostics" or "agents")
         {
             SelectSettingsSection(key);
             key = "settings";
