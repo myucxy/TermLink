@@ -41,8 +41,8 @@ services:
       # level). Only deployment-specific values live here; deriving issuer or
       # redirect URIs here instead would risk contradictory overrides.
       #
-      # REGISTRATION_RECOVERY / ACCOUNT_DELETION / DIRECT_STUN_SERVERS /
-      # APPSHIP_* are bootstrap defaults: SUPER_ADMIN can override them at
+      # REGISTRATION_RECOVERY / ACCOUNT_DELETION / DIRECT_STUN_SERVERS
+      # are bootstrap defaults: SUPER_ADMIN can override them at
       # runtime from the admin page (runtime_settings); the values below apply
       # whenever no override was saved. IMAGE, PUBLIC_URL, DATABASE_URL,
       # INITIAL_ADMIN_PASSWORD_FILE, the HTTP binding, container logging,
@@ -59,8 +59,6 @@ services:
       TERMLINK_ACCOUNT_DELETION_ENABLED: "true"
       TERMLINK_DIRECT_TRANSPORT_ENABLED: "true"
       TERMLINK_DIRECT_STUN_SERVERS: ${TERMLINK_DIRECT_STUN_SERVERS:-stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302}
-      TERMLINK_APPSHIP_ALLOWED_PRIVATE_IPS: ${TERMLINK_APPSHIP_ALLOWED_PRIVATE_IPS:-}
-      TERMLINK_APPSHIP_MACOS_TEAM_ID: ${TERMLINK_APPSHIP_MACOS_TEAM_ID:-}
       # Optional master-key at-rest wrap (audit #5). The passphrase transits
       # the compose environment; prefer a long random value and treat it as a
       # deployment secret (losing it makes the deployment unstartable).

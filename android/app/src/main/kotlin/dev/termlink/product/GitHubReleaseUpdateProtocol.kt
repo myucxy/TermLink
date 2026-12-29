@@ -16,6 +16,7 @@ internal object GitHubReleaseUpdateProtocol {
     const val LATEST_URL = "https://api.github.com/repos/$REPOSITORY/releases/latest"
     const val ANDROID_SIGNER_SHA256 = "f374794c07dbc34299d6c141cba4eee034849efc625a031eb893dc5748df021b"
     const val MAX_REDIRECTS = 3
+    const val MAX_APK_BYTES = 512L * 1024 * 1024
     const val MANIFEST = "artifact-manifest.json"
     const val METADATA = "github-release.json"
     private val downloadHosts = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
@@ -77,6 +78,7 @@ internal object GitHubReleaseUpdateProtocol {
 
         val assets = rows.keys.associateWith(::asset)
         val apk = assets.getValue(apkName)
+        require(apk.size in 1L..MAX_APK_BYTES)
         val manifestAsset = assets.getValue(MANIFEST)
         val metadataAsset = assets.getValue(METADATA)
         val manifest = manifestAsset.verifiedJson(fetch(manifestAsset))
@@ -163,3 +165,12 @@ internal object GitHubReleaseUpdateProtocol {
             name
         }.also { require(it.size == size) }
 }
+
+internal class ProductUpdateException(message: String, cause: Throwable? = null) :
+    IllegalArgumentException(message, cause)
+
+internal fun isUpdateCacheFresh(
+    lastCheckedAt: Long,
+    now: Long,
+    intervalMs: Long = 60_000L,
+): Boolean = lastCheckedAt > 0L && now >= lastCheckedAt && now - lastCheckedAt <= intervalMs

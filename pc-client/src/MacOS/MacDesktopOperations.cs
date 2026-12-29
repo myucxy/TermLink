@@ -33,7 +33,7 @@ public sealed class MacDesktopOperations : IDesktopOperations
         checks.Add(new("mac_login_items", "macOS 集成", "登录项与后台运行", File.Exists(plist) ? CapabilityCheckStatus.Limited : CapabilityCheckStatus.Unknown,
             File.Exists(plist) ? "已存在本应用的 launchd 配置；是否被系统允许后台运行仍需在登录项中确认。" : "未发现本应用的自动启动配置。当前后台可随手动启动运行，系统登录项许可需单独确认。", "OpenLoginItems"));
         checks.Add(new("mac_updates", "更新", "应用内 Mac 包更新", SupportsAutomaticUpdates ? CapabilityCheckStatus.Available : CapabilityCheckStatus.NotIntegrated,
-            SupportsAutomaticUpdates ? "此安装已配置可信更新渠道；下载、签名和公证验证后仍需 macOS 按次授权安装。" : "当前安装未启用可信自动更新渠道，DEV 使用新开发包手动更新。"));
+            SupportsAutomaticUpdates ? "此安装已启用 GitHub Releases 更新检测与签名校验；下载并校验后仍需按次确认安装。" : "当前安装未启用生产自动更新渠道，DEV 使用新开发包手动更新。"));
         checks.Add(new("mac_notifications_feature", "macOS 集成", "后台 AI 状态提醒", CapabilityCheckStatus.NotIntegrated,
             "系统通知权限与产品通知功能独立。当前桌面尚未接入服务端后台事件上报。"));
         return checks;

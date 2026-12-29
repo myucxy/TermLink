@@ -57,7 +57,7 @@
 | 集成 | 只显示 macOS 终端、系统登录项设置和 Finder 应用位置；Windows Terminal 配置／修复入口不显示，命令也不可执行。原生 open 调用的固定目标、路径传参及失败处理通过适配测试 |
 | 登录自启动 | 系统设置入口可打开；开发包仍需手动启动，未提供自动注册开关。现有 launchd 适配不等于已完成实机启动验收 |
 | 诊断 | Finder 打开 DEV 独立诊断目录，并生成 OS／架构／渠道／Agent 文件存在性摘要；不收集凭据、账号或授权回调 URL |
-| 关于与更新 | DEV 包手动安装，不显示更新按钮。已配置并受信的正式安装使用独立 Mac AppShip 渠道自动检查，支持确认下载、包校验、系统授权安装与重启；当前未发布该渠道 |
+| 关于与更新 | DEV 包手动安装，不显示更新按钮。正式安装的 macOS `.app` 自动通过 GitHub Releases（`myucxy/TermLink`）检查更新，校验签名证书 SHA-256、ZIP SHA-256 与清单后确认下载并原子替换重启 |
 | 会话、文件与设备管理 | Mac ZCode 从手机原生 AI 页面管理，本机桌面尚无 AI 任务列表。远程终端、文件及设备 Grant／Revoke 未接通；新增原生链路不等于真实模型验收 |
 | 托盘与窗口 | 保留原始图标、窗口隐藏／唤回、UI-only 和完全退出；真实子进程验证 Agent／PTY 停止，原生菜单点击仍需人工验收 |
 
@@ -95,7 +95,7 @@ DEV 构建使用独立 bundle `dev.termlink.desktop.dev`、Keychain service `dev
 
 DEV 和 PKG 使用原始 `assets/brand/termlink-app-icon.svg` 生成多尺寸 `TermLink.icns`，打包至 `Contents/Resources/` 并声明 `CFBundleIconFile`，保持 Finder、Dock 与现有窗口／托盘的品牌图标一致。
 
-DEV 首次安装可用 [手动 PKG](package/macos/DEV-PKG.md)。正式更新的信任固定、下载与安装流程、AppShip 字段和签名／公证前提见 [macOS 自动更新](package/macos/AUTO-UPDATE.md)。当前只有本地开发签名，DEV 不能在线自动升级；尚未执行正式安装、发布或公证。
+DEV 首次安装可用 [手动 PKG](package/macos/DEV-PKG.md)。正式更新的信任固定、GitHub Releases 清单校验、下载与安装流程见 [macOS 自动更新](package/macos/AUTO-UPDATE.md)。DEV 包不能在线自动升级。
 
 只预览界面、不连接真实账号时：
 

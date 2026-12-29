@@ -27,6 +27,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/termlink/termlink/server/internal/accountdeletion"
 	"github.com/termlink/termlink/server/internal/adminroute"
+	"github.com/termlink/termlink/server/internal/agentupdate"
 	"github.com/termlink/termlink/server/internal/auth"
 	"github.com/termlink/termlink/server/internal/buildinfo"
 	"github.com/termlink/termlink/server/internal/clientaddress"
@@ -399,11 +400,11 @@ func New(ctx context.Context, config Config) (*Portal, error) {
 		httpClient:         config.OIDCHTTPClient,
 	}
 	if config.ReleaseSource == nil {
-		releaseSource, sourceErr := NewAppShipPublicReleaseSource("", nil)
+		catalog, sourceErr := agentupdate.NewGitHubReleaseCatalog(nil)
 		if sourceErr != nil {
-			return nil, fmt.Errorf("configure public AppShip release source: %w", sourceErr)
+			return nil, fmt.Errorf("configure public GitHub release source: %w", sourceErr)
 		}
-		config.ReleaseSource = releaseSource
+		config.ReleaseSource = NewGitHubPublicReleaseSource(catalog)
 	}
 	return newPortal(config, publicOrigin, flow)
 }

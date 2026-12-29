@@ -276,9 +276,9 @@ func runProduction() error {
 			return fmt.Errorf("initialize registration recovery runner: %w", err)
 		}
 	}
-	updateCatalog, publicReleaseSource, err := newAppShipSources()
+	updateCatalog, publicReleaseSource, err := newReleaseSources()
 	if err != nil {
-		return fmt.Errorf("initialize AppShip release sources: %w", err)
+		return fmt.Errorf("initialize GitHub release sources: %w", err)
 	}
 	var accountDeletionBinder accountdeletion.RequestBinder
 	var accountDeletionRunner *accountdeletion.Runner

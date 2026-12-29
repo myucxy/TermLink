@@ -237,7 +237,7 @@ public sealed class SettingsPageViewModel : PageViewModel
     private bool newCommandEnabled = true;
     private bool hasUnsavedCommands;
     private string releaseNotes = string.Empty;
-    private string releaseNotesTitle = PresentationText.AppShipReleaseNotes;
+    private string releaseNotesTitle = PresentationText.ReleaseNotesHeading;
     private string updateStatusText = PresentationText.UpdateNotChecked;
     private bool terminalIntegrationEditorOpen;
     private bool terminalAddNoLogo = true;
@@ -1502,7 +1502,7 @@ public sealed class MainWindowViewModel : ObservableObject, IAsyncDisposable
     {
         Settings.UpdateStatusText = statusText;
         Settings.ReleaseNotes = string.Empty;
-        Settings.ReleaseNotesTitle = PresentationText.AppShipReleaseNotes;
+        Settings.ReleaseNotesTitle = PresentationText.ReleaseNotesHeading;
     }
 
     private IDesktopOperations RequireDesktopOperations() =>

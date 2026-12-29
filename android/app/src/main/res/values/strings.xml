@@ -420,7 +420,7 @@
     <string name="settings_author">Author</string>
     <string name="settings_author_name">清风惹尘丶</string>
     <string name="settings_updates_title">Updates</string>
-    <string name="settings_updates_copy">Check the public AppShip channel without sending account credentials.</string>
+    <string name="settings_updates_copy">Check public GitHub Releases without sending account credentials.</string>
     <string name="action_check_updates">Check for updates</string>
     <string name="update_not_configured">Update service is not configured</string>
     <string name="update_no_update">You are up to date</string>

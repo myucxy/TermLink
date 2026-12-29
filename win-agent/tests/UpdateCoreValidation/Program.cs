@@ -188,7 +188,7 @@ namespace TermLink.UpdateCore.Validation
         private static void ValidateBuildIdentity()
         {
             Assert(WindowsUpdateVersion.GetBuild(new Version(0, 1, 31, 37)) == 37,
-                "four-part versions must use the revision as AppShip build");
+                "four-part versions must use the revision as the release build");
             Assert(WindowsUpdateVersion.GetBuild(new Version(0, 1, 31)) == 31,
                 "three-part versions must fall back to the build component");
             Assert(WindowsUpdateVersion.TryGetBuild("0.1.31.37", out var build) && build == 37,

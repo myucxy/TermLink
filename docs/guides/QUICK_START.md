@@ -21,7 +21,7 @@ TermLink 服务账号和 AI 供应商账号是两套身份；登录 TermLink 不
 
 ## 2. 安装与登录
 
-从 [AppShip](https://appship.kget.cc:8910)获取 Windows 和 Android 包，参照[发布记录](../releases/README.md)核对版本和签名说明。安装后将两端服务地址设置为同一地址，使用同账号登录。
+从 [GitHub Releases](https://github.com/myucxy/TermLink/releases) 获取 Windows、macOS 和 Android 包，参照[发布记录](../releases/README.md)核对版本和签名说明。安装后将两端服务地址设置为同一地址，使用同账号登录。
 
 Windows 保持 Agent 在线，Android 设备页应出现该电脑。如果暂未出现，先检查登录是否有效、服务地址是否一致、Windows Agent 状态与代理的 WebSocket 转发，再刷新设备列表。
 

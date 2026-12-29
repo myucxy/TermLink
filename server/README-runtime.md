@@ -136,6 +136,6 @@ Caddy
 
 验收 Compose、LAN 测试、分布式 Compose 和外部监控 Compose 应从生产发布包中排除。
 
-Mac 更新目录使用独立 `TERMLINK_APPSHIP_MACOS_TEAM_ID`，空值关闭 Mac offer。需升级至 schema54；正式 Team ID、客户端实际 PKG 验签及远程任务消费者仍是上线前提。参见 [Mac 接入说明](MACOS_ACCESS.md)。
+客户端更新目录与公开下载页统一只读 GitHub Releases（覆盖 Android、Windows x64、macOS Apple Silicon 与 macOS Intel）。参见 [Mac 接入说明](MACOS_ACCESS.md)。
 
 可选 iOS 后台推送服务端（APNs注册、状态事件、重试队列及升级结果）见 [后台通知契约](PUSH_NOTIFICATIONS.md)。需schema55和显式私钥配置，默认关闭；客户端与真机接入仍待验收。

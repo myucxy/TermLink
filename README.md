@@ -26,12 +26,11 @@ TermLink 让你在 Android 手机上使用 Windows 电脑上的 **CLI 终端、A
 
 ## 下载与开始使用
 
-- Android / Windows：[GitHub Releases](https://github.com/myucxy/TermLink/releases)（APK、Setup、完整对应源码）；[AppShip](https://appship.kget.cc:8910) 保留历史版，版本及签名说明见[发布记录索引](docs/releases/README.md)。
-- 0.3.16 / 146：[Android APK](https://appship.kget.cc:8910/api/v1/artifacts/52b8b4a0-66b8-44bf-ac6a-80702cac42e7/download) · [Windows Setup](https://appship.kget.cc:8910/api/v1/artifacts/bf561878-06c0-4f6f-aa80-582d24d94160/download) · [完整对应源码](https://appship.kget.cc:8910/api/v1/artifacts/a6c64e99-e0f4-4cd6-b845-c9f260fad4ff/download)；[发布记录](docs/RELEASE_0.3.16_146.md)。
+- Android / Windows / macOS：[GitHub Releases](https://github.com/myucxy/TermLink/releases)（APK、Windows Setup、macOS Apple Silicon/Intel ZIP 与完整对应源码），版本及签名说明见[发布记录索引](docs/releases/README.md)。
 - 服务端：[Docker Hub](https://hub.docker.com/r/myucxy/termlink)，部署方式见 [Server README](server/README.md)。
 - 首次使用：[快速开始](docs/guides/QUICK_START.md)。
 - 修改代码：[开发与构建](docs/development/BUILDING.md)及[贡献指南](CONTRIBUTING.md)。
-- 0.3.5 / 135 对应源码：[下载源码包](https://appship.kget.cc:8910/api/v1/artifacts/ca7763b8-ae84-4a24-9c78-d0e5698bbca6/download)，应用 `8503acb`、core `1c907c5`；哈希与签名记录见[发布结果](docs/RELEASE_0.3.5_135.md)。
+- 0.3.5 / 135 历史版本哈希与签名记录见[发布结果](docs/RELEASE_0.3.5_135.md)（应用 `8503acb`、core `1c907c5`）。
 
 下载包有独立的签名要求。当前 Windows 发布记录仍使用自签名开发证书，不能把“GitHub 构建”或“签名校验通过”理解为已经获得公开 CA 的信任。
 

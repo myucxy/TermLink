@@ -170,7 +170,7 @@
 
           {{range .SystemVersions.Clients}}
           <article class="admin-panel">
-            <div class="panel-heading"><div><p class="eyebrow">{{.Platform}} · STABLE</p><h2>{{.DisplayName}}</h2><p>来自只读 AppShip 公共发布元数据。</p></div>{{if .Available}}<span class="state-pill state-TRUSTED">可用</span>{{else}}<span class="state-pill state-PENDING">暂不可用</span>{{end}}</div>
+            <div class="panel-heading"><div><p class="eyebrow">{{.Platform}} · STABLE</p><h2>{{.DisplayName}}</h2><p>来自只读 GitHub Releases 公共发布元数据。</p></div>{{if .Available}}<span class="state-pill state-TRUSTED">可用</span>{{else}}<span class="state-pill state-PENDING">暂不可用</span>{{end}}</div>
             {{if .Available}}
             <dl class="detail-list">
               <div><dt>版本</dt><dd>{{.Version}}（Build {{.Build}}）</dd></div>
@@ -188,7 +188,7 @@
           {{end}}
         </div>
         <div class="version-page-actions"><a class="button button-primary" href="/downloads">前往安全下载页</a><a class="button button-quiet" href="/releases">查看版本说明</a></div>
-        <p class="muted-note">检查时间：{{formatTime .SystemVersions.CheckedAt}}。下载地址只在经过 AppShip 来源、签名状态、文件大小与哈希格式校验后展示。</p>
+        <p class="muted-note">检查时间：{{formatTime .SystemVersions.CheckedAt}}。下载地址只在经过 GitHub Releases 来源、签名指纹、文件大小与哈希校验后展示。</p>
       </section>
       {{end}}
 

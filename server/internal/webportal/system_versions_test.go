@@ -20,7 +20,7 @@ func TestSystemVersionsLoadIsBoundedRedactedAndDoesNotInferCompatibility(t *test
 	minimum := int64(40)
 	source := publicReleaseSourceFunc(func(_ context.Context, target PublicReleaseTarget) (PublicRelease, error) {
 		release := systemReleaseFixture(target, now)
-		release.DownloadURL = "https://appship.example/secret-download"
+		release.DownloadURL = "https://releases.example/secret-download"
 		release.SHA256 = strings.Repeat("b", 64)
 		release.SignerFingerprint = strings.Repeat("c", 40)
 		if target.Platform == "windows" {
@@ -34,7 +34,7 @@ func TestSystemVersionsLoadIsBoundedRedactedAndDoesNotInferCompatibility(t *test
 	})
 	snapshot := service.Load(context.Background())
 	if !snapshot.Server.Known || snapshot.Server.Version != "0.1.35" || snapshot.Server.Revision != revision ||
-		len(snapshot.ProtocolVersions) != 1 || snapshot.ProtocolVersions[0] != 1 || len(snapshot.Clients) != 2 {
+		len(snapshot.ProtocolVersions) != 1 || snapshot.ProtocolVersions[0] != 1 || len(snapshot.Clients) != len(fixedPublicReleaseTargets) {
 		t.Fatalf("unexpected system snapshot: %#v", snapshot)
 	}
 	android, windows := snapshot.Clients[0], snapshot.Clients[1]
@@ -60,7 +60,7 @@ func TestSystemVersionsUnknownServerAndProviderFailureStayCoarse(t *testing.T) {
 	service := NewSystemVersionsService(SystemVersionsOptions{
 		Server: buildinfo.Info{Version: "dev"},
 		ReleaseSource: publicReleaseSourceFunc(func(context.Context, PublicReleaseTarget) (PublicRelease, error) {
-			return PublicRelease{}, errors.New("https://user:secret@appship.internal release_id=private")
+			return PublicRelease{}, errors.New("https://user:secret@upstream.internal release_id=private")
 		}),
 	})
 	snapshot := service.Load(context.Background())
@@ -73,7 +73,7 @@ func TestSystemVersionsUnknownServerAndProviderFailureStayCoarse(t *testing.T) {
 		}
 	}
 	encoded, _ := json.Marshal(snapshot)
-	for _, forbidden := range []string{"secret", "appship.internal", "release_id", "private"} {
+	for _, forbidden := range []string{"secret", "upstream.internal", "release_id", "private"} {
 		if strings.Contains(strings.ToLower(string(encoded)), forbidden) {
 			t.Fatalf("failure model leaked %q: %s", forbidden, encoded)
 		}
@@ -86,7 +86,7 @@ func TestSystemVersionsSingleFlightAndHTMLTemplateEscaping(t *testing.T) {
 	calls := make(map[string]int)
 	source := publicReleaseSourceFunc(func(_ context.Context, target PublicReleaseTarget) (PublicRelease, error) {
 		mutex.Lock()
-		calls[target.Platform]++
+		calls[target.Application]++
 		mutex.Unlock()
 		time.Sleep(10 * time.Millisecond)
 		release := systemReleaseFixture(target, now)
@@ -106,8 +106,10 @@ func TestSystemVersionsSingleFlightAndHTMLTemplateEscaping(t *testing.T) {
 	}
 	wait.Wait()
 	mutex.Lock()
-	if calls["android"] != 1 || calls["windows"] != 1 {
-		t.Fatalf("system-version calls=%v, want one per target", calls)
+	for _, target := range fixedPublicReleaseTargets {
+		if calls[target.Application] != 1 {
+			t.Fatalf("system-version calls=%v, want one per target", calls)
+		}
 	}
 	mutex.Unlock()
 

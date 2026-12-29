@@ -122,7 +122,7 @@ public enum DesktopUpdateDecision
 }
 
 /// <summary>
-/// The bounded, display-safe part of an AppShip update response. Download
+/// The bounded, display-safe part of a GitHub Releases update response. Download
 /// locations and integrity metadata deliberately stay inside the signed update
 /// component instead of crossing into the desktop presentation process.
 /// </summary>

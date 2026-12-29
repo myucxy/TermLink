@@ -2,14 +2,13 @@ package webportal
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/termlink/termlink/server/internal/buildinfo"
 )
 
 // SystemVersionsOptions contains only read-only release inputs. It has no
-// AppShip credentials and no persistence or mutation capability.
+// credentials and no persistence or mutation capability.
 type SystemVersionsOptions struct {
 	Server        buildinfo.Info
 	ReleaseSource PublicReleaseSource
@@ -41,7 +40,7 @@ type SystemServerVersion struct {
 }
 
 // SystemClientVersion intentionally omits download URLs, artifact hashes,
-// signer fingerprints, AppShip IDs, errors, and all publish-operation data.
+// signer fingerprints, errors, and all publish-operation data.
 type SystemClientVersion struct {
 	Platform                    string
 	DisplayName                 string
@@ -155,7 +154,7 @@ func validSystemClientRelease(release PublicRelease, target PublicReleaseTarget)
 	if release.Target != target || !safePublicVersion(release.Version) || release.Build < 1 ||
 		release.Build > 1_000_000_000 || release.PublishedAt.IsZero() ||
 		!safePublicText(release.MinimumOS, 128, false) ||
-		!safePublicText(release.ReleaseNotes, 16*1024, true) || strings.TrimSpace(release.ReleaseNotes) == "" ||
+		!safePublicText(release.ReleaseNotes, 32*1024, true) ||
 		!validPublicSigningStatus(release.SigningStatus) {
 		return false
 	}

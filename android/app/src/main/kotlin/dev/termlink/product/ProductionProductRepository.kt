@@ -1331,8 +1331,6 @@ internal class ProductionProductRepository(
         http = http,
         architecture = updateArchitecture,
         currentBuild = BuildConfig.VERSION_CODE.toLong(),
-        appShipUrl = BuildConfig.TERMLINK_APPSHIP_BASE_URL,
-        explicitOverride = BuildConfig.TERMLINK_APPSHIP_EXPLICIT_OVERRIDE,
     )
     private val updateDownloader = ProductUpdateDownloader(
         context = context,

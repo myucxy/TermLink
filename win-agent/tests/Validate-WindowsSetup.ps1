@@ -208,7 +208,7 @@ try {
     Assert-True ([string]::Equals($trayAssemblyVersion, $Version, [StringComparison]::Ordinal)) `
         "Installed Tray assembly version is '$trayAssemblyVersion', expected '$Version'."
     $expectedUpdateSlug = if ($UpdateChannel -eq 'preview') { 'termlink-win64-preview' } else { 'termlink-win64' }
-    $expectedAppShipChannel = if ($UpdateChannel -eq 'preview') { 'beta' } else { 'stable' }
+    $expectedUpdateChannel = if ($UpdateChannel -eq 'preview') { 'beta' } else { 'stable' }
     $adapterAssembly = [Reflection.Assembly]::Load(
         [IO.File]::ReadAllBytes((Join-Path $installRoot 'TermLink.Platform.Windows.dll')))
     $adapterMetadata = @{}
@@ -216,8 +216,8 @@ try {
         $adapterMetadata[$attribute.Key] = $attribute.Value
     }
     Assert-True ([string]$adapterMetadata.TermLinkUpdateApplicationSlug -ceq $expectedUpdateSlug -and
-        [string]$adapterMetadata.TermLinkUpdateChannel -ceq $expectedAppShipChannel) `
-        'The installed Avalonia update client is not bound to the requested AppShip application and channel.'
+        [string]$adapterMetadata.TermLinkUpdateChannel -ceq $expectedUpdateChannel) `
+        'The installed Avalonia update client is not bound to the requested release application and channel.'
     $updateCore = [Reflection.Assembly]::Load(
         [IO.File]::ReadAllBytes((Join-Path $installRoot 'TermLink.UpdateCore.dll')))
     Assert-True (@($updateCore.GetManifestResourceNames() | Where-Object {
@@ -429,7 +429,7 @@ try {
         selected_install_directory_applied = $true
         tray_assembly_version = $trayAssemblyVersion
         release_track = $UpdateChannel
-        update_channel = $expectedAppShipChannel
+        update_channel = $expectedUpdateChannel
         update_application_slug = $expectedUpdateSlug
         terminal_profile_count = $profiles.Count
         terminal_fragment_stale_upgrade_overwrite = $true

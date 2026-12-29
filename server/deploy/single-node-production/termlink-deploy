@@ -31,9 +31,6 @@ BACKUP_RECIPIENT=''
 IOS_CLIENT_ID=''
 IOS_REDIRECT_URI='dev.termlink.ios:/oauth2redirect'
 OIDC_ALLOWED_PARTIES=''
-MACOS_UPDATE_TEAM_ID=''
-MACOS_TEAM_ENV_SET="${TERMLINK_APPSHIP_MACOS_TEAM_ID+x}"
-MACOS_TEAM_ENV_VALUE="${TERMLINK_APPSHIP_MACOS_TEAM_ID-}"
 # Capture optional overrides before build_compose_commands clears inherited
 # Compose inputs. An absent variable preserves managed settings on upgrade.
 IOS_ID_ENV_SET="${TERMLINK_IOS_OIDC_CLIENT_ID+x}"
@@ -248,24 +245,15 @@ validate_ios_configuration() {
   fi
 }
 
-validate_macos_update_configuration() {
-  [[ -z "$MACOS_UPDATE_TEAM_ID" || "$MACOS_UPDATE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || die 'Mac update Team ID must contain exactly 10 uppercase letters/digits'
-}
-
 apply_ios_environment() {
-  [[ -z "$MACOS_TEAM_ENV_SET" ]] || MACOS_UPDATE_TEAM_ID="$MACOS_TEAM_ENV_VALUE"
   [[ -z "$IOS_ID_ENV_SET" ]] || IOS_CLIENT_ID="$IOS_ID_ENV_VALUE"
   [[ -z "$IOS_REDIRECT_ENV_SET" ]] || IOS_REDIRECT_URI="$IOS_REDIRECT_ENV_VALUE"
   [[ -z "$OIDC_PARTIES_ENV_SET" ]] || OIDC_ALLOWED_PARTIES="$OIDC_PARTIES_ENV_VALUE"
   [[ -n "$IOS_REDIRECT_URI" ]] || IOS_REDIRECT_URI='dev.termlink.ios:/oauth2redirect'
   validate_ios_configuration
-  validate_macos_update_configuration
 }
 
 require_ios_runtime_assets() {
-  if [[ -n "$MACOS_UPDATE_TEAM_ID" ]]; then
-    grep -Fq 'TERMLINK_APPSHIP_MACOS_TEAM_ID:' "$RUNTIME_DIR/compose.yml" || die 'runtime assets do not support Mac updates; upgrade with the newer installer first'
-  fi
   [[ -z "$IOS_CLIENT_ID" ]] && return
   local field
   for field in TERMLINK_IOS_OIDC_CLIENT_ID TERMLINK_IOS_OIDC_REDIRECT_URI TERMLINK_OIDC_ALLOWED_PARTIES; do
@@ -284,13 +272,11 @@ load_config() {
   [[ "$(stat -c '%a' "$SECRETS_DIR")" == 700 ]] || die 'secret directory must have mode 0700'
   [[ "$(stat -c '%a' "$CONFIG_FILE")" == 600 ]] || die 'configuration file must have mode 0600'
   [[ "$(config_get TERMLINK_CONFIG_VERSION)" == 2 ]] || die 'unsupported deployment configuration version'
-  MACOS_UPDATE_TEAM_ID="$(grep -E '^TERMLINK_APPSHIP_MACOS_TEAM_ID=' "$CONFIG_FILE" | tail -n 1 | cut -d= -f2- || true)"
   IOS_CLIENT_ID="$(grep -E '^TERMLINK_IOS_OIDC_CLIENT_ID=' "$CONFIG_FILE" | tail -n 1 | cut -d= -f2- || true)"
   IOS_REDIRECT_URI="$(grep -E '^TERMLINK_IOS_OIDC_REDIRECT_URI=' "$CONFIG_FILE" | tail -n 1 | cut -d= -f2- || true)"
   [[ -n "$IOS_REDIRECT_URI" ]] || IOS_REDIRECT_URI='dev.termlink.ios:/oauth2redirect'
   OIDC_ALLOWED_PARTIES="$(grep -E '^TERMLINK_OIDC_ALLOWED_PARTIES=' "$CONFIG_FILE" | tail -n 1 | cut -d= -f2- || true)"
   validate_ios_configuration
-  validate_macos_update_configuration
   PUBLIC_HOST="$(config_get TERMLINK_PUBLIC_HOST)"
   PUBLIC_URL="$(config_get TERMLINK_PUBLIC_URL)"
   IMAGE="$(config_get TERMLINK_IMAGE)"
@@ -322,7 +308,6 @@ write_config() {
   PUBLIC_URL="$public_url"
   cat > "$tmp" <<EOF
 TERMLINK_CONFIG_VERSION=2
-TERMLINK_APPSHIP_MACOS_TEAM_ID=$MACOS_UPDATE_TEAM_ID
 COMPOSE_PROJECT_NAME=termlink
 TERMLINK_IMAGE=$IMAGE
 TERMLINK_RUNTIME_DIR=$RUNTIME_DIR
@@ -450,8 +435,6 @@ services:
       TERMLINK_DIRECT_TRANSPORT_ENABLED: "true"
       TERMLINK_DIRECT_ROUTING_PERMITTED: ${TERMLINK_DIRECT_ROUTING_PERMITTED:-false}
       TERMLINK_DIRECT_STUN_SERVERS: ${TERMLINK_DIRECT_STUN_SERVERS:-stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302}
-      TERMLINK_APPSHIP_ALLOWED_PRIVATE_IPS: ${TERMLINK_APPSHIP_ALLOWED_PRIVATE_IPS:-}
-      TERMLINK_APPSHIP_MACOS_TEAM_ID: ${TERMLINK_APPSHIP_MACOS_TEAM_ID:-}
       TERMLINK_LISTEN_ADDR: :8080
       TERMLINK_LOG_LEVEL: ${TERMLINK_LOG_LEVEL:-info}
     volumes:
@@ -578,7 +561,6 @@ build_compose_commands() {
     TERMLINK_DIRECT_ROUTING_PERMITTED TERMLINK_DIRECT_STUN_SERVERS \
     TERMLINK_HTTP_BIND_IP TERMLINK_HTTP_PORT TERMLINK_IMAGE TERMLINK_LOG_LEVEL \
     TERMLINK_IOS_OIDC_CLIENT_ID TERMLINK_IOS_OIDC_REDIRECT_URI TERMLINK_OIDC_ALLOWED_PARTIES \
-    TERMLINK_APPSHIP_MACOS_TEAM_ID \
     TERMLINK_POSTGRES_CPU_LIMIT \
     TERMLINK_POSTGRES_MEMORY_LIMIT TERMLINK_POSTGRES_MEMORY_RESERVATION TERMLINK_POSTGRES_PIDS_LIMIT \
     TERMLINK_POSTGRES_SHM_SIZE TERMLINK_PUBLIC_HOST TERMLINK_PUBLIC_URL TERMLINK_RUNTIME_DIR \

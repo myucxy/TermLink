@@ -29,7 +29,7 @@ class ProductUpdateCancellationTest {
         val downloader = ProductUpdateDownloader(ApplicationProvider.getApplicationContext<Context>(), http, 127)
         val job = launch(Dispatchers.Default) {
             downloader.download(ProductUpdateStatus(ProductUpdateDecision.OPTIONAL, buildNumber = 65432,
-                downloadUrl = "https://update.example.test/app.apk", artifactSizeBytes = 10, artifactSha256 = "a".repeat(64)), { _, _ -> }, {})
+                downloadUrl = "https://github.com/myucxy/TermLink/releases/download/v9.9.9/TermLink-Android-9.9.9-65432.apk", artifactSizeBytes = 10, artifactSha256 = "a".repeat(64)), { _, _ -> }, {})
         }
         assertTrue(entered.await(3, TimeUnit.SECONDS))
         job.cancel(); downloader.cancel()

@@ -224,13 +224,16 @@ namespace TermLink.Agent
                 response.StatusCode);
         }
 
+        private const long MaxArtifactSizeBytes = 2L * 1024 * 1024 * 1024;
+
         private void ValidateClaim(ClaimedAgentUpdate update)
         {
             if (update == null || update.Id == Guid.Empty || update.PcId != pcId ||
                 string.IsNullOrWhiteSpace(update.CurrentVersion) ||
                 update.CurrentBuild < 0 || string.IsNullOrWhiteSpace(update.TargetVersion) ||
                 update.TargetBuild <= update.CurrentBuild ||
-                string.IsNullOrWhiteSpace(update.ArtifactUrl) || update.ArtifactSizeBytes < 1 ||
+                string.IsNullOrWhiteSpace(update.ArtifactUrl) ||
+                update.ArtifactSizeBytes < 1 || update.ArtifactSizeBytes > MaxArtifactSizeBytes ||
                 !WindowsUpdateSecurity.IsHex(
                     WindowsUpdateSecurity.NormalizeHex(update.ArtifactSha256), 64) ||
                 string.IsNullOrWhiteSpace(update.LeaseToken))
@@ -637,12 +640,12 @@ namespace TermLink.Agent
             string destination,
             CancellationToken token)
         {
-            var current = ValidateDownload(update, out var github);
+            var current = ValidateDownload(update);
             HttpResponseMessage response = null;
             for (var redirects = 0; ; redirects++)
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, current);
-                if (github) request.Headers.UserAgent.ParseAdd("TermLink-Agent");
+                request.Headers.UserAgent.ParseAdd("TermLink-Agent");
                 response = await downloadClient.SendAsync(
                     request,
                     HttpCompletionOption.ResponseHeadersRead,
@@ -650,15 +653,7 @@ namespace TermLink.Agent
                 if (!IsRedirect(response.StatusCode)) break;
                 using (response)
                 {
-                    var location = response.Headers.Location;
-                    if (github)
-                    {
-                        current = GitHubReleaseDownloadPolicy.ResolveRedirect(current, location, redirects);
-                        continue;
-                    }
-                    if (redirects >= 3 || location == null)
-                        throw new HttpRequestException("The update download exceeded the HTTPS redirect limit.");
-                    current = ValidateHttps(new Uri(current, location).AbsoluteUri);
+                    current = GitHubReleaseDownloadPolicy.ResolveRedirect(current, response.Headers.Location, redirects);
                 }
             }
             using (response)
@@ -816,14 +811,11 @@ namespace TermLink.Agent
             }
         }
 
-        internal static Uri ValidateDownload(ClaimedAgentUpdate update, out bool github)
+        internal static Uri ValidateDownload(ClaimedAgentUpdate update)
         {
-            var uri = ValidateHttps(update.ArtifactUrl);
-            github = GitHubReleaseDownloadPolicy.IsGitHubDownload(uri);
-            return github
-                ? GitHubReleaseDownloadPolicy.ValidateSetupUrl(update.ArtifactUrl, update.TargetVersion,
-                    update.TargetBuild, update.ArtifactFilename, update.ArtifactSignerFingerprint)
-                : uri;
+            ValidateHttps(update.ArtifactUrl);
+            return GitHubReleaseDownloadPolicy.ValidateSetupUrl(update.ArtifactUrl, update.TargetVersion,
+                update.TargetBuild, update.ArtifactFilename, update.ArtifactSignerFingerprint);
         }
 
         private static Uri ValidateHttps(string value)

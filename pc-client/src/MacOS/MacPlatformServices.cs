@@ -69,8 +69,9 @@ public sealed class MacPlatformServices : IPlatformServices, IAsyncDisposable
             options.UserId));
         var updateOptions = MacUpdateOptions.CreateDefault();
         Updates = new MacPackageUpdateInstaller(Path.Combine(options.DataDirectory, "updates"),
-            trustedTeamId: updateOptions?.TrustedTeamId,
-            applicationBundlePath: updateOptions?.ApplicationBundlePath ?? "/Applications/TermLink.app");
+            trustedSignerSha256: updateOptions?.TrustedSignerSha256,
+            applicationBundlePath: updateOptions?.ApplicationBundlePath ?? "/Applications/TermLink.app",
+            bundleIdentifier: updateOptions?.BundleIdentifier ?? MacGitHubReleaseUpdateProtocol.MacOSBundleId);
         Processes = new MacProcessSupervisor(options.AgentExecutable, options.IpcEndpoint, Path.Combine(options.DataDirectory, "agent.pid"));
         Notifications = new MacNotification();
     }

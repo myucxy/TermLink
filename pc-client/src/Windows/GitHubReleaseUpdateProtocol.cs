@@ -46,8 +46,8 @@ internal static class GitHubReleaseUpdateProtocol
     internal sealed record Manifest(Release Release, long Build, string Revision, string? CoreRevision,
         IReadOnlySet<string> Types);
 
-    // Validate the first response before making another request. A later transport error
-    // must never turn a rejected manifest into an AppShip fallback.
+    // Validate the first response before making another request so rejected
+    // manifests fail closed immediately.
     internal static Manifest ParseManifest(Release release, ReadOnlyMemory<byte> bytes)
     {
         using var document = VerifyDocument(release.Assets[ManifestName], bytes);

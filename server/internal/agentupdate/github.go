@@ -27,6 +27,9 @@ const (
 	DefaultGitHubAPIBaseURL          = "https://api.github.com"
 	DefaultGitHubWindowsSignerSHA1   = "91ae60bc06d866628b8eb2c62f32bde9dab56466"
 	DefaultGitHubAndroidSignerSHA256 = "f374794c07dbc34299d6c141cba4eee034849efc625a031eb893dc5748df021b"
+	DefaultGitHubMacOSSignerSHA1     = "61f328ff9b12224607aac227cf76c115abe924be"
+	DefaultGitHubMacOSSignerSHA256   = "c472d20f36cc7968066e00a6a21f6d2170d47f5e46da3e8664121eb10494e81a"
+	DefaultGitHubMacOSBundleID       = "dev.termlink.desktop"
 	githubReleaseRequestTimeout      = 8 * time.Second
 	githubReleaseResponseLimit       = 512 * 1024
 	githubReleaseAssetMetadataLimit  = 2 * 1024 * 1024
@@ -35,11 +38,15 @@ const (
 	githubReleaseCacheTTL            = 5 * time.Minute
 )
 
-var githubVersionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$`)
+var (
+	githubVersionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$`)
+	githubCommitPattern  = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	githubSHA256Pattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 // GitHubReleaseCatalog reads only the immutable public metadata needed by the
-// remote Agent update contract. The Agent still verifies the downloaded EXE's
-// Authenticode signature and SHA-256 before installing it.
+// client update and public download contracts. Clients still verify downloaded
+// binaries' signatures and SHA-256 digests before installing them.
 type GitHubReleaseCatalog struct {
 	repository        string
 	apiBaseURL        *url.URL
@@ -47,23 +54,31 @@ type GitHubReleaseCatalog struct {
 	windowsSignerSHA1 string
 	cacheMu           sync.Mutex
 	cache             githubReleaseSnapshot
+	inflight          *githubReleaseFetch
+}
+
+type githubReleaseFetch struct {
+	done     chan struct{}
+	snapshot githubReleaseSnapshot
 }
 
 type githubReleaseSnapshot struct {
-	expiresAt time.Time
-	release   githubRelease
-	manifest  []byte
-	metadata  []byte
-	err       error
+	expiresAt          time.Time
+	release            githubRelease
+	manifest           []byte
+	metadata           []byte
+	macosVerifications map[string][]byte
+	err                error
 }
 
 type githubRelease struct {
-	TagName     string        `json:"tag_name"`
-	Draft       bool          `json:"draft"`
-	Prerelease  bool          `json:"prerelease"`
-	Body        string        `json:"body"`
-	PublishedAt string        `json:"published_at"`
-	Assets      []githubAsset `json:"assets"`
+	TagName         string        `json:"tag_name"`
+	TargetCommitish string        `json:"target_commitish"`
+	Draft           bool          `json:"draft"`
+	Prerelease      bool          `json:"prerelease"`
+	Body            string        `json:"body"`
+	PublishedAt     string        `json:"published_at"`
+	Assets          []githubAsset `json:"assets"`
 }
 
 type githubAsset struct {
@@ -90,23 +105,43 @@ type githubArtifactRecord struct {
 	SHA256   string `json:"sha256"`
 	Platform string `json:"platform"`
 	Type     string `json:"type"`
+	RID      string `json:"rid"`
 	Version  string `json:"version"`
 }
 
 type githubReleaseMetadata struct {
-	SchemaVersion int                         `json:"schema_version"`
-	Version       string                      `json:"version"`
-	BuildNumber   int64                       `json:"build_number"`
-	Source        string                      `json:"source_revision"`
-	ArtifactTypes []string                    `json:"artifact_types"`
-	Signers       map[string]string           `json:"signers"`
-	Files         []githubReleaseMetadataFile `json:"files"`
+	SchemaVersion     int                         `json:"schema_version"`
+	Version           string                      `json:"version"`
+	BuildNumber       int64                       `json:"build_number"`
+	Source            string                      `json:"source_revision"`
+	ArtifactTypes     []string                    `json:"artifact_types"`
+	Signers           map[string]string           `json:"signers"`
+	MacOS             bool                        `json:"macos"`
+	MacOSSignerSHA1   string                      `json:"macos_signer_sha1"`
+	MacOSSignerSHA256 string                      `json:"macos_signer_sha256"`
+	MacOSBundleID     string                      `json:"macos_bundle_id"`
+	Files             []githubReleaseMetadataFile `json:"files"`
 }
 
 type githubReleaseMetadataFile struct {
 	Name   string `json:"name"`
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
+}
+
+type githubMacOSVerification struct {
+	SchemaVersion  int    `json:"schema_version"`
+	Verified       bool   `json:"verified"`
+	RID            string `json:"rid"`
+	BundleID       string `json:"bundle_id"`
+	SourceRevision string `json:"source_revision"`
+	Version        string `json:"version"`
+	BuildNumber    int64  `json:"build_number"`
+	Filename       string `json:"filename"`
+	Size           int64  `json:"size"`
+	SHA256         string `json:"sha256"`
+	SignerSHA1     string `json:"signer_sha1"`
+	SignerSHA256   string `json:"signer_sha256"`
 }
 
 // NewGitHubReleaseCatalog creates the production catalog bound to the fixed
@@ -166,16 +201,19 @@ func (c *GitHubReleaseCatalog) LatestWindowsStable(ctx context.Context, currentB
 
 func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, architecture string, currentBuild int64) (Offer, error) {
 	windows := platform == "windows" && architecture == "x64"
-	if !windows && (platform != "android" || architecture != "universal") {
+	android := platform == "android" && architecture == "universal"
+	macos := platform == "macos" && (architecture == "arm64" || architecture == "x64")
+	if !windows && !android && !macos {
 		return Offer{}, nil
 	}
 	if c == nil || c.apiBaseURL == nil || c.client == nil || ctx == nil || currentBuild < 0 {
 		return Offer{}, ErrUnavailable
 	}
-	release, manifestBytes, metadataBytes, err := c.loadReleaseSnapshot(ctx)
+	snapshot, err := c.loadReleaseSnapshot(ctx)
 	if err != nil {
 		return Offer{}, err
 	}
+	release, manifestBytes, metadataBytes := snapshot.release, snapshot.manifest, snapshot.metadata
 	publishedAt, err := time.Parse(time.RFC3339, release.PublishedAt)
 	if release.Draft || release.Prerelease || !githubVersionPattern.MatchString(release.TagName) || err != nil {
 		return Offer{}, fmt.Errorf("%w: GitHub release is not a published stable release", ErrInvalidArtifact)
@@ -187,7 +225,8 @@ func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, archi
 	}
 	if manifest.SchemaVersion != 1 || manifest.ReleaseMode != "production" || manifest.Version != version ||
 		manifest.BuildNumber < 1 || manifest.BuildNumber > 65535 ||
-		!regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(manifest.Source) {
+		!githubCommitPattern.MatchString(manifest.Source) ||
+		release.TargetCommitish != manifest.Source {
 		return Offer{}, fmt.Errorf("%w: GitHub artifact manifest identity is invalid", ErrInvalidArtifact)
 	}
 	var metadata githubReleaseMetadata
@@ -195,27 +234,42 @@ func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, archi
 		return Offer{}, fmt.Errorf("%w: GitHub release metadata is invalid", ErrInvalidArtifact)
 	}
 	if metadata.SchemaVersion != 1 || metadata.Version != version || metadata.BuildNumber != manifest.BuildNumber ||
-		metadata.Source != manifest.Source || normalizeHex(metadata.Signers["android_signer_sha256"]) != DefaultGitHubAndroidSignerSHA256 {
-		return Offer{}, fmt.Errorf("%w: GitHub release signer or identity policy is invalid", ErrInvalidArtifact)
+		metadata.Source != manifest.Source {
+		return Offer{}, fmt.Errorf("%w: GitHub release identity is invalid", ErrInvalidArtifact)
 	}
 
-	// Only APK and APK+Setup are published. A missing Setup is legitimate
-	// only when both declarations agree and no installer was published.
+	hasAPK := slices.Contains(metadata.ArtifactTypes, "apk")
 	hasSetup := slices.Contains(metadata.ArtifactTypes, "setup")
-	expectedCount := 1
-	if hasSetup {
-		expectedCount++
+	macosOnly := slices.Contains(metadata.ArtifactTypes, "macos-zip")
+	if macosOnly {
+		if len(metadata.ArtifactTypes) != 1 || !metadata.MacOS || len(manifest.Artifacts) != 2 {
+			return Offer{}, fmt.Errorf("%w: GitHub macOS-only artifact types are inconsistent", ErrInvalidArtifact)
+		}
+	} else {
+		expectedCount := 0
+		if hasAPK {
+			expectedCount++
+		}
+		if hasSetup {
+			expectedCount++
+		}
+		if !hasAPK || len(metadata.ArtifactTypes) != expectedCount || len(manifest.Artifacts) != expectedCount {
+			return Offer{}, fmt.Errorf("%w: GitHub client artifact types are inconsistent", ErrInvalidArtifact)
+		}
 	}
-	if len(metadata.ArtifactTypes) != expectedCount || !slices.Contains(metadata.ArtifactTypes, "apk") ||
-		len(manifest.Artifacts) != expectedCount {
-		return Offer{}, fmt.Errorf("%w: GitHub client artifact types are inconsistent", ErrInvalidArtifact)
-	}
-	apk, err := githubAndroidArtifact(manifest)
-	if err != nil {
-		return Offer{}, err
-	}
-	if err := c.verifyClientArtifact(release, metadata, apk); err != nil {
-		return Offer{}, err
+
+	var apk githubArtifactRecord
+	if hasAPK {
+		if normalizeHex(metadata.Signers["android_signer_sha256"]) != DefaultGitHubAndroidSignerSHA256 {
+			return Offer{}, fmt.Errorf("%w: GitHub Android signer policy is invalid", ErrInvalidArtifact)
+		}
+		apk, err = githubAndroidArtifact(manifest)
+		if err != nil {
+			return Offer{}, err
+		}
+		if err := c.verifyClientArtifact(release, metadata, apk); err != nil {
+			return Offer{}, err
+		}
 	}
 	var setup githubArtifactRecord
 	if hasSetup {
@@ -230,7 +284,69 @@ func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, archi
 			return Offer{}, err
 		}
 	}
-	if !matchesClientFiles(release, metadata, apk, setup) {
+	macosZips := map[string]githubArtifactRecord{}
+	if metadata.MacOS {
+		if normalizeHex(metadata.MacOSSignerSHA256) != DefaultGitHubMacOSSignerSHA256 ||
+			normalizeHex(metadata.MacOSSignerSHA1) != DefaultGitHubMacOSSignerSHA1 ||
+			metadata.MacOSBundleID != DefaultGitHubMacOSBundleID {
+			return Offer{}, fmt.Errorf("%w: GitHub macOS signer or bundle policy is invalid", ErrInvalidArtifact)
+		}
+		for _, arch := range []string{"arm64", "x64"} {
+			rid := "osx-" + arch
+			zipName := fmt.Sprintf("TermLink-macOS-%s-%d-%s.zip", version, manifest.BuildNumber, rid)
+			verName := fmt.Sprintf("macos-%s-verification.json", rid)
+			zipAsset, assetErr := c.requireAsset(release, zipName)
+			if assetErr != nil {
+				return Offer{}, assetErr
+			}
+			zipDigest := normalizeGitHubDigest(zipAsset.Digest)
+			if !metadataHasFile(metadata.Files, zipName, zipAsset.Size, zipDigest) {
+				return Offer{}, fmt.Errorf("%w: GitHub macOS ZIP metadata mismatch", ErrInvalidArtifact)
+			}
+			verAsset, verErr := c.requireAsset(release, verName)
+			if verErr != nil {
+				return Offer{}, verErr
+			}
+			if !metadataHasFile(metadata.Files, verName, verAsset.Size, normalizeGitHubDigest(verAsset.Digest)) {
+				return Offer{}, fmt.Errorf("%w: GitHub macOS verification metadata mismatch", ErrInvalidArtifact)
+			}
+			verBytes, ok := snapshot.macosVerifications[rid]
+			if !ok {
+				return Offer{}, fmt.Errorf("%w: GitHub macOS verification payload is missing", ErrInvalidArtifact)
+			}
+			var verification githubMacOSVerification
+			if err := decodeSingleJSON(verBytes, &verification); err != nil {
+				return Offer{}, fmt.Errorf("%w: GitHub macOS verification JSON is invalid", ErrInvalidArtifact)
+			}
+			if verification.SchemaVersion != 1 || !verification.Verified ||
+				verification.RID != rid || verification.BundleID != DefaultGitHubMacOSBundleID ||
+				verification.SourceRevision != manifest.Source ||
+				verification.Version != version || verification.BuildNumber != manifest.BuildNumber ||
+				verification.Filename != zipName || verification.Size != zipAsset.Size ||
+				normalizeHex(verification.SHA256) != zipDigest ||
+				normalizeHex(verification.SignerSHA1) != DefaultGitHubMacOSSignerSHA1 ||
+				normalizeHex(verification.SignerSHA256) != DefaultGitHubMacOSSignerSHA256 {
+				return Offer{}, fmt.Errorf("%w: GitHub macOS verification record does not match the release", ErrInvalidArtifact)
+			}
+			record := githubArtifactRecord{
+				Path:     "artifacts/release/" + version + "-" + strconv.FormatInt(manifest.BuildNumber, 10) + "/" + zipName,
+				Size:     zipAsset.Size,
+				SHA256:   zipDigest,
+				Platform: "macos",
+				Type:     "macos-zip",
+				RID:      rid,
+				Version:  version,
+			}
+			if macosOnly {
+				manifestRecord, manifestErr := githubMacOSManifestArtifact(manifest, rid)
+				if manifestErr != nil || manifestRecord.Size != record.Size || manifestRecord.SHA256 != record.SHA256 || manifestRecord.Path != record.Path {
+					return Offer{}, fmt.Errorf("%w: GitHub macOS manifest entry mismatch", ErrInvalidArtifact)
+				}
+			}
+			macosZips[arch] = record
+		}
+	}
+	if !matchesClientFiles(release, metadata, apk, setup, macosZips) {
 		return Offer{}, fmt.Errorf("%w: GitHub release contains duplicate or undeclared client files", ErrInvalidArtifact)
 	}
 	manifestAsset, err := c.requireAsset(release, "artifact-manifest.json")
@@ -244,13 +360,21 @@ func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, archi
 	if len(notes) > 32*1024 || strings.IndexFunc(notes, func(r rune) bool { return r == '\u0000' }) >= 0 {
 		return Offer{}, fmt.Errorf("%w: GitHub release notes are invalid", ErrInvalidArtifact)
 	}
-	// Validate the entire release before a no-update response can allow fallback.
-	if manifest.BuildNumber <= currentBuild || (windows && !hasSetup) {
+	if manifest.BuildNumber <= currentBuild ||
+		(android && !hasAPK) ||
+		(windows && !hasSetup) ||
+		(macos && !metadata.MacOS) {
 		return Offer{}, nil
 	}
-	selected, fileType, signer := apk, "apk", DefaultGitHubAndroidSignerSHA256
-	if windows {
+	var selected githubArtifactRecord
+	var fileType, signer string
+	switch {
+	case windows:
 		selected, fileType, signer = setup, "exe", c.windowsSignerSHA1
+	case android:
+		selected, fileType, signer = apk, "apk", DefaultGitHubAndroidSignerSHA256
+	case macos:
+		selected, fileType, signer = macosZips[architecture], "zip", DefaultGitHubMacOSSignerSHA256
 	}
 	return Offer{
 		Available: true, Version: version, Build: manifest.BuildNumber, ReleaseNotes: notes, PublishedAt: publishedAt,
@@ -262,14 +386,23 @@ func (c *GitHubReleaseCatalog) LatestStable(ctx context.Context, platform, archi
 	}, nil
 }
 
-// Source archives, checksums and macOS ZIPs may accompany the client files.
-func matchesClientFiles(release githubRelease, metadata githubReleaseMetadata, apk, setup githubArtifactRecord) bool {
+// Source archives, checksums and verification metadata may accompany the client files.
+func matchesClientFiles(release githubRelease, metadata githubReleaseMetadata, apk, setup githubArtifactRecord, macosZips map[string]githubArtifactRecord) bool {
+	allowedMacZips := make(map[string]bool, len(macosZips))
+	for _, record := range macosZips {
+		allowedMacZips[path.Base(record.Path)] = true
+	}
 	declared := func(name string) bool {
 		switch strings.ToLower(path.Ext(name)) {
 		case ".apk":
-			return name == path.Base(apk.Path)
+			return apk.Path != "" && name == path.Base(apk.Path)
 		case ".exe":
 			return setup.Path != "" && name == path.Base(setup.Path)
+		case ".zip":
+			if strings.HasPrefix(strings.ToLower(name), "termlink-macos-") {
+				return allowedMacZips[name]
+			}
+			return true
 		default:
 			return true
 		}
@@ -302,21 +435,48 @@ func (c *GitHubReleaseCatalog) verifyClientArtifact(release githubRelease, metad
 	return nil
 }
 
-func (c *GitHubReleaseCatalog) loadReleaseSnapshot(ctx context.Context) (githubRelease, []byte, []byte, error) {
+func (c *GitHubReleaseCatalog) loadReleaseSnapshot(ctx context.Context) (githubReleaseSnapshot, error) {
 	if c == nil || c.client == nil || c.apiBaseURL == nil {
-		return githubRelease{}, nil, nil, ErrUnavailable
+		return githubReleaseSnapshot{}, ErrUnavailable
+	}
+	if ctx.Err() != nil {
+		return githubReleaseSnapshot{}, ErrUnavailable
 	}
 	c.cacheMu.Lock()
-	defer c.cacheMu.Unlock()
-	if !time.Now().Before(c.cache.expiresAt) {
-		snapshot, err := c.fetchReleaseSnapshot(ctx)
-		if err != nil {
-			// Negative cache hits must preserve integrity failures across platforms.
-			snapshot = githubReleaseSnapshot{expiresAt: time.Now().Add(time.Minute), err: err}
-		}
-		c.cache = snapshot
+	if time.Now().Before(c.cache.expiresAt) {
+		cached := c.cache
+		c.cacheMu.Unlock()
+		return cached, cached.err
 	}
-	return c.cache.release, c.cache.manifest, c.cache.metadata, c.cache.err
+	inflight := c.inflight
+	if inflight == nil {
+		inflight = &githubReleaseFetch{done: make(chan struct{})}
+		c.inflight = inflight
+		go func() {
+			// Detach from any single caller's cancellation so a disconnected
+			// request cannot abort the shared fetch or poison the negative cache.
+			fetchCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			snapshot, err := c.fetchReleaseSnapshot(fetchCtx)
+			if err != nil {
+				// Negative cache hits must preserve integrity failures across platforms.
+				snapshot = githubReleaseSnapshot{expiresAt: time.Now().Add(time.Minute), err: err}
+			}
+			c.cacheMu.Lock()
+			c.cache = snapshot
+			c.inflight = nil
+			inflight.snapshot = snapshot
+			close(inflight.done)
+			c.cacheMu.Unlock()
+		}()
+	}
+	c.cacheMu.Unlock()
+	select {
+	case <-inflight.done:
+		return inflight.snapshot, inflight.snapshot.err
+	case <-ctx.Done():
+		return githubReleaseSnapshot{}, ErrUnavailable
+	}
 }
 
 func (c *GitHubReleaseCatalog) fetchReleaseSnapshot(ctx context.Context) (githubReleaseSnapshot, error) {
@@ -340,70 +500,31 @@ func (c *GitHubReleaseCatalog) fetchReleaseSnapshot(ctx context.Context) (github
 	if err != nil {
 		return githubReleaseSnapshot{}, err
 	}
+	var parsedMeta struct {
+		MacOS bool `json:"macos"`
+	}
+	var macosVerifications map[string][]byte
+	if err := json.Unmarshal(metadata, &parsedMeta); err == nil && parsedMeta.MacOS {
+		macosVerifications = make(map[string][]byte, 2)
+		for _, rid := range []string{"osx-arm64", "osx-x64"} {
+			verAsset, verErr := c.requireAsset(release, "macos-"+rid+"-verification.json")
+			if verErr != nil {
+				return githubReleaseSnapshot{}, verErr
+			}
+			verBytes, fetchErr := c.fetchAsset(ctx, verAsset)
+			if fetchErr != nil {
+				return githubReleaseSnapshot{}, fetchErr
+			}
+			macosVerifications[rid] = verBytes
+		}
+	}
 	return githubReleaseSnapshot{
-		expiresAt: time.Now().Add(githubReleaseCacheTTL),
-		release:   release,
-		manifest:  manifest,
-		metadata:  metadata,
+		expiresAt:          time.Now().Add(githubReleaseCacheTTL),
+		release:            release,
+		manifest:           manifest,
+		metadata:           metadata,
+		macosVerifications: macosVerifications,
 	}, nil
-}
-
-// FallbackCatalog prefers a suitable GitHub release, but keeps already
-// published AppShip releases available to old installations during migration.
-// It compares builds before selecting a fallback so an older AppShip release
-// can never downgrade an Agent that already observed a newer GitHub release.
-type FallbackCatalog struct {
-	Primary PlatformCatalog
-	Legacy  Catalog
-}
-
-func (c *FallbackCatalog) LatestWindowsStable(ctx context.Context, currentBuild int64) (Offer, error) {
-	return c.LatestStable(ctx, "windows", "x64", currentBuild)
-}
-
-func (c *FallbackCatalog) LatestStable(ctx context.Context, platform, architecture string, currentBuild int64) (Offer, error) {
-	if c == nil {
-		return Offer{}, ErrUnavailable
-	}
-	var primary Offer
-	var primaryErr error
-	if c.Primary != nil {
-		primary, primaryErr = c.Primary.LatestStable(ctx, platform, architecture, currentBuild)
-	}
-	if !canFallback(primaryErr) {
-		return Offer{}, primaryErr
-	}
-	if primaryErr == nil && primary.Available && primary.Build > currentBuild {
-		return primary, nil
-	}
-	var legacy Offer
-	var legacyErr error
-	if legacyCatalog, ok := c.Legacy.(PlatformCatalog); ok {
-		legacy, legacyErr = legacyCatalog.LatestStable(ctx, platform, architecture, currentBuild)
-	} else if platform == "windows" && architecture == "x64" && c.Legacy != nil {
-		legacy, legacyErr = c.Legacy.LatestWindowsStable(ctx, currentBuild)
-	}
-	return chooseFallbackOffer(currentBuild, primaryErr, legacy, legacyErr)
-}
-
-func canFallback(err error) bool {
-	return err == nil || (errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrInvalidArtifact))
-}
-
-func chooseFallbackOffer(currentBuild int64, primaryErr error, legacy Offer, legacyErr error) (Offer, error) {
-	if !canFallback(primaryErr) {
-		return Offer{}, primaryErr
-	}
-	if errors.Is(legacyErr, ErrInvalidArtifact) {
-		return Offer{}, legacyErr
-	}
-	if legacyErr == nil && legacy.Available && legacy.Build > currentBuild {
-		return legacy, nil
-	}
-	if primaryErr != nil || legacyErr != nil {
-		return Offer{}, ErrUnavailable
-	}
-	return Offer{}, nil
 }
 
 func (c *GitHubReleaseCatalog) fetchLatestRelease(ctx context.Context) (githubRelease, error) {
@@ -498,7 +619,7 @@ func githubWindowsArtifact(manifest githubArtifactManifest) (githubArtifactRecor
 		}
 	}
 	if count != 1 || result.Version != manifest.Version || result.Size < 1 || result.Size > githubReleaseAssetMaximumBytes ||
-		!regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(strings.ToLower(result.SHA256)) ||
+		!githubSHA256Pattern.MatchString(strings.ToLower(result.SHA256)) ||
 		path.IsAbs(result.Path) || strings.Contains(result.Path, "\\") || strings.Contains(result.Path, "..") ||
 		path.Ext(result.Path) != ".exe" {
 		return githubArtifactRecord{}, fmt.Errorf("%w: GitHub Windows setup manifest entry is invalid", ErrInvalidArtifact)
@@ -520,7 +641,7 @@ func githubAndroidArtifact(manifest githubArtifactManifest) (githubArtifactRecor
 		}
 	}
 	if count != 1 || result.Version != manifest.Version || result.Size < 1 || result.Size > githubReleaseAssetMaximumBytes ||
-		!regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(strings.ToLower(result.SHA256)) ||
+		!githubSHA256Pattern.MatchString(strings.ToLower(result.SHA256)) ||
 		path.IsAbs(result.Path) || strings.Contains(result.Path, "\\") || strings.Contains(result.Path, "..") ||
 		path.Ext(result.Path) != ".apk" {
 		return githubArtifactRecord{}, fmt.Errorf("%w: GitHub Android APK manifest entry is invalid", ErrInvalidArtifact)
@@ -528,6 +649,28 @@ func githubAndroidArtifact(manifest githubArtifactManifest) (githubArtifactRecor
 	expected := fmt.Sprintf("TermLink-Android-%s-%d.apk", manifest.Version, manifest.BuildNumber)
 	if result.Path != "artifacts/release/"+manifest.Version+"-"+strconv.FormatInt(manifest.BuildNumber, 10)+"/"+expected {
 		return githubArtifactRecord{}, fmt.Errorf("%w: GitHub Android asset identity is invalid", ErrInvalidArtifact)
+	}
+	result.SHA256 = strings.ToLower(result.SHA256)
+	return result, nil
+}
+
+func githubMacOSManifestArtifact(manifest githubArtifactManifest, rid string) (githubArtifactRecord, error) {
+	var result githubArtifactRecord
+	count := 0
+	for _, artifact := range manifest.Artifacts {
+		if artifact.Platform == "macos" && artifact.Type == "macos-zip" && artifact.RID == rid {
+			result, count = artifact, count+1
+		}
+	}
+	if count != 1 || result.Version != manifest.Version || result.Size < 1 || result.Size > githubReleaseAssetMaximumBytes ||
+		!githubSHA256Pattern.MatchString(strings.ToLower(result.SHA256)) ||
+		path.IsAbs(result.Path) || strings.Contains(result.Path, "\\") || strings.Contains(result.Path, "..") ||
+		path.Ext(result.Path) != ".zip" {
+		return githubArtifactRecord{}, fmt.Errorf("%w: GitHub macOS ZIP manifest entry is invalid", ErrInvalidArtifact)
+	}
+	expected := fmt.Sprintf("TermLink-macOS-%s-%d-%s.zip", manifest.Version, manifest.BuildNumber, rid)
+	if result.Path != "artifacts/release/"+manifest.Version+"-"+strconv.FormatInt(manifest.BuildNumber, 10)+"/"+expected {
+		return githubArtifactRecord{}, fmt.Errorf("%w: GitHub macOS asset identity is invalid", ErrInvalidArtifact)
 	}
 	result.SHA256 = strings.ToLower(result.SHA256)
 	return result, nil

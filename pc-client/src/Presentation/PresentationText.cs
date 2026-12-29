@@ -265,9 +265,9 @@ public static class PresentationText
     public static string Author => Pick("作者", "Author");
     public static string ApplicationVersion => Pick("桌面端版本", "Desktop version");
     public static string AboutDetail => Pick("TermLink 桌面控制端和更新信息。", "TermLink desktop control UI and update information.");
-    public static string AppShipReleaseNotes => Pick("AppShip 版本说明", "AppShip release notes");
-    public static string UpdateNotChecked => Pick("正在等待 AppShip 版本信息。", "Waiting for AppShip version information.");
-    public static string CheckingUpdates => Pick("正在检查 AppShip 更新…", "Checking AppShip for updates…");
+    public static string ReleaseNotesHeading => Pick("版本说明", "Release notes");
+    public static string UpdateNotChecked => Pick("正在等待 GitHub Releases 版本信息。", "Waiting for GitHub Releases version information.");
+    public static string CheckingUpdates => Pick("正在检查 GitHub Releases 更新…", "Checking GitHub Releases for updates…");
     public static string Appearance => Pick("外观", "Appearance");
     public static string AppearanceDetail => Pick("与 Android 使用同一套品牌颜色。", "Uses the same brand colors as Android.");
     public static string FollowSystem => Pick("跟随系统", "System");
@@ -360,8 +360,8 @@ public static class PresentationText
             DesktopUpdateDecision.NoUpdate => Pick($"当前已是最新版本 · {version}", $"Up to date · {version}"),
             DesktopUpdateDecision.Optional => Pick($"发现可选更新 · {version}", $"Optional update available · {version}"),
             DesktopUpdateDecision.Required => Pick($"发现必要更新 · {version}", $"Required update available · {version}"),
-            DesktopUpdateDecision.NotConfigured => Pick("AppShip 更新服务未配置。", "AppShip update service is not configured."),
-            _ => Pick("AppShip 更新检查失败。", "AppShip update check failed."),
+            DesktopUpdateDecision.NotConfigured => Pick("更新服务未配置。", "Update service is not configured."),
+            _ => Pick("GitHub Releases 更新检查失败。", "GitHub Releases update check failed."),
         };
     }
 
@@ -376,7 +376,7 @@ public static class PresentationText
     }
 
     public static string UpdateCheckFailed(string detail) =>
-        Pick($"AppShip 更新检查失败 · {detail}", $"AppShip update check failed · {detail}");
+        Pick($"GitHub Releases 更新检查失败 · {detail}", $"GitHub Releases update check failed · {detail}");
 
     private static string UpdateVersion(string? versionName, long? buildNumber)
     {

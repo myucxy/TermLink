@@ -118,7 +118,6 @@ $scriptPath = Join-Path $repositoryRoot 'scripts\Build-Release.ps1'
 $schemaPath = Join-Path $PSScriptRoot 'artifact-manifest.schema.json'
 $verificationScriptPath = Join-Path $PSScriptRoot 'Verify-LocalRelease.ps1'
 $verificationModulePath = Join-Path $PSScriptRoot 'ReleaseVerification.psm1'
-$appShipWrapperPath = Join-Path $repositoryRoot 'scripts\Publish-AppShipProduction.ps1'
 $setupBuilderPath = Join-Path $repositoryRoot 'win-agent\package\Build-Setup.ps1'
 $msixBuilderPath = Join-Path $repositoryRoot 'win-agent\package\Build-Msix.ps1'
 $installerValidatorPath = Join-Path $repositoryRoot 'win-agent\tests\Validate-WindowsInstaller.ps1'
@@ -147,18 +146,9 @@ $null = [Management.Automation.Language.Parser]::ParseFile(
     [ref]$moduleParseErrors)
 Assert-True ($moduleParseErrors.Count -eq 0) `
     ("ReleaseVerification.psm1 parser errors:`n" + (($moduleParseErrors | ForEach-Object { $_.Message }) -join "`n"))
-$wrapperTokens = $null
-$wrapperParseErrors = $null
-$null = [Management.Automation.Language.Parser]::ParseFile(
-    $appShipWrapperPath,
-    [ref]$wrapperTokens,
-    [ref]$wrapperParseErrors)
-Assert-True ($wrapperParseErrors.Count -eq 0) `
-    ("Publish-AppShipProduction.ps1 parser errors:`n" + (($wrapperParseErrors | ForEach-Object { $_.Message }) -join "`n"))
 Import-Module $verificationModulePath -Force
 $releaseScriptSource = Get-Content -LiteralPath $scriptPath -Raw
 $verificationScriptSource = Get-Content -LiteralPath $verificationScriptPath -Raw
-$appShipWrapperSource = Get-Content -LiteralPath $appShipWrapperPath -Raw
 $setupBuilderSource = Get-Content -LiteralPath $setupBuilderPath -Raw
 $msixBuilderSource = Get-Content -LiteralPath $msixBuilderPath -Raw
 $installerValidatorSource = Get-Content -LiteralPath $installerValidatorPath -Raw
@@ -395,16 +385,6 @@ Assert-True ($releaseScriptSource.Contains("[string]::IsNullOrEmpty(`$timestampU
     'Production release orchestration does not reject timestamp URLs containing userinfo.'
 Assert-True ($releaseScriptSource.Contains("'ANDROID_SDK_ROOT', 'ANDROID_HOME'")) `
     'AndroidSdkPath is not propagated to the Gradle process environment.'
-Assert-True ($appShipWrapperSource.Contains('& $verificationScript @verificationParameters')) `
-    'AppShip production wrapper does not rerun the standalone Production verifier.'
-Assert-True ($appShipWrapperSource.Contains('$finalManifestSha256 -ceq $manifestSha256')) `
-    'AppShip production wrapper does not reject a manifest changed during verification.'
-Assert-True ($appShipWrapperSource.Contains('$verificationParameters.RequireWindowsTimestamp = $true')) `
-    'AppShip production wrapper does not require Windows timestamp verification.'
-Assert-True ($appShipWrapperSource.Contains("SignatureDecision = 'approved'")) `
-    'AppShip production wrapper does not bind the reviewed artifact to signature approval.'
-Assert-True ($appShipWrapperSource.Contains('[IO.FileShare]::None')) `
-    'AppShip production wrapper does not serialize publishing to one application/channel/version state.'
 
 $androidSignerSha256 = 'f374794c07dbc34299d6c141cba4eee034849efc625a031eb893dc5748df021b'
 $androidSignatureFixture = @(
@@ -1028,232 +1008,4 @@ finally {
     }
 }
 
-$appShipProbeVersion = '98.76.54'
-$appShipProbeBuild = Get-Random -Minimum 40000 -Maximum 65000
-$appShipProbeRoot = Join-Path $repositoryRoot `
-    "artifacts\release\$appShipProbeVersion-$appShipProbeBuild"
-while (Test-Path -LiteralPath $appShipProbeRoot) {
-    $appShipProbeBuild = Get-Random -Minimum 40000 -Maximum 65000
-    $appShipProbeRoot = Join-Path $repositoryRoot `
-        "artifacts\release\$appShipProbeVersion-$appShipProbeBuild"
-}
-[IO.Directory]::CreateDirectory($appShipProbeRoot) | Out-Null
-try {
-    $appShipApkName = "TermLink-Android-$appShipProbeVersion-$appShipProbeBuild.apk"
-    $appShipApkPath = Join-Path $appShipProbeRoot $appShipApkName
-    [IO.File]::WriteAllText(
-        $appShipApkPath,
-        'appship-production-gate-probe',
-        (New-Object Text.UTF8Encoding -ArgumentList $false))
-    $appShipApk = Get-Item -LiteralPath $appShipApkPath
-    $appShipApkHash = (Get-FileHash -LiteralPath $appShipApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $appShipAabName = "TermLink-Android-$appShipProbeVersion-$appShipProbeBuild.aab"
-    $appShipAabPath = Join-Path $appShipProbeRoot $appShipAabName
-    [IO.File]::WriteAllText(
-        $appShipAabPath,
-        'appship-production-aab-coexistence-gate-probe',
-        (New-Object Text.UTF8Encoding -ArgumentList $false))
-    $appShipAab = Get-Item -LiteralPath $appShipAabPath
-    $appShipAabHash = (Get-FileHash -LiteralPath $appShipAabPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $appShipSetupName = "TermLink-Setup-$appShipProbeVersion.$appShipProbeBuild-x64.exe"
-    $appShipSetupPath = Join-Path $appShipProbeRoot $appShipSetupName
-    [IO.File]::WriteAllText(
-        $appShipSetupPath,
-        'appship-windows-production-gate-probe',
-        (New-Object Text.UTF8Encoding -ArgumentList $false))
-    $appShipSetup = Get-Item -LiteralPath $appShipSetupPath
-    $appShipSetupHash = (Get-FileHash -LiteralPath $appShipSetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $appShipManifest = [pscustomobject][ordered]@{
-        schema_version = 1
-        version = $appShipProbeVersion
-        build_number = $appShipProbeBuild
-        release_mode = 'production'
-        artifacts = @(
-            [pscustomobject][ordered]@{
-                path = "artifacts/release/$appShipProbeVersion-$appShipProbeBuild/$appShipApkName"
-                size = [int64]$appShipApk.Length
-                sha256 = $appShipApkHash
-                platform = 'android'
-                type = 'apk'
-                version = $appShipProbeVersion
-            },
-            [pscustomobject][ordered]@{
-                path = "artifacts/release/$appShipProbeVersion-$appShipProbeBuild/$appShipAabName"
-                size = [int64]$appShipAab.Length
-                sha256 = $appShipAabHash
-                platform = 'android'
-                type = 'aab'
-                version = $appShipProbeVersion
-            },
-            [pscustomobject][ordered]@{
-                path = "artifacts/release/$appShipProbeVersion-$appShipProbeBuild/$appShipSetupName"
-                size = [int64]$appShipSetup.Length
-                sha256 = $appShipSetupHash
-                platform = 'windows-x64'
-                type = 'setup'
-                version = $appShipProbeVersion
-            }
-        )
-    }
-    $appShipManifestPath = Join-Path $appShipProbeRoot 'artifact-manifest.json'
-    [IO.File]::WriteAllText(
-        $appShipManifestPath,
-        (($appShipManifest | ConvertTo-Json -Depth 6) + [Environment]::NewLine),
-        (New-Object Text.UTF8Encoding -ArgumentList $false))
-    $appShipPlanJson = @(& $appShipWrapperPath `
-        -ManifestPath $appShipManifestPath `
-        -Target AndroidApk `
-        -BaseURL 'https://appship.example.test:8910' `
-        -AndroidSdkPath 'D:\AndroidSdkPlanProbe' `
-        -ExpectedAndroidSignerSha256 $androidSignerSha256 `
-        -ExpectedWindowsSignerSha1 $windowsSignerSha1 `
-        -Plan) -join "`n"
-    $appShipPlan = $appShipPlanJson | ConvertFrom-Json
-    Assert-True ($appShipPlan.release_mode -ceq 'production' -and $appShipPlan.upload -eq $false -and
-        $appShipPlan.full_verification_performed -eq $false) `
-        'AppShip plan implied upload or full production verification.'
-    Assert-True ($appShipPlan.application_slug -ceq 'termlink-android' -and
-        $appShipPlan.platform -ceq 'android' -and $appShipPlan.file_kind -ceq 'apk' -and
-        $appShipPlan.architecture -ceq 'universal') `
-        'AppShip Android target mapping is incorrect.'
-    Assert-True ([string]$appShipPlan.artifact_path -ceq [IO.Path]::GetFullPath($appShipApkPath)) `
-        'AppShip wrapper did not select the exact manifest artifact path.'
-    Assert-True ([string]$appShipPlan.artifact_sha256 -ceq $appShipApkHash) `
-        'AppShip wrapper did not retain the exact manifest artifact hash.'
-    Assert-True ([IO.Path]::GetFileName([string]$appShipPlan.state_path) -ceq
-        "termlink-android-stable-$appShipProbeVersion-build$appShipProbeBuild-signature-approved.json") `
-        'AppShip wrapper state path is not unique to application/channel/version.'
-
-    $appShipWindowsPlanJson = @(& $appShipWrapperPath `
-        -ManifestPath $appShipManifestPath `
-        -Target WindowsSetup `
-        -BaseURL 'https://appship.example.test:8910' `
-        -AndroidSdkPath 'D:\AndroidSdkPlanProbe' `
-        -ExpectedAndroidSignerSha256 $androidSignerSha256 `
-        -ExpectedWindowsSignerSha1 $windowsSignerSha1 `
-        -Plan) -join "`n"
-    $appShipWindowsPlan = $appShipWindowsPlanJson | ConvertFrom-Json
-    Assert-True ($appShipWindowsPlan.application_slug -ceq 'termlink-win64' -and
-        $appShipWindowsPlan.platform -ceq 'windows' -and $appShipWindowsPlan.file_kind -ceq 'exe' -and
-        $appShipWindowsPlan.architecture -ceq 'x64') `
-        'AppShip Windows target mapping is incorrect.'
-    Assert-True ([string]$appShipWindowsPlan.artifact_path -ceq [IO.Path]::GetFullPath($appShipSetupPath) -and
-        [string]$appShipWindowsPlan.artifact_sha256 -ceq $appShipSetupHash) `
-        'AppShip Windows wrapper did not select the exact manifest path/hash.'
-    Assert-True ([IO.Path]::GetFileName([string]$appShipWindowsPlan.state_path) -ceq
-        "termlink-win64-stable-$appShipProbeVersion-build$appShipProbeBuild-signature-approved.json") `
-        'AppShip Windows state path is not unique to application/channel/version.'
-    $appShipPreviewPlanJson = @(& $appShipWrapperPath `
-        -ManifestPath $appShipManifestPath `
-        -Target WindowsSetup `
-        -BaseURL 'https://appship.example.test:8910' `
-        -AndroidSdkPath 'D:\AndroidSdkPlanProbe' `
-        -ExpectedAndroidSignerSha256 $androidSignerSha256 `
-        -ExpectedWindowsSignerSha1 $windowsSignerSha1 `
-        -Channel preview `
-        -Plan) -join "`n"
-    $appShipPreviewPlan = $appShipPreviewPlanJson | ConvertFrom-Json
-    Assert-True ($appShipPreviewPlan.application_slug -ceq 'termlink-win64-preview' -and
-        $appShipPreviewPlan.release_track -ceq 'preview' -and
-        $appShipPreviewPlan.channel -ceq 'beta' -and
-        $appShipPreviewPlan.create_application_if_missing -eq $true) `
-        'Preview track was not mapped to the AppShip beta channel.'
-
-    if ($PSVersionTable.PSVersion -ge [Version]'7.2') {
-        # Exercise the real publish branch without network access. Missing source
-        # identity must fail before the reviewed client could be invoked.
-        $probePublisherPath = Join-Path $appShipProbeRoot 'never-publish.ps1'
-        [IO.File]::WriteAllText($probePublisherPath, @'
-#Requires -Version 7.2
-# schemaVersion = 'appship.publish-state/v1'
-# Idempotency-Key
-# SignatureDecision
-throw 'The AppShip publisher must not run in this self-test.'
-'@, (New-Object Text.UTF8Encoding -ArgumentList $false))
-        $probeCredential = [PSCredential]::new('fixture-only',
-            (ConvertTo-SecureString 'fixture-only' -AsPlainText -Force))
-        $publishProbe = @{
-            ManifestPath = $appShipManifestPath
-            Target = 'AndroidApk'
-            BaseURL = 'https://appship.example.test:8910'
-            Credential = $probeCredential
-            PublishScriptPath = $probePublisherPath
-            AndroidSdkPath = 'D:\AndroidSdkPlanProbe'
-            ExpectedAndroidSignerSha256 = $androidSignerSha256
-            ExpectedWindowsSignerSha1 = $windowsSignerSha1
-            SignatureApproved = $true
-            SignatureReviewNote = 'Local fixture only; no upload'
-        }
-        $missingPublishSourceRejected = $false
-        try { $null = & $appShipWrapperPath @publishProbe }
-        catch { $missingPublishSourceRejected = $_.Exception.Message.Contains('missing source_revision') }
-        Assert-True $missingPublishSourceRejected `
-            'The actual AppShip publish branch accepted a client manifest without source_revision.'
-
-        $appShipManifest | Add-Member -NotePropertyName source_revision `
-            -NotePropertyValue ((& git -C $repositoryRoot rev-parse HEAD).Trim())
-        [IO.File]::WriteAllText($appShipManifestPath,
-            (($appShipManifest | ConvertTo-Json -Depth 6) + [Environment]::NewLine),
-            (New-Object Text.UTF8Encoding -ArgumentList $false))
-        $missingPublishCoreRejected = $false
-        try { $null = & $appShipWrapperPath @publishProbe }
-        catch { $missingPublishCoreRejected = $_.Exception.Message.Contains('missing core_revision') }
-        Assert-True $missingPublishCoreRejected `
-            'The actual AppShip publish branch accepted a client manifest without core_revision.'
-        $appShipManifest.PSObject.Properties.Remove('source_revision')
-    }
-
-    $appShipManifest.release_mode = 'development'
-    [IO.File]::WriteAllText(
-        $appShipManifestPath,
-        (($appShipManifest | ConvertTo-Json -Depth 6) + [Environment]::NewLine),
-        (New-Object Text.UTF8Encoding -ArgumentList $false))
-    $developmentPublishRejected = $false
-    try {
-        $null = & $appShipWrapperPath `
-            -ManifestPath $appShipManifestPath `
-            -Target AndroidApk `
-            -BaseURL 'https://appship.example.test:8910' `
-            -AndroidSdkPath 'D:\AndroidSdkPlanProbe' `
-            -ExpectedAndroidSignerSha256 $androidSignerSha256 `
-            -ExpectedWindowsSignerSha1 $windowsSignerSha1 `
-            -Plan
-    }
-    catch { $developmentPublishRejected = $_.Exception.Message.Contains('development artifacts are never publishable') }
-    Assert-True $developmentPublishRejected `
-        'AppShip wrapper accepted a development artifact manifest.'
-
-    $appShipManifest.release_mode = 'production'
-    $appShipManifest.artifacts[0].sha256 = '0' * 64
-    [IO.File]::WriteAllText(
-        $appShipManifestPath,
-        (($appShipManifest | ConvertTo-Json -Depth 6) + [Environment]::NewLine),
-        (New-Object Text.UTF8Encoding -ArgumentList $false))
-    $wrongPublishHashRejected = $false
-    try {
-        $null = & $appShipWrapperPath `
-            -ManifestPath $appShipManifestPath `
-            -Target AndroidApk `
-            -BaseURL 'https://appship.example.test:8910' `
-            -AndroidSdkPath 'D:\AndroidSdkPlanProbe' `
-            -ExpectedAndroidSignerSha256 $androidSignerSha256 `
-            -ExpectedWindowsSignerSha1 $windowsSignerSha1 `
-            -Plan
-    }
-    catch { $wrongPublishHashRejected = $_.Exception.Message.Contains('SHA-256') }
-    Assert-True $wrongPublishHashRejected `
-        'AppShip wrapper accepted artifact bytes that did not match the production manifest.'
-}
-finally {
-    $releaseArtifactsRoot = [IO.Path]::GetFullPath((Join-Path $repositoryRoot 'artifacts\release'))
-    $resolvedProbeRoot = [IO.Path]::GetFullPath($appShipProbeRoot)
-    $probePrefix = $releaseArtifactsRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-    if ($resolvedProbeRoot.StartsWith($probePrefix, [StringComparison]::OrdinalIgnoreCase) -and
-        [IO.Path]::GetFileName($resolvedProbeRoot).StartsWith(
-            "$appShipProbeVersion-",
-            [StringComparison]::Ordinal)) {
-        Remove-Item -LiteralPath $resolvedProbeRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
-Write-Host 'Build-Release parser, plan, signer-count, version, RFC3161, production-manifest, AppShip-gate, and strict-path checks passed.'
+Write-Host 'Build-Release parser, plan, signer-count, version, RFC3161, production-manifest, and strict-path checks passed.'

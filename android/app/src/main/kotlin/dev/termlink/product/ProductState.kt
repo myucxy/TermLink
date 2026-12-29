@@ -87,10 +87,7 @@ val PRODUCT_PUBLIC_SERVER_URL: String = configuredProductServerUrl(
 /** First-release account policy: same-account Android devices get full access. */
 const val PRODUCT_DEFAULT_ANDROID_PERMISSION = "MANAGE"
 
-/** Public AppShip identity for Android update checks. */
-const val PRODUCT_APPSHIP_SLUG = "termlink-android"
-
-enum class ProductUpdateSource { APPSHIP, GITHUB_RELEASES }
+enum class ProductUpdateSource { GITHUB_RELEASES }
 
 enum class ProductUpdateDecision {
     NOT_CONFIGURED,
@@ -122,7 +119,7 @@ data class ProductUpdateStatus(
     val fromCache: Boolean = false,
     val dialogVisible: Boolean = false,
     val downloadState: ProductUpdateDownloadState = ProductUpdateDownloadState.Idle,
-    val source: ProductUpdateSource = ProductUpdateSource.APPSHIP,
+    val source: ProductUpdateSource = ProductUpdateSource.GITHUB_RELEASES,
 )
 
 /**

@@ -345,9 +345,9 @@ public static class Program
         viewModel.CheckForUpdatesCommand.Execute(null);
         await DrainCommandAsync(viewModel.CheckForUpdatesCommand);
         Require(viewModel.Settings.HasReleaseNotes &&
-                viewModel.Settings.ReleaseNotes == "AppShip release fixture" &&
+                viewModel.Settings.ReleaseNotes == "GitHub Releases fixture" &&
                 viewModel.Settings.ReleaseNotesTitle.Contains("45", StringComparison.Ordinal),
-            "The About section did not render the structured AppShip release notes fixture.");
+            "The About section did not render the structured GitHub Releases notes fixture.");
         desktopOperations.Status = new DesktopUpdateStatus(
             DesktopUpdateDecision.Optional,
             "0.3.0",
@@ -488,8 +488,8 @@ public static class Program
         await DrainCommandAsync(viewModel.CheckForUpdatesCommand);
         Require(viewModel.OperationMessage.Contains(PresentationText.UnexpectedFailureDetail, StringComparison.Ordinal) &&
                 !viewModel.Settings.HasReleaseNotes &&
-                viewModel.Settings.UpdateStatusText.Contains("AppShip", StringComparison.Ordinal),
-            "An AppShip failure was not localized or isolated from previously loaded release notes.");
+                viewModel.Settings.UpdateStatusText.Contains("GitHub Releases", StringComparison.Ordinal),
+            "A GitHub Releases failure was not localized or isolated from previously loaded release notes.");
         viewModel.OpenDiagnosticsDirectoryCommand.Execute(null);
         await DrainCommandAsync(viewModel.OpenDiagnosticsDirectoryCommand);
         Require(viewModel.NoticeCode == "ACCESS_DENIED" && viewModel.NoticeDetail == PresentationText.AccessDeniedDetail,
@@ -981,7 +981,7 @@ public static class Program
             DesktopUpdateDecision.NoUpdate,
             "0.2.4",
             45,
-            "AppShip release fixture",
+            "GitHub Releases fixture",
             "fixture is current");
 
         public async ValueTask<DesktopUpdateStatus> CheckForUpdatesAsync(

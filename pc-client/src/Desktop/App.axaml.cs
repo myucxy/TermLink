@@ -14,6 +14,7 @@ using TermLink.Platform.Windows;
 using TermLink.Agent.Local;
 using TermLink.Platform.Linux;
 using TermLink.Platform.MacOS;
+using TermLink.Platform.Unix;
 #endif
 
 namespace TermLink.Desktop;
@@ -24,6 +25,9 @@ public sealed partial class App : Application
     private IAsyncDisposable? agentClientLifetime;
     private IAsyncDisposable? platformLifetime;
     private IAgentClient? completeExitClient;
+#if !WINDOWS
+    private string? macUpdateBundlePath;
+#endif
     private readonly CompleteExitCoordinator completeExit = new();
     private MainWindow? mainWindow;
     private TrayIcon? trayIcon;
@@ -92,16 +96,25 @@ public sealed partial class App : Application
                 client = portableClient;
                 agentClientLifetime = portableClient;
                 if (OperatingSystem.IsMacOS() && desktopOperations is MacDesktopOperations macOperations &&
-                    MacUpdateOptions.CreateDefault() is { } updates &&
-                    string.Equals(Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar),
-                        Path.Combine(updates.ApplicationBundlePath, "Contents", "MacOS"), StringComparison.Ordinal))
+                    MacUpdateOptions.CreateDefault() is { } updates)
                 {
-                    var updateDirectory = Path.Combine(MacPlatformOptions.CreateDefault().DataDirectory, "updates");
-                    var runner = new MacCommandRunner();
-                    var installer = new MacPackageUpdateInstaller(updateDirectory, runner, updates.TrustedTeamId, updates.ApplicationBundlePath);
-                    macOperations.ConfigureUpdates(new MacUpdateService(updates, updateDirectory, installer,
-                        token => MacUpdateTrustBridge.VerifyCurrentAsync(runner, updates, token),
-                        portableClient.ShutdownCompletelyAsync, portableClient.ResumeAfterUpdateFailureAsync));
+                    var canonicalBundle = PosixPathResolution.Canonicalize(updates.ApplicationBundlePath).TrimEnd(Path.DirectorySeparatorChar);
+                    var canonicalUpdates = updates with { ApplicationBundlePath = canonicalBundle };
+                    var baseDir = PosixPathResolution.Canonicalize(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+                    var macOsDir = PosixPathResolution.Canonicalize(Path.Combine(canonicalBundle, "Contents", "MacOS")).TrimEnd(Path.DirectorySeparatorChar);
+                    var dotnetDir = PosixPathResolution.Canonicalize(Path.Combine(canonicalBundle, "Contents", "Resources", "dotnet")).TrimEnd(Path.DirectorySeparatorChar);
+                    if (string.Equals(baseDir, macOsDir, StringComparison.Ordinal) ||
+                        string.Equals(baseDir, dotnetDir, StringComparison.Ordinal))
+                    {
+                        macUpdateBundlePath = canonicalBundle;
+                        var updateDirectory = Path.Combine(MacPlatformOptions.CreateDefault().DataDirectory, "updates");
+                        var runner = new MacCommandRunner();
+                        var installer = new MacPackageUpdateInstaller(
+                            updateDirectory, runner, canonicalUpdates.TrustedSignerSha256, canonicalBundle, canonicalUpdates.BundleIdentifier);
+                        macOperations.ConfigureUpdates(new MacUpdateService(canonicalUpdates, updateDirectory, installer,
+                            token => MacUpdateTrustBridge.VerifyCurrentAsync(runner, canonicalUpdates, token),
+                            portableClient.ShutdownCompletelyAsync, portableClient.ResumeAfterUpdateFailureAsync));
+                    }
                 }
             }
             else
@@ -199,7 +212,7 @@ public sealed partial class App : Application
 #if !WINDOWS
         if (OperatingSystem.IsMacOS())
         {
-            try { MacApplicationRelaunch.AfterCurrentProcessExits(); ExitControlUi(); }
+            try { MacApplicationRelaunch.AfterCurrentProcessExits(macUpdateBundlePath ?? "/Applications/TermLink.app"); ExitControlUi(); }
             catch (Exception error)
             {
                 if (completeExitClient is PortableAgentClient portable) _ = portable.ResumeAfterUpdateFailureAsync();

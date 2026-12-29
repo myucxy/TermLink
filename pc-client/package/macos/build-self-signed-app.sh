@@ -69,12 +69,12 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
 "$dotnet_path" publish "$repo_root/pc-client/src/Desktop/TermLink.Desktop.csproj" \
   -c Release -f net8.0 -r "$rid" --self-contained true -p:RestoreLockedMode=true \
   -p:EnableWindowsTargeting=true -p:Version="$version" -p:AssemblyVersion="$version.$build" -p:FileVersion="$version.$build" \
-  -p:TermLinkDevelopmentBuild=false -p:TermLinkMacUpdatesEnabled=false \
+  -p:TermLinkDevelopmentBuild=false \
   -o "$contents/MacOS" ${protocol_args[@]+"${protocol_args[@]}"}
 "$dotnet_path" publish "$repo_root/pc-client/src/Agent.Host/TermLink.Agent.Host.csproj" \
   -c Release -r "$rid" --self-contained true -p:RestoreLockedMode=true \
   -p:Version="$version" -p:AssemblyVersion="$version.$build" -p:FileVersion="$version.$build" \
-  -p:TermLinkDevelopmentBuild=false -p:TermLinkMacUpdatesEnabled=false \
+  -p:TermLinkDevelopmentBuild=false \
   -o "$contents/MacOS/agent" ${protocol_args[@]+"${protocol_args[@]}"}
 
 smoke_args=()

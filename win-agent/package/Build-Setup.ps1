@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $updateApplicationSlug = if ($UpdateChannel -eq 'preview') { 'termlink-win64-preview' } else { 'termlink-win64' }
-$appShipUpdateChannel = if ($UpdateChannel -eq 'preview') { 'beta' } else { 'stable' }
+$updateReleaseChannel = if ($UpdateChannel -eq 'preview') { 'beta' } else { 'stable' }
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -222,7 +222,7 @@ try {
                 '-p:DebugType=None',
                 '-p:PublishSingleFile=false',
                 "-p:TermLinkUpdateApplicationSlug=$updateApplicationSlug",
-                "-p:TermLinkUpdateChannel=$appShipUpdateChannel",
+                "-p:TermLinkUpdateChannel=$updateReleaseChannel",
                 "-p:TermLinkUpdatePublisherCertificate=$publisherCertificatePath",
                 "-p:Version=$Version"
             )

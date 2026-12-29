@@ -28,38 +28,27 @@ class ProductUpdateDownloaderTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
-    fun onlyGitHubCanOmitHeadMetadataOrUseGetAfterMethodRejection() {
+    fun headAllowsOptionalHeadersAndGetFallbackOnMethodRejection() {
         val github = ProductUpdateSource.GITHUB_RELEASES
-        val appShip = ProductUpdateSource.APPSHIP
         val digest = "a".repeat(64)
         val empty = Headers.Builder().build()
         for (code in listOf(200, 405, 501)) {
             assertFalse(validateUpdateHead(github, code, empty, 10, digest))
-            assertThrows(ProductUpdateDownloadException::class.java) {
-                validateUpdateHead(appShip, code, empty, 10, digest)
-            }
         }
         val length = Headers.Builder().add("Content-Length", "10").add("Accept-Ranges", "bytes").build()
         val checksum = Headers.Builder().add("X-Checksum-SHA256", digest).build()
         assertTrue(validateUpdateHead(github, 200, length, 10, digest))
         assertFalse(validateUpdateHead(github, 200, checksum, 10, digest))
-        for (incomplete in listOf(length, checksum)) {
-            assertThrows(ProductUpdateDownloadException::class.java) {
-                validateUpdateHead(appShip, 200, incomplete, 10, digest)
-            }
-        }
         val complete = length.newBuilder().add("X-Checksum-SHA256", digest.uppercase()).build()
-        for (source in ProductUpdateSource.entries) {
-            assertTrue(validateUpdateHead(source, 200, complete, 10, digest))
-            for (bad in listOf(complete.newBuilder().set("Content-Length", "abc").build(),
-                complete.newBuilder().add("Content-Length", "12").build(),
-                complete.newBuilder().set("X-Checksum-SHA256", "f".repeat(64)).build())) {
-                assertThrows(ProductUpdateDownloadException::class.java) {
-                    validateUpdateHead(source, 200, bad, 10, digest)
-                }
+        assertTrue(validateUpdateHead(github, 200, complete, 10, digest))
+        for (bad in listOf(complete.newBuilder().set("Content-Length", "abc").build(),
+            complete.newBuilder().add("Content-Length", "12").build(),
+            complete.newBuilder().set("X-Checksum-SHA256", "f".repeat(64)).build())) {
+            assertThrows(ProductUpdateDownloadException::class.java) {
+                validateUpdateHead(github, 200, bad, 10, digest)
             }
-            assertThrows(ProductUpdateDownloadException::class.java) { validateUpdateHead(source, 403, complete, 10, digest) }
         }
+        assertThrows(ProductUpdateDownloadException::class.java) { validateUpdateHead(github, 403, complete, 10, digest) }
     }
 
     @Test
@@ -80,7 +69,6 @@ class ProductUpdateDownloaderTest {
         }
         val github = ProductUpdateSource.GITHUB_RELEASES
         val name = updateApkFilename(github, 42, pin)
-        assertNotEquals(name, updateApkFilename(ProductUpdateSource.APPSHIP, 42, pin))
         assertNotEquals(name, updateApkFilename(github, 43, pin))
         assertNotEquals(name, updateApkFilename(github, 42, "f".repeat(64)))
     }

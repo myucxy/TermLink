@@ -47,12 +47,13 @@ internal class ProductUpdateDownloader(
             ?: throw ProductUpdateDownloadException("APK SHA-256 is missing / APK 缺少 SHA-256")
         val expectedBuild = update.buildNumber
             ?: throw ProductUpdateDownloadException("APK build is missing / APK 缺少构建号")
-        if (expectedSize <= 0L || !SHA256_PATTERN.matches(expectedSha256) || expectedBuild <= currentBuild) {
+        if (expectedSize !in 1L..GitHubReleaseUpdateProtocol.MAX_APK_BYTES ||
+            !SHA256_PATTERN.matches(expectedSha256) || expectedBuild <= currentBuild) {
             throw ProductUpdateDownloadException("Update metadata is invalid / 更新元数据无效")
         }
 
         val source = update.source
-        if (source == ProductUpdateSource.GITHUB_RELEASES) GitHubReleaseUpdateProtocol.validateUrl(downloadUrl)
+        GitHubReleaseUpdateProtocol.validateUrl(downloadUrl)
         val updateDirectory = File(appContext.cacheDir, UPDATE_DIRECTORY).apply { mkdirs() }
         if (!updateDirectory.isDirectory) {
             throw ProductUpdateDownloadException("Cannot create update cache / 无法创建更新缓存目录")
@@ -192,8 +193,7 @@ internal class ProductUpdateDownloader(
         headers: Map<String, String> = emptyMap(),
     ): Response {
         var currentUrl = initialUrl
-        val gitHub = source == ProductUpdateSource.GITHUB_RELEASES
-        val limit = if (gitHub) GitHubReleaseUpdateProtocol.MAX_REDIRECTS else MAX_REDIRECTS
+        val limit = GitHubReleaseUpdateProtocol.MAX_REDIRECTS
         repeat(limit + 1) { redirectCount ->
             val request = Request.Builder()
                 .url(currentUrl)
@@ -215,8 +215,7 @@ internal class ProductUpdateDownloader(
             if (redirectCount == limit) {
                 throw ProductUpdateDownloadException("Too many APK redirects / APK 重定向次数过多")
             }
-            currentUrl = if (gitHub) GitHubReleaseUpdateProtocol.validateRedirect(currentUrl, location)
-                else AppShipUpdateProtocol.validateHttpsRedirect(currentUrl, location)
+            currentUrl = GitHubReleaseUpdateProtocol.validateRedirect(currentUrl, location)
         }
         throw ProductUpdateDownloadException("Too many APK redirects / APK 重定向次数过多")
     }
@@ -224,7 +223,6 @@ internal class ProductUpdateDownloader(
     private companion object {
         const val UPDATE_DIRECTORY = "updates"
         const val DOWNLOAD_BUFFER_SIZE = 64 * 1024
-        const val MAX_REDIRECTS = 5
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         val SHA256_PATTERN = Regex("^[0-9a-f]{64}$")
     }
@@ -241,15 +239,13 @@ internal fun validateUpdateHead(
     expectedSize: Long,
     expectedSha256: String,
 ): Boolean {
-    val gitHub = source == ProductUpdateSource.GITHUB_RELEASES
-    if (gitHub && (code == 405 || code == 501)) return false
+    if (code == 405 || code == 501) return false
     if (code != 200) {
         throw ProductUpdateDownloadException("Cannot read APK metadata (HTTP $code) / 无法读取 APK 信息")
     }
     val lengths = headers.values("Content-Length")
     val digests = headers.values("X-Checksum-SHA256")
-    if ((!gitHub && (lengths.isEmpty() || digests.isEmpty())) ||
-        lengths.any { it.toLongOrNull() != expectedSize } ||
+    if (lengths.any { it.toLongOrNull() != expectedSize } ||
         digests.any { !it.equals(expectedSha256, true) }
     ) {
         throw ProductUpdateDownloadException("Server APK metadata does not match / 服务端 APK 校验信息不一致")
@@ -283,7 +279,7 @@ internal class ProductApkVerifier(private val context: Context) {
         val installed = installedPackageInfo(packageManager, context.packageName)
         val archiveSigners = signerDigests(archive)
         validateProductSignerDigests(signerDigests(installed), archiveSigners)
-        if (source == ProductUpdateSource.GITHUB_RELEASES) validateGitHubSignerDigests(archiveSigners)
+        validateGitHubSignerDigests(archiveSigners)
     }
 
     private fun currentBuild(): Long {

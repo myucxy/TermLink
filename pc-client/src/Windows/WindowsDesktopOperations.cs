@@ -17,12 +17,9 @@ namespace TermLink.Platform.Windows;
 /// </summary>
 public sealed class WindowsDesktopOperations : IDesktopOperations
 {
-    private const long MaximumUpdateResultBytes = 64 * 1024;
-    private const long MaximumUpdateResponseBytes = 256 * 1024;
     private const long MaximumGitHubReleaseResponseBytes = 512 * 1024;
     private const long MaximumGitHubMetadataBytes = 2 * 1024 * 1024;
     internal const long MaximumUpdateArtifactBytes = 2L * 1024 * 1024 * 1024;
-    private const string PublicAppShipBaseUrl = "https://appship.kget.cc:8910";
     private static readonly HttpClient UpdateClient = new(
         new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(30) };
     private readonly string installationRoot;
@@ -118,109 +115,28 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         }
     }
 
-    internal static UpdateCandidate ParseAppShipUpdate(string json, long currentBuild)
-    {
-        using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 12 });
-        var root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("更新服务返回格式无效。");
-        var rawStatus = String(root, "status")?.ToLowerInvariant();
-        var latest = Object(root, "latest");
-        var version = latest.HasValue ? String(latest.Value, "versionName") : null;
-        var build = latest.HasValue ? Integer(latest.Value, "buildNumber") : null;
-        var notes = latest.HasValue ? String(latest.Value, "releaseNotes") : null;
-        if (rawStatus is "no_update" or "current")
-        {
-            return new UpdateCandidate(
-                new DesktopUpdateStatus(DesktopUpdateDecision.NoUpdate, version, build, notes, "current"));
-        }
-        var decision = rawStatus switch
-        {
-            "optional" => DesktopUpdateDecision.Optional,
-            "required" => DesktopUpdateDecision.Required,
-            _ => throw new InvalidDataException("更新服务返回了未知状态。"),
-        };
-        if (!build.HasValue || build.Value <= currentBuild)
-            throw new InvalidDataException("更新服务返回的 build 不是严格升级。");
-        if (version == null || !System.Text.RegularExpressions.Regex.IsMatch(version, @"^\d{1,5}\.\d{1,5}\.\d{1,5}$"))
-            throw new InvalidDataException("更新服务返回的版本号无效。");
-        var artifact = Object(root, "artifact") ?? throw new InvalidDataException("更新服务未返回安装包。");
-        RequireEqual(artifact, "platform", "windows");
-        RequireEqual(artifact, "fileKind", "exe");
-        RequireEqual(artifact, "architecture", "x64");
-        RequireEqual(artifact, "status", "ready");
-        if (artifact.TryGetProperty("downloadEnabled", out var enabled) && enabled.ValueKind != JsonValueKind.True)
-            throw new InvalidDataException("更新安装包不可下载。");
-        var size = Integer(artifact, "sizeBytes");
-        var expectedSize = Integer(artifact, "expectedSizeBytes");
-        if (!size.HasValue || size <= 0 || size > MaximumUpdateArtifactBytes ||
-            (expectedSize.HasValue && expectedSize != size))
-            throw new InvalidDataException("更新安装包大小无效。");
-        var sha256 = NormalizeHex(String(artifact, "sha256"));
-        var signer = NormalizeHex(String(artifact, "signerFingerprint"));
-        if (!IsHex(sha256, 64) || !IsHex(signer, 40))
-            throw new InvalidDataException("更新安装包哈希或签名指纹无效。");
-        var download = HttpsUri(String(artifact, "downloadUrl"));
-        var name = String(artifact, "originalFilename");
-        if (string.IsNullOrWhiteSpace(name) || !string.Equals(Path.GetExtension(name), ".exe", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("更新安装包不是 Windows EXE。");
-        return new UpdateCandidate(
-            new DesktopUpdateStatus(decision, version, build, notes, null),
-            download.AbsoluteUri, size.Value, sha256!, signer!);
-    }
-
     private Task<UpdateCandidate> FetchUpdateAsync(CancellationToken cancellationToken) =>
-        FetchFromSourcesAsync(UpdateClient, Environment.GetEnvironmentVariable("TERMLINK_APPSHIP_BASE_URL"),
-            Metadata("TermLinkUpdateApplicationSlug", "termlink-win64"), Metadata("TermLinkUpdateChannel", "stable"),
-            CurrentBuild(), cancellationToken);
+        FetchFromGitHubAsync(UpdateClient, CurrentBuild(), cancellationToken);
 
-    internal static async Task<UpdateCandidate> FetchFromSourcesAsync(HttpClient client, string? appShipOverride,
-        string slug, string channel, long currentBuild, CancellationToken cancellationToken)
+    internal static async Task<UpdateCandidate> FetchFromGitHubAsync(
+        HttpClient client,
+        long currentBuild,
+        CancellationToken cancellationToken)
     {
-        if (appShipOverride is null && slug == "termlink-win64" && channel == "stable")
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        var candidate = await FetchGitHubAsync(client, currentBuild, timeout.Token).ConfigureAwait(false);
+        return candidate ?? new UpdateCandidate(
+            new DesktopUpdateStatus(DesktopUpdateDecision.NoUpdate, null, null, null, "current"))
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(20));
-            try
-            {
-                var candidate = await FetchGitHubAsync(client, currentBuild, timeout.Token).ConfigureAwait(false);
-                if (candidate != null) return candidate;
-            }
-            // Only discovery availability failures allow fallback. Validation and installation
-            // never retry through a different provider.
-            catch (HttpRequestException error) when (IsUnavailable(error)) { }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeout.IsCancellationRequested) { }
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        var baseUrl = HttpsUri(appShipOverride ?? PublicAppShipBaseUrl);
-        if (baseUrl.Query.Length != 0 || baseUrl.Fragment.Length != 0 || !baseUrl.IsWellFormedOriginalString() ||
-            baseUrl.GetLeftPart(UriPartial.Authority).Contains('@'))
-            throw new InvalidDataException("AppShip HTTPS URL 无效。");
-        var endpoint = new Uri(new Uri(baseUrl.AbsoluteUri.TrimEnd('/') + "/"),
-            $"api/v1/apps/{slug}/updates?platform=windows&arch=x64&channel={channel}&build={currentBuild}");
-        using var response = await SendWithRedirectsAsync(client, endpoint, UpdateSource.AppShip, cancellationToken)
-            .ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"更新服务返回 HTTP {(int)response.StatusCode}。");
-        var json = Encoding.UTF8.GetString(await ReadBoundedAsync(
-            response, MaximumUpdateResponseBytes, cancellationToken).ConfigureAwait(false));
-        return ParseAppShipUpdate(json, currentBuild);
-    }
-
-    private static bool IsUnavailable(HttpRequestException error)
-    {
-        if (error.GetBaseException() is InvalidDataException or CryptographicException) return false;
-        if (error.StatusCode is { } status)
-            return status is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout ||
-                (int)status >= 500;
-        return error.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or
-            HttpRequestError.ProxyTunnelError or HttpRequestError.ResponseEnded or HttpRequestError.Unknown;
+            Source = UpdateSource.GitHub,
+        };
     }
 
     private static async Task<UpdateCandidate?> FetchGitHubAsync(HttpClient client, long currentBuild, CancellationToken token)
     {
         using var response = await SendWithRedirectsAsync(client, GitHubReleaseDownloadPolicy.LatestRelease,
-            UpdateSource.GitHub, token, allowApi: true).ConfigureAwait(false);
+            token, allowApi: true).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound) return null;
         response.EnsureSuccessStatusCode();
         var release = GitHubReleaseUpdateProtocol.ParseRelease(
@@ -235,7 +151,7 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
             var asset = release.Assets[name];
             if (asset.Size > MaximumGitHubMetadataBytes)
                 throw new InvalidDataException("GitHub manifest exceeds the size limit.");
-            using var result = await SendWithRedirectsAsync(client, asset.Url, UpdateSource.GitHub, token)
+            using var result = await SendWithRedirectsAsync(client, asset.Url, token)
                 .ConfigureAwait(false);
             if (result.StatusCode == HttpStatusCode.NotFound)
                 throw new InvalidDataException("A declared GitHub manifest is missing.");
@@ -249,14 +165,9 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         IProgress<DesktopUpdateProgress>? progress,
         CancellationToken cancellationToken)
     {
-        var github = update.Source == UpdateSource.GitHub;
-        var filename = github
-            ? GitHubReleaseDownloadPolicy.SetupFileName(update.Status.VersionName!, update.Status.BuildNumber ?? 0)
-            : $"TermLink-Setup-{update.Status.VersionName}-{update.Status.BuildNumber}-x64.exe";
-        var initial = github
-            ? GitHubReleaseDownloadPolicy.ValidateSetupUrl(update.DownloadUrl!, update.Status.VersionName!,
-                update.Status.BuildNumber!.Value, filename, update.SignerSha1)
-            : HttpsUri(update.DownloadUrl);
+        var filename = GitHubReleaseDownloadPolicy.SetupFileName(update.Status.VersionName!, update.Status.BuildNumber ?? 0);
+        var initial = GitHubReleaseDownloadPolicy.ValidateSetupUrl(update.DownloadUrl!, update.Status.VersionName!,
+            update.Status.BuildNumber!.Value, filename, update.SignerSha1);
         var root = Path.Combine(localApplicationData, "TermLink", "Updates");
         Directory.CreateDirectory(root);
         var finalPath = Path.Combine(root, filename);
@@ -269,12 +180,12 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         try
         {
             progress?.Report(new DesktopUpdateProgress(0, update.SizeBytes));
-            using var response = await SendWithRedirectsAsync(UpdateClient, initial, update.Source, cancellationToken)
+            using var response = await SendWithRedirectsAsync(UpdateClient, initial, cancellationToken)
                 .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength.HasValue &&
                 response.Content.Headers.ContentLength.Value != update.SizeBytes)
-                throw new InvalidDataException("下载长度与 AppShip 元数据不一致。");
+                throw new InvalidDataException("下载长度与 GitHub Releases 元数据不一致。");
             await using var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             await using var destination = new FileStream(
                 temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
@@ -286,7 +197,7 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
             while ((count = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
             {
                 received = checked(received + count);
-                if (received > update.SizeBytes) throw new InvalidDataException("下载超过 AppShip 声明大小。");
+                if (received > update.SizeBytes) throw new InvalidDataException("下载超过 GitHub Releases 声明大小。");
                 await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
                 hash.AppendData(buffer, 0, count);
                 progress?.Report(new DesktopUpdateProgress(received, update.SizeBytes));
@@ -294,7 +205,7 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
             await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
             if (received != update.SizeBytes || !CryptographicOperations.FixedTimeEquals(
                     hash.GetHashAndReset(), Convert.FromHexString(update.Sha256)))
-                throw new CryptographicException("下载内容与 AppShip SHA-256 不一致。");
+                throw new CryptographicException("下载内容与 GitHub Releases SHA-256 不一致。");
             // WinTrust reopens the file; release the exclusive download handle first.
             await destination.DisposeAsync().ConfigureAwait(false);
             progress?.Report(new DesktopUpdateProgress(received, update.SizeBytes, true));
@@ -325,21 +236,17 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
     }
 
     private static async Task<HttpResponseMessage> SendWithRedirectsAsync(
-        HttpClient client, Uri initial, UpdateSource source, CancellationToken token, bool allowApi = false)
+        HttpClient client, Uri initial, CancellationToken token, bool allowApi = false)
     {
-        var github = source == UpdateSource.GitHub;
-        var current = github ? GitHubReleaseDownloadPolicy.ValidateTarget(initial, allowApi) : initial;
+        var current = GitHubReleaseDownloadPolicy.ValidateTarget(initial, allowApi);
         for (var redirects = 0; ; redirects++)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
-            if (github)
+            request.Headers.UserAgent.ParseAdd("TermLink-Desktop");
+            if (string.Equals(current.Host, "api.github.com", StringComparison.OrdinalIgnoreCase))
             {
-                request.Headers.UserAgent.ParseAdd("TermLink-Desktop");
-                if (string.Equals(current.Host, "api.github.com", StringComparison.OrdinalIgnoreCase))
-                {
-                    request.Headers.Accept.ParseAdd("application/vnd.github+json");
-                    request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
-                }
+                request.Headers.Accept.ParseAdd("application/vnd.github+json");
+                request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
             }
             var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                 .ConfigureAwait(false);
@@ -348,15 +255,7 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
                 return response;
             using (response)
             {
-                var location = response.Headers.Location;
-                if (github)
-                {
-                    current = GitHubReleaseDownloadPolicy.ResolveRedirect(current, location, redirects, allowApi);
-                    continue;
-                }
-                if (redirects >= 3 || location is null)
-                    throw new HttpRequestException("更新请求重定向无效或过多。");
-                current = HttpsUri(new Uri(current, location).AbsoluteUri);
+                current = GitHubReleaseDownloadPolicy.ResolveRedirect(current, response.Headers.Location, redirects, allowApi);
             }
         }
     }
@@ -384,42 +283,7 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         return version?.Revision >= 0 ? version.Revision : version?.Build ?? 0;
     }
 
-    private static string Metadata(string key, string fallback) =>
-        typeof(WindowsDesktopOperations).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
-            .FirstOrDefault(value => string.Equals(value.Key, key, StringComparison.Ordinal))?.Value ?? fallback;
-
-    private static JsonElement? Object(JsonElement parent, string name) =>
-        parent.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Object ? value : null;
-    private static string? String(JsonElement parent, string name) =>
-        parent.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-    private static long? Integer(JsonElement parent, string name) =>
-        parent.TryGetProperty(name, out var value) && value.TryGetInt64(out var number) ? number : null;
-    private static void RequireEqual(JsonElement parent, string name, string expected)
-    {
-        if (!string.Equals(String(parent, name), expected, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException($"更新安装包字段 {name} 无效。");
-    }
-    private static Uri HttpsUri(string? value)
-    {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
-            !string.IsNullOrEmpty(uri.UserInfo))
-            throw new InvalidDataException("更新地址必须是无内嵌凭据的 HTTPS URL。");
-        return uri;
-    }
-    private static string? NormalizeHex(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return null;
-        var normalized = new StringBuilder(value.Length);
-        foreach (var character in value)
-        {
-            if (char.IsWhiteSpace(character) || character is ':' or '-') continue;
-            normalized.Append(char.ToLowerInvariant(character));
-        }
-        return normalized.ToString();
-    }
-    private static bool IsHex(string? value, int length) => value?.Length == length && value.All(Uri.IsHexDigit);
-
-    internal enum UpdateSource { AppShip, GitHub }
+    internal enum UpdateSource { GitHub }
 
     internal sealed record UpdateCandidate(
         DesktopUpdateStatus Status,
@@ -428,7 +292,7 @@ public sealed class WindowsDesktopOperations : IDesktopOperations
         string Sha256 = "",
         string SignerSha1 = "")
     {
-        public UpdateSource Source { get; init; } = UpdateSource.AppShip;
+        public UpdateSource Source { get; init; } = UpdateSource.GitHub;
     }
 
     public ValueTask<string> OpenSessionDirectoryAsync(string directory, CancellationToken cancellationToken)

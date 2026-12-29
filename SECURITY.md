@@ -15,7 +15,7 @@
 - 使用虚构账号和样例数据的最小复现；
 - 脱敏日志、建议缓解方式，以及是否已公开。
 
-不要发送账号密码、发布私钥、Android keystore、AppShip/Docker 凭据、TLS 私钥或完整生产数据库。
+不要发送账号密码、发布私钥、Android keystore、GitHub/Docker 凭据、TLS 私钥或完整生产数据库。
 
 ## 范围与支持
 

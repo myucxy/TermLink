@@ -576,7 +576,7 @@ html {
   font: 600 11px/1.4 "Cascadia Mono", Consolas, monospace;
 }
 
-/* Long runtime-setting values (STUN lists, appship URLs) must wrap inside
+/* Long runtime-setting values (STUN lists, URLs) must wrap inside
    their cell instead of stretching the table past the panel edge. */
 .admin-table td code {
   overflow-wrap: anywhere;

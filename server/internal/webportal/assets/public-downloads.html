@@ -9,7 +9,7 @@
   {{range .Releases}}
   <article class="public-card release-card" data-platform-card="{{.Target.Platform}}">
     <div class="card-heading-row">
-      <div><span class="platform-mark" aria-hidden="true">{{if eq .Target.Platform "android"}}A{{else}}W{{end}}</span><h2>{{.Target.DisplayName}}</h2></div>
+      <div><span class="platform-mark" aria-hidden="true">{{if eq .Target.Platform "android"}}A{{else if eq .Target.Platform "macos"}}M{{else}}W{{end}}</span><h2>{{.Target.DisplayName}}</h2></div>
       {{if .Available}}<span class="state-pill state-operational">稳定版</span>{{else}}<span class="state-pill state-unavailable">暂不可用</span>{{end}}
     </div>
     {{if .Available}}
@@ -31,6 +31,6 @@
 
 <aside class="public-note" aria-label="安装提示">
   <strong>安装提示</strong>
-  <p>Android 覆盖安装要求签名与已安装版本一致；Windows 安装器可能需要管理员权限。请只使用本页展示的稳定通道产物。</p>
+  <p>Android 覆盖安装要求签名与已安装版本一致；Windows 安装器可能需要管理员权限；macOS 请解压 ZIP 并将应用拖入“应用程序”。请只使用本页展示的稳定通道产物。</p>
 </aside>
 {{template "public-page-end" .}}

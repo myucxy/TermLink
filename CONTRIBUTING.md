@@ -25,7 +25,7 @@
 
 - 保留协议兼容性、签名连续性、第三方许可证和署名。
 - 不提交私钥、口令、真实令牌、运行时数据和未经脱敏的截图。
-- `artifacts/`、`.appship/`、构建输出及本机凭据不进入 Git。
+- `artifacts/`、构建输出及本机凭据不进入 Git。
 - 不为了让测试通过而卸载正式客户端、清除账号数据或更换签名密钥。
 - 历史发布记录保留原始证据；后续修正另加说明，不重写当时的结果。
 
@@ -46,7 +46,7 @@ python scripts/check_secrets.py --self-test --gitleaks <已有的Gitleaks可执�
 python scripts/update_dependency_inventory.py --verify
 ```
 
-秘密检查扫描提交中的文件，不读取 `.appship/`、本机签名目录或忽略的构建输出。
+秘密检查扫描提交中的文件，不读取本机签名目录或忽略的构建输出。
 `.gitleaks-fixtures.json` 仅记录已复核测试向量/测试夹具的准确位置与完整文件 SHA-256；
 内容变化会重新触发复核，不允许整目录豁免或将真实凭据加入基线。
 

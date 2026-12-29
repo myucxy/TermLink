@@ -846,28 +846,25 @@ namespace TermLink.AgentUpdate.Validation
                 TargetVersion = "0.3.9", TargetBuild = 139, ArtifactUrl = url, ArtifactFilename = filename,
                 ArtifactSignerFingerprint = "91AE60BC06D866628B8EB2C62F32BDE9DAB56466"
             };
-            Assert(ProductionAgentUpdateWorker.ValidateDownload(claim, out var github).AbsoluteUri == url && github,
-                "The GitHub claim did not select the restricted redirect policy.");
+            Assert(ProductionAgentUpdateWorker.ValidateDownload(claim).AbsoluteUri == url,
+                "The GitHub claim did not validate cleanly.");
             foreach (var badUrl in new[] { url.Replace("myucxy", "other"), url.Replace("github.com", "github.com.invalid"),
-                url.Replace("v0.3.9", "v0.3.8"), url + "?x", "https://release-assets.githubusercontent.com/direct" })
+                url.Replace("v0.3.9", "v0.3.8"), url + "?x", "https://release-assets.githubusercontent.com/direct",
+                "https://retired.example:8910/download?asset=1" })
             {
                 claim.ArtifactUrl = badUrl;
-                AssertThrows<InvalidDataException>(() => ProductionAgentUpdateWorker.ValidateDownload(claim, out _),
-                    "An invalid GitHub claim was treated as AppShip.");
+                AssertThrows<InvalidDataException>(() => ProductionAgentUpdateWorker.ValidateDownload(claim),
+                    "An invalid or non-GitHub claim URL was accepted.");
             }
             claim.ArtifactUrl = url;
             claim.ArtifactFilename = "other.exe";
-            AssertThrows<InvalidDataException>(() => ProductionAgentUpdateWorker.ValidateDownload(claim, out _),
+            AssertThrows<InvalidDataException>(() => ProductionAgentUpdateWorker.ValidateDownload(claim),
                 "The claimed filename did not match the Setup.");
             claim.ArtifactFilename = filename;
             claim.ArtifactSignerFingerprint = new string('0', 40);
-            AssertThrows<CryptographicException>(() => ProductionAgentUpdateWorker.ValidateDownload(claim, out _),
+            AssertThrows<CryptographicException>(() => ProductionAgentUpdateWorker.ValidateDownload(claim),
                 "An unpinned publisher was accepted.");
-            claim.ArtifactSignerFingerprint = null;
-            claim.ArtifactUrl = "https://appship.example:8910/download?asset=1";
-            Assert(ProductionAgentUpdateWorker.ValidateDownload(claim, out github).Port == 8910 && !github,
-                "Legacy AppShip claim handling changed.");
-            Console.WriteLine("PASS Agent GitHub claim validation and legacy AppShip URL handling.");
+            Console.WriteLine("PASS Agent GitHub-only claim validation.");
         }
 
         private static void AssertThrows<T>(Action action, string message) where T : Exception

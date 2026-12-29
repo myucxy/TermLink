@@ -34,13 +34,13 @@
 
 ## Release policy
 
-- 附注标签 `vX.Y.Z`（注释 `build=N`）触发 GitHub Actions 构建、签名并发布 Android APK、Windows x64 Setup、Apple Silicon/Intel 自签名 ZIP 和对应源码。发标签前先通过 `main` 上的无发布演练及同提交的仓库检查。签名环境、恢复流程和 macOS 前提见 `docs/development/GITHUB_RELEASE.md`。新客户端版本停止上传 AppShip。
+- 附注标签 `vX.Y.Z`（注释 `build=N`）触发 GitHub Actions 构建、签名并发布 Android APK、Windows x64 Setup、Apple Silicon/Intel 自签名 ZIP 和对应源码。发标签前先通过 `main` 上的无发布演练及同提交的仓库检查。签名环境、恢复流程和 macOS 前提见 `docs/development/GITHUB_RELEASE.md`。全端更新与下载统一使用 GitHub Releases（AppShip 已下线移除）。
 - Server 标签 `server-vX.Y.Z` 触发 GitHub Actions 构建、测试并发布未签名的双架构 OCI 归档及对应源码到同名 GitHub Release。正式签名与 Docker Hub 推送由本机按归档 digest 执行，核验后再更新 `latest`。客户端标签及普通 CI 不触发此流程。
 
 - 版本规则（2026-10-03 起）：下一轮新正式发布从 `0.3.0` 开始，后续未另行指定时自动递增 patch（`0.3.1`、`0.3.2`……）。不得回退或覆盖已发布版本；现场若已有 `0.3.0` 或更高版本，应从实际已发布版本继续递增。
 - DEV/Debug/本地开发测试构建必须沿用对应平台最后一次成功正式发布的 `Version` 和 `BuildNumber`，两者均不递增；`0.3.0` 正式发布成功前 DEV 仍使用上一正式版本。用 DEV 名称、独立包标识及构建 revision 区分开发产物，不靠提高版本号区分。
-- 仅在用户要求执行正式发布时，由发布执行者/编排根据 AppShip、Docker Hub 和远端 Git 的现场状态自动计算并固定本轮新版本/build，再显式传入构建脚本。build 在现有已用最大值上递增，不因切换到 `0.3.0` 而归零；同批发布平台使用同一组版本/build。
+- 仅在用户要求执行正式发布时，由发布执行者/编排根据 GitHub Releases、Docker Hub 和远端 Git 的现场状态自动计算并固定本轮新版本/build，再显式传入构建脚本。build 在现有已用最大值上递增，不因版本号段位变化而归零；同批发布平台使用同一组版本/build。
 - 同一轮发布的重复构建、失败恢复和上传重试必须复用已固定的版本/build；不得每编译一次就加号，且不得用相同发布版本替换不同源码。构建完成或未发布的 tag/draft 不算成功发布，不可更新 DEV 的最后发布基线。详细步骤见 `docs/RELEASE_RUNBOOK.md` 的“DEV 与正式发布版本规则”。
 - 每次涉及 Android、Windows 客户端或 Docker 镜像的版本构建、上传、部署或发布方案，先阅读 `docs/RELEASE_RUNBOOK.md` 和 `docs/RELEASE.md`，按运行手册的发布门禁逐项核对，并以仓库脚本及当前线上状态为准，不复用历史版本号、密钥或旧发布记录代替现场验证。
 - 发布前明确本次平台范围、最终已提交的源码 revision、版本/build、签名连续性、测试及回滚证据；失败或未验证的门禁必须停止并记录，不得降级宣称发布完成。
-- 回答发布咨询或编写发布计划不等于获得提交、推送 tag、上传 AppShip/Docker、升级客户端或部署服务的授权；只在用户明确要求执行相应发布操作时才改变外部状态。
+- 回答发布咨询或编写发布计划不等于获得提交、推送 tag、推送 Docker、升级客户端或部署服务的授权；只在用户明确要求执行相应发布操作时才改变外部状态。

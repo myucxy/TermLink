@@ -47,11 +47,10 @@ internal sealed class GitHubUpdateFixture : HttpMessageHandler
         })!;
     }
 
-    internal async Task<UpdateCandidate> FetchAsync(long current = Build - 1, string? appShip = null,
-        string slug = "termlink-win64", string channel = "stable", CancellationToken token = default)
+    internal async Task<UpdateCandidate> FetchAsync(long current = Build - 1, CancellationToken token = default)
     {
         using var client = new HttpClient(this, disposeHandler: false);
-        return await WindowsDesktopOperations.FetchFromSourcesAsync(client, appShip, slug, channel, current, token);
+        return await WindowsDesktopOperations.FetchFromGitHubAsync(client, current, token);
     }
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -82,8 +81,6 @@ internal sealed class GitHubUpdateFixture : HttpMessageHandler
         var url = request.RequestUri!;
         Requests.Add(url);
         if (Intercept?.Invoke(url) is { } intercepted) return Task.FromResult(intercepted);
-        if (url.AbsolutePath.Contains("/api/v1/apps/", StringComparison.Ordinal))
-            return Task.FromResult(new HttpResponseMessage { Content = new StringContent("""{"status":"current"}""") });
         if (request.Headers.UserAgent.Count == 0) throw new InvalidOperationException("Missing GitHub User-Agent.");
         byte[] data = url.AbsoluteUri switch
         {

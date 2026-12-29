@@ -19,7 +19,7 @@ func TestPortalSystemVersionsRoleAccessAndSafeRendering(t *testing.T) {
 	forceAfter := now.Add(72 * time.Hour)
 	source := publicReleaseSourceFunc(func(_ context.Context, target PublicReleaseTarget) (PublicRelease, error) {
 		release := systemReleaseFixture(target, now)
-		release.DownloadURL = "https://user:provider-secret@appship.example/private-artifact"
+		release.DownloadURL = "https://user:provider-secret@releases.example/private-artifact"
 		release.SHA256 = strings.Repeat("e", 64)
 		release.SignerFingerprint = strings.Repeat("f", 40)
 		if target.Platform == "android" {
@@ -93,7 +93,7 @@ func TestPortalSystemVersionsKeepsUnknownAndProviderErrorsCoarse(t *testing.T) {
 	portal.systemVersions = NewSystemVersionsService(SystemVersionsOptions{
 		Server: buildinfo.Info{Version: "dev"},
 		ReleaseSource: publicReleaseSourceFunc(func(context.Context, PublicReleaseTarget) (PublicRelease, error) {
-			return PublicRelease{}, errors.New("https://user:credential@appship.internal release_id=private-id")
+			return PublicRelease{}, errors.New("https://user:credential@upstream.internal release_id=private-id")
 		}),
 	})
 	cookie, _ := completeLoginAt(t, portal, flow, "/admin")
@@ -107,7 +107,7 @@ func TestPortalSystemVersionsKeepsUnknownAndProviderErrorsCoarse(t *testing.T) {
 			t.Errorf("unknown system versions page omitted %q", expected)
 		}
 	}
-	for _, forbidden := range []string{"credential", "appship.internal", "release_id", "private-id", ">dev<"} {
+	for _, forbidden := range []string{"credential", "upstream.internal", "release_id", "private-id", ">dev<"} {
 		if strings.Contains(strings.ToLower(body), forbidden) {
 			t.Errorf("unknown system versions page exposed %q", forbidden)
 		}

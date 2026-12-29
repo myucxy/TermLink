@@ -6,9 +6,9 @@ import (
 	"strings"
 )
 
-// WindowsAgentBuild extracts the AppShip build identity from a Windows
-// assembly version. Release binaries use the fourth component; legacy
-// three-component versions use the third component.
+// WindowsAgentBuild extracts the build identity from a Windows assembly
+// version. Release binaries use the fourth component; legacy three-component
+// versions use the third component.
 func WindowsAgentBuild(value string) (int64, error) {
 	return agentBuild(value, "unsupported Windows Agent version")
 }

@@ -15,7 +15,7 @@ class ReleaseVariantPolicyTest {
         assertTrue(BuildConfig.TERMLINK_DIRECT_TRANSPORT_DATA_PLANE)
         // Release orchestration supplies these values per publication. The
         // policy test must validate their shape instead of pinning the prior
-        // AppShip release and breaking every legitimate version increment.
+        // GitHub release and breaking every legitimate version increment.
         assertTrue(BuildConfig.VERSION_NAME.matches(Regex("^\\d+\\.\\d+\\.\\d+$")))
         assertTrue(BuildConfig.VERSION_CODE > 0)
     }

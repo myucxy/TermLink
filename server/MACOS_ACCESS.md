@@ -35,7 +35,7 @@
 
 现有 DEV 安装的 Keychain 授权、完整界面登录、应用进程重启、其他线上地址和手机端电脑展示仍待验证。远程终端、文件、AI 和设备授权操作仍待客户端数据链路开发。
 
-Mac 应用自身的 PKG 自动更新使用独立 AppShip Mac 渠道，不等同于 TermLink 服务端的手机远程 Agent 更新能力。当前 Mac 仍上报 `remote_agent_update_capable=false`。
+Mac 应用自身的应用内更新统一使用 GitHub Releases（`myucxy/TermLink`），不等同于 TermLink 服务端的手机远程 Agent 更新能力。当前 Mac 仍上报 `remote_agent_update_capable=false`。
 
 ## ZCode 原生链路补充（2026-10-27）
 
@@ -76,7 +76,7 @@ AI 继续使用既有 Relay 的 PC 路由、同账号 / 受信设备 / MANAGE / 
 - Windows：原稳定 x64 EXE 目录、原 SHA1 签名指纹、原 build47引导要求。
 - macOS：`termlink-macos-arm64` 或 `termlink-macos-x64` 稳定目录，严格要求匹配平台 / 架构的 ready PKG、同源 HTTPS 下载、大小、SHA256 和生产 Developer ID Installer Team ID。Mac 不使用 Windows 的引导版本门槛。
 
-服务端启动配置新增 `TERMLINK_APPSHIP_MACOS_TEAM_ID`，格式为10位大写字母 / 数字。空值只关闭 Mac 升级 offer；非法非空值阻止错误配置启动。与 Windows 的 `TERMLINK_APPSHIP_SIGNER_FINGERPRINT` 完全独立。不要填示例 Team ID 或开发证书：必须由正式发布方提供实际生产 Developer ID 的 Team ID。
+服务端公开下载页与版本目录统一只读 GitHub Releases，直接校验固定签名证书指纹、文件大小与 SHA-256，无需配置外部更新服务环境变量。
 
 根 Compose、core Compose、验收 Compose及受管安装器均透传该变量。受管安装器保留已配置值，显式空值可关闭；旧运行时缺少映射时拒绝静默启用，需先升级安装器 / 镜像。此文档不执行部署。
 

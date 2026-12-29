@@ -3,12 +3,9 @@ package dev.termlink.product
 import android.content.SharedPreferences
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.ProtocolException
-import java.nio.charset.CharacterCodingException
 import java.time.Instant
 import java.util.Base64
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -19,77 +16,53 @@ import okhttp3.Response
 /** Serialized by ProductionProductRepository's updateCheckLock on the IO dispatcher. */
 internal class ProductUpdateRepository(
     private val preferences: SharedPreferences,
-    private val http: OkHttpClient,
+    http: OkHttpClient,
     private val architecture: String,
     private val currentBuild: Long,
-    appShipUrl: String,
-    private val explicitOverride: Boolean,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    private val baseUrl = appShipUrl.trim().trimEnd('/')
     private val github = http.newBuilder()
         .followRedirects(false).followSslRedirects(false)
         .callTimeout(20, TimeUnit.SECONDS)
         .build()
 
     suspend fun check(force: Boolean): ProductUpdateStatus {
-        if (baseUrl.isBlank()) return ProductUpdateStatus(
-            decision = ProductUpdateDecision.NOT_CONFIGURED,
-            message = "Update service is not configured",
-            checkedAt = Instant.ofEpochMilli(now()),
-        )
-        var source = if (explicitOverride) ProductUpdateSource.APPSHIP else ProductUpdateSource.GITHUB_RELEASES
         fun failure(message: String): ProductUpdateStatus {
             // A forced check that rejected a release must not revive it on the next automatic check.
-            if (source == ProductUpdateSource.GITHUB_RELEASES) {
-                preferences.edit().remove(GITHUB_PREFIX + "request").commit()
-            }
-            return ProductUpdateStatus(decision = ProductUpdateDecision.ERROR, message = message, source = source)
+            preferences.edit().remove(GITHUB_PREFIX + "request").commit()
+            return ProductUpdateStatus(
+                decision = ProductUpdateDecision.ERROR,
+                message = message,
+                source = ProductUpdateSource.GITHUB_RELEASES,
+            )
         }
         val result = try {
-            val primary = if (explicitOverride) null else try {
-                query(ProductUpdateSource.GITHUB_RELEASES, force)
-            } catch (error: IOException) {
-                // A bad certificate or malformed response is not a network outage.
-                if (error is SSLException || error is ProtocolException || error is CharacterCodingException) throw error
-                null
-            }
-            primary ?: run {
-                currentCoroutineContext().ensureActive()
-                source = ProductUpdateSource.APPSHIP
-                checkNotNull(query(source, force))
-            }
+            queryGitHub(force)
         } catch (error: CancellationException) {
             throw error
-        } catch (error: AppShipUpdateException) {
+        } catch (error: ProductUpdateException) {
             failure(error.message?.take(160) ?: "Update check failed")
         } catch (_: IOException) {
             failure("Unable to connect to update service")
-        } catch (error: Exception) {
-            failure(if (source == ProductUpdateSource.GITHUB_RELEASES) "更新服务返回了无法识别的数据"
-                else error.message?.take(160) ?: "Update check failed")
+        } catch (_: Exception) {
+            failure("更新服务返回了无法识别的数据")
         }
         currentCoroutineContext().ensureActive()
         return result.copy(checkedAt = Instant.ofEpochMilli(now()))
     }
 
-    private fun query(source: ProductUpdateSource, force: Boolean): ProductUpdateStatus? {
-        val isGitHub = source == ProductUpdateSource.GITHUB_RELEASES
-        val prefix = if (isGitHub) GITHUB_PREFIX else "appship|"
-        val url = if (isGitHub) GitHubReleaseUpdateProtocol.LATEST_URL else AppShipUpdateProtocol.buildCheckUrl(
-            baseUrl, PRODUCT_APPSHIP_SLUG, architecture, CHANNEL, currentBuild,
-        )
+    private fun queryGitHub(force: Boolean): ProductUpdateStatus {
+        val prefix = GITHUB_PREFIX
+        val url = GitHubReleaseUpdateProtocol.LATEST_URL
         val key = "$prefix$url|$architecture|$CHANNEL|$currentBuild"
-        fun parse(body: String, fetch: (GitHubReleaseUpdateProtocol.Asset) -> String): ProductUpdateStatus? =
-            if (isGitHub) GitHubReleaseUpdateProtocol.parseAndValidate(body, currentBuild, fetch)
-            else AppShipUpdateProtocol.parseAndValidate(
-                body, baseUrl, PRODUCT_APPSHIP_SLUG, CHANNEL, architecture, currentBuild,
-            )
 
-        // Only read this source's slot. Replay every validation, including both raw asset digests.
+        // Replay every validation, including both raw asset digests.
         val cached = if (preferences.getString(prefix + "request", null) == key) {
             runCatching {
-                parse(checkNotNull(preferences.getString(prefix + "body", null))) { asset ->
+                GitHubReleaseUpdateProtocol.parseAndValidate(
+                    checkNotNull(preferences.getString(prefix + "body", null)),
+                    currentBuild,
+                ) { asset ->
                     val encoded = checkNotNull(preferences.getString(prefix + asset.name, null))
                     Base64.getDecoder().decode(encoded).decodeToString(throwOnInvalidSequence = true)
                 }
@@ -100,22 +73,21 @@ internal class ProductUpdateRepository(
             return cached.copy(fromCache = true)
         }
         val etag = cached?.let { preferences.getString(prefix + "etag", null)?.takeIf(String::isNotBlank) }
-        val response = if (isGitHub) openGitHub(url, metadataApi = true, etag = etag)
-            else http.newCall(request(url, etag)).execute()
+        val response = openGitHub(url, metadataApi = true, etag = etag)
         response.use {
             when (it.code) {
                 304 -> {
                     val returnedTag = it.header("ETag")
                     if (cached == null || etag == null ||
                         returnedTag != null && returnedTag.removePrefix("W/") != etag.removePrefix("W/")
-                    ) throw AppShipUpdateException("更新缓存已失效，请重新检测")
+                    ) throw ProductUpdateException("更新缓存已失效，请重新检测")
                     preferences.edit().putLong(checkedAtKey, now()).commit()
                     return cached.copy(fromCache = true)
                 }
                 200 -> {
                     val body = readLimitedText(it)
                     val editor = preferences.edit()
-                    val status = parse(body) { asset ->
+                    val status = GitHubReleaseUpdateProtocol.parseAndValidate(body, currentBuild) { asset ->
                         require(asset.size <= MAX_RESPONSE_BYTES)
                         openGitHub(asset.url, metadataApi = false).use { assetResponse ->
                             require(assetResponse.code == 200)
@@ -126,7 +98,11 @@ internal class ProductUpdateRepository(
                         }
                     } ?: run {
                         preferences.edit().remove(prefix + "request").commit()
-                        return null
+                        return ProductUpdateStatus(
+                            decision = ProductUpdateDecision.NO_UPDATE,
+                            message = "No update available",
+                            source = ProductUpdateSource.GITHUB_RELEASES,
+                        )
                     }
                     editor.putString(prefix + "request", key)
                         .putString(prefix + "body", body)
@@ -135,29 +111,34 @@ internal class ProductUpdateRepository(
                     return status
                 }
                 404 -> {
-                    if (isGitHub) {
-                        preferences.edit().remove(prefix + "request").commit()
-                        return null
-                    }
-                    throw AppShipUpdateException("更新服务尚未发布 TermLink 版本")
+                    preferences.edit().remove(prefix + "request").commit()
+                    return ProductUpdateStatus(
+                        decision = ProductUpdateDecision.NO_UPDATE,
+                        message = "No update available",
+                        source = ProductUpdateSource.GITHUB_RELEASES,
+                    )
                 }
-                422 -> throw AppShipUpdateException("当前应用的更新参数配置无效")
-                429 -> throw AppShipUpdateException("更新检测过于频繁，请稍后重试")
-                in 500..599 -> throw AppShipUpdateException("更新服务暂时不可用，请稍后重试")
-                else -> throw AppShipUpdateException("更新检测失败（HTTP ${it.code}）")
+                403 -> {
+                    if (it.header("X-RateLimit-Remaining") == "0" || it.header("Retry-After") != null) {
+                        throw ProductUpdateException("更新检测过于频繁，请稍后重试")
+                    }
+                    throw ProductUpdateException("更新检测失败（HTTP 403）")
+                }
+                422 -> throw ProductUpdateException("当前应用的更新参数配置无效")
+                429 -> throw ProductUpdateException("更新检测过于频繁，请稍后重试")
+                in 500..599 -> throw ProductUpdateException("更新服务暂时不可用，请稍后重试")
+                else -> throw ProductUpdateException("更新检测失败（HTTP ${it.code}）")
             }
         }
     }
 
-    private fun request(url: String, etag: String?, github: Boolean = false, metadataApi: Boolean = false): Request = Request.Builder()
+    private fun request(url: String, etag: String?, metadataApi: Boolean): Request = Request.Builder()
         .url(url)
-        .header("Accept", if (github && metadataApi) "application/vnd.github+json" else "application/json")
+        .header("Accept", if (metadataApi) "application/vnd.github+json" else "application/json")
         .header("Cache-Control", "no-cache")
+        .header("User-Agent", "TermLink-Android")
         .apply {
-            if (github) {
-                header("User-Agent", "TermLink-Android")
-                if (metadataApi) header("X-GitHub-Api-Version", "2022-11-28")
-            }
+            if (metadataApi) header("X-GitHub-Api-Version", "2022-11-28")
             if (etag != null) header("If-None-Match", etag)
         }
         .build()
@@ -166,15 +147,13 @@ internal class ProductUpdateRepository(
         var url = GitHubReleaseUpdateProtocol.validateUrl(initial, metadataApi).toASCIIString()
         var redirects = 0
         while (true) {
-            val response = github.newCall(request(url, etag, github = true, metadataApi = metadataApi)).execute()
+            val response = github.newCall(request(url, etag, metadataApi = metadataApi)).execute()
             when {
                 response.isRedirect -> response.use {
                     require(++redirects <= GitHubReleaseUpdateProtocol.MAX_REDIRECTS)
                     url = GitHubReleaseUpdateProtocol.validateRedirect(url, it.headers("Location").single(), metadataApi)
                 }
-                response.code == 408 || response.code == 429 || response.code in 500..599 ||
-                    (response.code == 403 && (response.header("X-RateLimit-Remaining") == "0" ||
-                        response.header("Retry-After") != null)) -> {
+                response.code == 408 -> {
                     response.close()
                     throw IOException("Unable to connect to update service")
                 }
@@ -184,13 +163,13 @@ internal class ProductUpdateRepository(
     }
 
     private fun readLimitedText(response: Response): String {
-        val input = response.body?.byteStream() ?: throw AppShipUpdateException("更新服务返回了空响应")
+        val input = response.body?.byteStream() ?: throw ProductUpdateException("更新服务返回了空响应")
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {
             val count = input.read(buffer)
             if (count < 0) break
-            if (output.size() + count > MAX_RESPONSE_BYTES) throw AppShipUpdateException("更新服务响应过大")
+            if (output.size() + count > MAX_RESPONSE_BYTES) throw ProductUpdateException("更新服务响应过大")
             output.write(buffer, 0, count)
         }
         return output.toByteArray().decodeToString(throwOnInvalidSequence = true)

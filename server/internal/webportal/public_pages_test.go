@@ -2,18 +2,14 @@ package webportal
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"net"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/termlink/termlink/server/internal/agentupdate"
 )
 
 type publicReleaseSourceFunc func(context.Context, PublicReleaseTarget) (PublicRelease, error)
@@ -22,41 +18,40 @@ func (f publicReleaseSourceFunc) Latest(ctx context.Context, target PublicReleas
 	return f(ctx, target)
 }
 
-type testPublicReleaseResolverFunc func(context.Context, string) ([]net.IPAddr, error)
+type testPlatformCatalogFunc func(context.Context, string, string, int64) (agentupdate.Offer, error)
 
-func (resolver testPublicReleaseResolverFunc) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
-	return resolver(ctx, host)
+func (f testPlatformCatalogFunc) LatestStable(ctx context.Context, platform, arch string, build int64) (agentupdate.Offer, error) {
+	return f(ctx, platform, arch, build)
 }
 
-func TestPublicDownloadsAndReleasesUseValidatedAppShipData(t *testing.T) {
+func TestPublicDownloadsAndReleasesUseValidatedGitHubData(t *testing.T) {
 	var mutex sync.Mutex
 	requests := make(map[string]int)
-	var appShipOrigin string
-	var appShip *httptest.Server
-	appShip = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
-			t.Errorf("public AppShip request carried credentials")
+	signer := agentupdate.DefaultGitHubAndroidSignerSHA256
+	catalog := testPlatformCatalogFunc(func(_ context.Context, platform, arch string, build int64) (agentupdate.Offer, error) {
+		if build != 0 {
+			t.Errorf("public GitHub query passed build=%d", build)
 		}
-		if r.Method != http.MethodGet || r.URL.Query().Get("channel") != "stable" || r.URL.Query().Get("build") != "0" {
-			t.Errorf("unexpected AppShip request: %s %s", r.Method, r.URL.String())
-		}
-		target, ok := targetForAppShipPath(r.URL.Path)
-		if !ok || r.URL.Query().Get("platform") != target.Platform || r.URL.Query().Get("arch") != target.Architecture {
-			http.NotFound(w, r)
-			return
-		}
+		key := platform + "/" + arch
 		mutex.Lock()
-		requests[target.Platform]++
+		requests[key]++
 		mutex.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(publicAppShipFixture(t, appShipOrigin, target, `修复 <script>alert("xss")</script> 与重连显示。`))
-	}))
-	defer appShip.Close()
+		return agentupdate.Offer{
+			Available: true, Version: "9.8.7", Build: 987,
+			PublishedAt:       time.Date(2026, time.August, 27, 1, 2, 3, 0, time.UTC),
+			ReleaseNotes:      `修复 <script>alert("xss")</script> 与重连显示。`,
+			DownloadURL:       "https://github.com/myucxy/TermLink/releases/download/v9.8.7/fixture-" + platform + "-" + arch,
+			ArtifactFilename:  "fixture-" + platform + "-" + arch,
+			SizeBytes:         12345678,
+			SHA256Hex:         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			SignerFingerprint: &signer,
+			Platform:          platform,
+			Architecture:      arch,
+		}, nil
+	})
 
-	source, origin := newLoopbackTestAppShipSource(t, appShip, 0)
-	appShipOrigin = origin
 	portal := newTestPortal(t, &testOIDCFlow{})
-	portal.releaseSource = source
+	portal.releaseSource = NewGitHubPublicReleaseSource(catalog)
 
 	for _, target := range []string{"/downloads", "/releases"} {
 		response := performRequest(portal.Handler(), http.MethodGet, target, nil)
@@ -64,7 +59,7 @@ func TestPublicDownloadsAndReleasesUseValidatedAppShipData(t *testing.T) {
 			t.Fatalf("GET %s status=%d", target, response.Code)
 		}
 		body := response.Body.String()
-		for _, expected := range []string{"Android", "Windows", "v9.8.7", "Build 987", "0123456789abcdef"} {
+		for _, expected := range []string{"Android", "Windows", "macOS (Apple Silicon)", "macOS (Intel)", "v9.8.7", "Build 987", "0123456789abcdef"} {
 			if !strings.Contains(body, expected) {
 				t.Errorf("GET %s omitted %q", target, expected)
 			}
@@ -73,244 +68,22 @@ func TestPublicDownloadsAndReleasesUseValidatedAppShipData(t *testing.T) {
 			t.Fatalf("GET %s rendered unescaped release notes", target)
 		}
 		if target == "/releases" && !strings.Contains(body, "&lt;script&gt;alert") {
-			t.Fatal("releases page did not render escaped AppShip notes")
+			t.Fatal("releases page did not render escaped GitHub notes")
 		}
-		if target == "/downloads" && !strings.Contains(body, appShipOrigin+"/api/v1/artifacts/android/download") {
-			t.Fatal("downloads page omitted the validated AppShip URL")
+		if target == "/downloads" && !strings.Contains(body, "https://github.com/myucxy/TermLink/releases/download/v9.8.7/fixture-macos-arm64") {
+			t.Fatal("downloads page omitted the validated macOS GitHub URL")
 		}
 	}
 	mutex.Lock()
 	defer mutex.Unlock()
-	if requests["android"] != 1 || requests["windows"] != 1 {
-		t.Fatalf("AppShip requests=%v, want one cached request per target", requests)
+	for _, key := range []string{"android/universal", "windows/x64", "macos/arm64", "macos/x64"} {
+		if requests[key] != 1 {
+			t.Fatalf("GitHub requests=%v, want one cached request for %s", requests, key)
+		}
 	}
 }
 
-func TestPublicAppShipSourceRejectsUnsafeTransportAndPayloads(t *testing.T) {
-	insecure := httptest.NewServer(http.NotFoundHandler())
-	defer insecure.Close()
-	if _, err := NewAppShipPublicReleaseSource(insecure.URL, insecure.Client()); !errors.Is(err, ErrPublicReleaseUnavailable) {
-		t.Fatalf("HTTP AppShip origin error=%v", err)
-	}
-	if _, err := NewAppShipPublicReleaseSource("https://user@appship.example", nil); !errors.Is(err, ErrPublicReleaseUnavailable) {
-		t.Fatalf("credentialed AppShip origin error=%v", err)
-	}
-	for _, origin := range []string{"https://localhost", "https://api.localhost", "https://127.0.0.1", "https://[::1]"} {
-		if _, err := NewAppShipPublicReleaseSource(origin, nil); !errors.Is(err, ErrPublicReleaseUnavailable) {
-			t.Fatalf("private AppShip origin %q error=%v", origin, err)
-		}
-	}
-
-	target := fixedPublicReleaseTargets[0]
-	t.Run("redirect", func(t *testing.T) {
-		finalRequests := 0
-		var trustedOrigin string
-		var server *httptest.Server
-		server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/final" {
-				finalRequests++
-				_, _ = w.Write(publicAppShipFixture(t, trustedOrigin, target, "notes"))
-				return
-			}
-			http.Redirect(w, r, server.URL+"/final", http.StatusFound)
-		}))
-		defer server.Close()
-		source, origin := newLoopbackTestAppShipSource(t, server, 0)
-		trustedOrigin = origin
-		if _, requestErr := source.Latest(context.Background(), target); !errors.Is(requestErr, ErrPublicReleaseUnavailable) {
-			t.Fatalf("redirect error=%v", requestErr)
-		}
-		if finalRequests != 0 {
-			t.Fatal("public AppShip source followed a redirect")
-		}
-	})
-
-	t.Run("oversized response", func(t *testing.T) {
-		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte(strings.Repeat("x", publicReleaseResponseLimit+1)))
-		}))
-		defer server.Close()
-		source, _ := newLoopbackTestAppShipSource(t, server, 0)
-		if _, requestErr := source.Latest(context.Background(), target); !errors.Is(requestErr, ErrPublicReleaseUnavailable) {
-			t.Fatalf("oversized response error=%v", requestErr)
-		}
-	})
-
-	t.Run("untrusted download origin", func(t *testing.T) {
-		trusted, _ := url.Parse("https://appship.example")
-		body := publicAppShipFixture(t, "https://downloads.example", target, "notes")
-		if _, err := parseAppShipPublicRelease(body, trusted, target); !errors.Is(err, ErrPublicReleaseUnavailable) {
-			t.Fatalf("cross-origin artifact error=%v", err)
-		}
-	})
-
-	t.Run("unknown fields and wrong target", func(t *testing.T) {
-		trusted, _ := url.Parse("https://appship.example")
-		body := string(publicAppShipFixture(t, trusted.String(), target, "notes"))
-		body = strings.Replace(body, `"status":"optional"`, `"unexpected":true,"status":"optional"`, 1)
-		if _, err := parseAppShipPublicRelease([]byte(body), trusted, target); !errors.Is(err, ErrPublicReleaseUnavailable) {
-			t.Fatalf("unknown field error=%v", err)
-		}
-		body = string(publicAppShipFixture(t, trusted.String(), target, "notes"))
-		body = strings.Replace(body, `"architecture":"universal"`, `"architecture":"x64"`, 1)
-		if _, err := parseAppShipPublicRelease([]byte(body), trusted, target); !errors.Is(err, ErrPublicReleaseUnavailable) {
-			t.Fatalf("wrong architecture error=%v", err)
-		}
-	})
-
-	t.Run("client timeout", func(t *testing.T) {
-		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			time.Sleep(80 * time.Millisecond)
-			_, _ = w.Write(publicAppShipFixture(t, "https://unused.example", target, "notes"))
-		}))
-		defer server.Close()
-		source, _ := newLoopbackTestAppShipSource(t, server, 20*time.Millisecond)
-		if _, requestErr := source.Latest(context.Background(), target); !errors.Is(requestErr, ErrPublicReleaseUnavailable) {
-			t.Fatalf("timeout error=%v", requestErr)
-		}
-	})
-
-	t.Run("invalid compatibility policy", func(t *testing.T) {
-		trusted, _ := url.Parse("https://appship.example")
-		body := string(publicAppShipFixture(t, trusted.String(), target, "notes"))
-		body = strings.Replace(body, `"minSupportedBuild":null`, `"minSupportedBuild":988`, 1)
-		if _, err := parseAppShipPublicRelease([]byte(body), trusted, target); !errors.Is(err, ErrPublicReleaseUnavailable) {
-			t.Fatalf("future minimum build error=%v", err)
-		}
-		body = string(publicAppShipFixture(t, trusted.String(), target, "notes"))
-		body = strings.Replace(body, `"forceAfter":null`, `"forceAfter":"not-a-time"`, 1)
-		if _, err := parseAppShipPublicRelease([]byte(body), trusted, target); !errors.Is(err, ErrPublicReleaseUnavailable) {
-			t.Fatalf("invalid force-after error=%v", err)
-		}
-	})
-
-	t.Run("declared compatibility policy", func(t *testing.T) {
-		trusted, _ := url.Parse("https://appship.example")
-		body := string(publicAppShipFixture(t, trusted.String(), target, "notes"))
-		body = strings.Replace(body, `"minSupportedBuild":null`, `"minSupportedBuild":900`, 1)
-		body = strings.Replace(body, `"forceAfter":null`, `"forceAfter":"2026-09-01T00:00:00Z"`, 1)
-		release, err := parseAppShipPublicRelease([]byte(body), trusted, target)
-		if err != nil || release.MinimumSupportedBuild == nil || *release.MinimumSupportedBuild != 900 ||
-			release.ForceAfter == nil || !release.ForceAfter.Equal(time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)) {
-			t.Fatalf("declared policy was not preserved: release=%#v err=%v", release, err)
-		}
-	})
-}
-
-func TestPublicAppShipClientPinsNetworkPolicyAndDNSAnswers(t *testing.T) {
-	proxy, _ := url.Parse("http://proxy.internal:8080")
-	templateClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}}
-	source, err := NewAppShipPublicReleaseSource("https://appship.example", templateClient)
-	if err != nil {
-		t.Fatal(err)
-	}
-	concrete := source.(*appShipPublicReleaseSource)
-	transport, ok := concrete.client.Transport.(*http.Transport)
-	if !ok || transport.Proxy != nil || transport.TLSClientConfig == nil ||
-		transport.TLSClientConfig.MinVersion < 0x0303 || concrete.client.Jar != nil {
-		t.Fatalf("public client inherited unsafe network state: %#v", concrete.client.Transport)
-	}
-
-	unsafeAddresses := []string{
-		"0.0.0.0", "127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.1.1",
-		"224.0.0.1", "192.0.2.1", "::", "::1", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1",
-	}
-	for _, value := range unsafeAddresses {
-		if safePublicReleaseIP(net.ParseIP(value)) {
-			t.Fatalf("unsafe address %s was accepted", value)
-		}
-	}
-	if !safePublicReleaseIP(net.ParseIP("93.184.216.34")) || !safePublicReleaseIP(net.ParseIP("2606:4700:4700::1111")) {
-		t.Fatal("globally routable addresses were rejected")
-	}
-
-	lookupCount := 0
-	resolver := testPublicReleaseResolverFunc(func(context.Context, string) ([]net.IPAddr, error) {
-		lookupCount++
-		if lookupCount == 1 {
-			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
-		}
-		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
-	})
-	dialCount := 0
-	dial := publicReleaseDialContext(resolver, func(_ context.Context, _, address string) (net.Conn, error) {
-		dialCount++
-		if address != "93.184.216.34:443" {
-			t.Fatalf("DNS answer was not pinned into the dial address: %s", address)
-		}
-		return nil, errors.New("expected test dial stop")
-	})
-	if _, err := dial(context.Background(), "tcp", "appship.example:443"); err == nil || dialCount != 1 {
-		t.Fatalf("first safe resolution: dial=%d err=%v", dialCount, err)
-	}
-	if _, err := dial(context.Background(), "tcp", "appship.example:443"); !errors.Is(err, ErrPublicReleaseUnavailable) || dialCount != 1 {
-		t.Fatalf("DNS rebind was not rejected before dial: dial=%d err=%v", dialCount, err)
-	}
-
-	mixed := publicReleaseDialContext(testPublicReleaseResolverFunc(func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("10.0.0.2")}}, nil
-	}), func(context.Context, string, string) (net.Conn, error) {
-		t.Fatal("mixed safe/private DNS answer reached dial")
-		return nil, nil
-	})
-	if _, err := mixed(context.Background(), "tcp", "appship.example:443"); !errors.Is(err, ErrPublicReleaseUnavailable) {
-		t.Fatalf("mixed DNS answer error=%v", err)
-	}
-}
-
-func TestPublicAppShipSourceAllowsOnlyExplicitSplitHorizonPrivateIPs(t *testing.T) {
-	for _, value := range []string{
-		"192.168.9.0/24", "127.0.0.1", "169.254.1.1", "93.184.216.34", "", "192.168.9.250,,10.0.0.1",
-	} {
-		if value == "" {
-			continue
-		}
-		if _, err := NewAppShipPublicReleaseSourceWithAllowedPrivateIPs("https://appship.example", nil, value); !errors.Is(err, ErrPublicReleaseUnavailable) {
-			t.Errorf("unsafe private allowlist %q error=%v", value, err)
-		}
-	}
-	allowed, err := parsePublicReleaseAllowedPrivateIPs("192.168.9.250, fd00::250, 192.168.9.250")
-	if err != nil || len(allowed) != 2 {
-		t.Fatalf("valid private allowlist=%v err=%v", allowed, err)
-	}
-
-	dialCount := 0
-	dial := publicReleaseDialContext(testPublicReleaseResolverFunc(func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("192.168.9.250")}}, nil
-	}), func(_ context.Context, _, address string) (net.Conn, error) {
-		dialCount++
-		if address != "192.168.9.250:8910" {
-			t.Fatalf("private DNS answer was not pinned: %s", address)
-		}
-		return nil, errors.New("expected test dial stop")
-	}, allowed...)
-	if _, err = dial(context.Background(), "tcp", "appship.example:8910"); err == nil || dialCount != 1 {
-		t.Fatalf("allowlisted split DNS dial=%d err=%v", dialCount, err)
-	}
-
-	mixed := publicReleaseDialContext(testPublicReleaseResolverFunc(func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("192.168.9.250")}, {IP: net.ParseIP("192.168.9.251")}}, nil
-	}), func(context.Context, string, string) (net.Conn, error) {
-		t.Fatal("DNS answer containing an unapproved private address reached dial")
-		return nil, nil
-	}, allowed...)
-	if _, err = mixed(context.Background(), "tcp", "appship.example:8910"); !errors.Is(err, ErrPublicReleaseUnavailable) {
-		t.Fatalf("mixed private DNS answer error=%v", err)
-	}
-
-	source, err := NewAppShipPublicReleaseSourceWithAllowedPrivateIPs(
-		"https://appship.example:8910", nil, "192.168.9.250",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	transport := source.(*appShipPublicReleaseSource).client.Transport.(*http.Transport)
-	if transport.TLSClientConfig == nil || transport.TLSClientConfig.ServerName != "appship.example" {
-		t.Fatalf("TLS hostname was not pinned after split DNS: %#v", transport.TLSClientConfig)
-	}
-}
-
-func TestPublicReleaseCacheDeduplicatesAndNeverServesExpiredData(t *testing.T) {
+func TestPublicReleaseCacheCoalescesConcurrentRequestsAndExpires(t *testing.T) {
 	portal := newTestPortal(t, &testOIDCFlow{})
 	now := time.Date(2026, time.August, 27, 2, 0, 0, 0, time.UTC)
 	portal.releaseCache = newPublicReleaseCache(45*time.Second, func() time.Time { return now })
@@ -319,7 +92,7 @@ func TestPublicReleaseCacheDeduplicatesAndNeverServesExpiredData(t *testing.T) {
 	fail := false
 	portal.releaseSource = publicReleaseSourceFunc(func(_ context.Context, target PublicReleaseTarget) (PublicRelease, error) {
 		mutex.Lock()
-		calls[target.Platform]++
+		calls[target.Application]++
 		shouldFail := fail
 		mutex.Unlock()
 		time.Sleep(10 * time.Millisecond)
@@ -328,7 +101,7 @@ func TestPublicReleaseCacheDeduplicatesAndNeverServesExpiredData(t *testing.T) {
 		}
 		return PublicRelease{
 			Target: target, Version: "1.2.3", Build: 123, PublishedAt: now,
-			ReleaseNotes: "fresh", DownloadURL: "https://appship.example/download",
+			ReleaseNotes: "fresh", DownloadURL: "https://github.com/myucxy/TermLink/releases/download/v1.2.3/fixture." + target.FileKind,
 			ArtifactFilename: "fixture." + target.FileKind, SizeBytes: 1024, SHA256: strings.Repeat("a", 64),
 		}, nil
 	})
@@ -339,15 +112,23 @@ func TestPublicReleaseCacheDeduplicatesAndNeverServesExpiredData(t *testing.T) {
 		go func() {
 			defer wait.Done()
 			cards := portal.loadPublicReleases(context.Background())
-			if len(cards) != 2 || !cards[0].Available || !cards[1].Available {
-				t.Errorf("concurrent release load returned %+v", cards)
+			if len(cards) != len(fixedPublicReleaseTargets) {
+				t.Errorf("concurrent release load returned %d cards", len(cards))
+				return
+			}
+			for _, card := range cards {
+				if !card.Available {
+					t.Errorf("concurrent release load returned unavailable card: %+v", card)
+				}
 			}
 		}()
 	}
 	wait.Wait()
 	mutex.Lock()
-	if calls["android"] != 1 || calls["windows"] != 1 {
-		t.Fatalf("concurrent calls=%v, want one per target", calls)
+	for _, target := range fixedPublicReleaseTargets {
+		if calls[target.Application] != 1 {
+			t.Fatalf("concurrent calls=%v, want one per target", calls)
+		}
 	}
 	fail = true
 	mutex.Unlock()
@@ -362,8 +143,10 @@ func TestPublicReleaseCacheDeduplicatesAndNeverServesExpiredData(t *testing.T) {
 	}
 	mutex.Lock()
 	defer mutex.Unlock()
-	if calls["android"] != 2 || calls["windows"] != 2 {
-		t.Fatalf("post-expiry calls=%v, want a refresh per target", calls)
+	for _, target := range fixedPublicReleaseTargets {
+		if calls[target.Application] != 2 {
+			t.Fatalf("post-expiry calls=%v, want a refresh per target", calls)
+		}
 	}
 }
 
@@ -439,8 +222,8 @@ func TestPublicFailuresShowUnavailableWithoutLeakingDiagnosticsOrStaleData(t *te
 	})
 
 	downloads := performRequest(portal.Handler(), http.MethodGet, "/downloads", nil)
-	if downloads.Code != http.StatusOK || strings.Count(downloads.Body.String(), "暂不可用") < 2 {
-		t.Fatalf("downloads did not degrade both targets: %s", downloads.Body.String())
+	if downloads.Code != http.StatusOK || strings.Count(downloads.Body.String(), "暂不可用") < len(fixedPublicReleaseTargets) {
+		t.Fatalf("downloads did not degrade all targets: %s", downloads.Body.String())
 	}
 	status := performRequest(portal.Handler(), http.MethodGet, "/status", nil)
 	body := status.Body.String()
@@ -454,79 +237,6 @@ func TestPublicFailuresShowUnavailableWithoutLeakingDiagnosticsOrStaleData(t *te
 			t.Errorf("status page omitted coarse status %q", expected)
 		}
 	}
-}
-
-func publicAppShipFixture(t *testing.T, origin string, target PublicReleaseTarget, notes string) []byte {
-	t.Helper()
-	fingerprint := strings.Repeat("ab", 20)
-	filename := "TermLink-Setup-9.8.7.987-x64.exe"
-	minimumOS := "Windows 10 1809"
-	if target.Platform == "android" {
-		fingerprint = strings.Repeat("ab", 32)
-		filename = "TermLink-Android-9.8.7-987.apk"
-		minimumOS = "Android 8.0"
-	}
-	payload := map[string]any{
-		"status": "optional", "application": target.Application, "channel": "stable",
-		"latest": map[string]any{
-			"versionName": "9.8.7", "buildNumber": 987,
-			"publishedAt": "2026-08-27T01:02:03Z", "releaseNotes": notes,
-		},
-		"policy": map[string]any{"minSupportedBuild": nil, "forceAfter": nil},
-		"artifact": map[string]any{
-			"id": "11111111-1111-4111-8111-111111111111", "releaseId": "22222222-2222-4222-8222-222222222222",
-			"platform": target.Platform, "fileKind": target.FileKind, "architecture": target.Architecture,
-			"originalFilename": filename, "sizeBytes": 12345678, "expectedSizeBytes": 12345678,
-			"sha256":   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			"mimeType": "application/octet-stream", "status": "ready", "failureReason": nil,
-			"signingStatus": "manual_approved", "signerFingerprint": fingerprint, "minOsVersion": minimumOS,
-			"downloadEnabled": true, "downloadUrl": fmt.Sprintf("%s/api/v1/artifacts/%s/download", origin, target.Platform),
-			"createdAt": "2026-08-27T01:01:00Z", "updatedAt": "2026-08-27T01:02:00Z",
-		},
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatalf("marshal AppShip fixture: %v", err)
-	}
-	return encoded
-}
-
-func targetForAppShipPath(value string) (PublicReleaseTarget, bool) {
-	for _, target := range fixedPublicReleaseTargets {
-		if value == "/api/v1/apps/"+target.Application+"/updates" {
-			return target, true
-		}
-	}
-	return PublicReleaseTarget{}, false
-}
-
-func newLoopbackTestAppShipSource(t *testing.T, server *httptest.Server, timeout time.Duration) (PublicReleaseSource, string) {
-	t.Helper()
-	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	origin := "https://example.com:" + port
-	roots := x509.NewCertPool()
-	roots.AddCert(server.Certificate())
-	resolver := testPublicReleaseResolverFunc(func(_ context.Context, host string) ([]net.IPAddr, error) {
-		if host != "example.com" {
-			return nil, errors.New("unexpected test host")
-		}
-		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
-	})
-	dialer := &net.Dialer{Timeout: time.Second}
-	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return dialer.DialContext(ctx, network, server.Listener.Addr().String())
-	}
-	client := &http.Client{Timeout: timeout}
-	source, err := newAppShipPublicReleaseSource(origin, client, publicReleaseNetworkOptions{
-		resolver: resolver, dial: dial, rootCAs: roots,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return source, origin
 }
 
 func TestPublicPagesRenderVerifiedGitHubDownloadIndependently(t *testing.T) {
@@ -545,13 +255,13 @@ func TestPublicPagesRenderVerifiedGitHubDownloadIndependently(t *testing.T) {
 		response := performRequest(portal.Handler(), http.MethodGet, page, nil)
 		body := response.Body.String()
 		if response.Code != http.StatusOK || !strings.Contains(body, "Build 137") ||
-			strings.Count(body, "data-platform-card=") != 2 || !strings.Contains(body, "暂不可用") {
+			strings.Count(body, "data-platform-card=") != len(fixedPublicReleaseTargets) || !strings.Contains(body, "暂不可用") {
 			t.Fatalf("%s did not render the available and unavailable targets independently", page)
 		}
 		if page == "/downloads" && (strings.Count(body, `href="`+download+`"`) != 1 || strings.Contains(body, "下载 Windows")) {
 			t.Fatal("download links do not match the verified GitHub asset")
 		}
-		if page == "/releases" && (!strings.Contains(body, "GitHub &lt;fix&gt;") || strings.Contains(body, "直接读取自 AppShip")) {
+		if page == "/releases" && (!strings.Contains(body, "GitHub &lt;fix&gt;") || strings.Contains(body, "AppShip")) {
 			t.Fatal("release notes must be escaped and correctly attributed")
 		}
 	}
