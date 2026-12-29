@@ -1,0 +1,86 @@
+name: Promote Server release to Docker Hub
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published GitHub Server Release tag (e.g. server-v0.4.1)'
+        required: true
+        default: 'server-v0.4.1'
+        type: string
+      tag_latest:
+        description: 'Also update the Docker Hub latest tag'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-dockerhub-promote-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify published tag and download immutable release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          part='(0|[1-9][0-9]*)'
+          [[ "$RELEASE_TAG" =~ ^server-v${part}\.${part}\.${part}$ ]] || { echo "Expected server-vX.Y.Z: $RELEASE_TAG" >&2; exit 1; }
+          git show-ref --verify --quiet "refs/tags/$RELEASE_TAG" || { echo "Tag not found: $RELEASE_TAG" >&2; exit 1; }
+          [[ $(git cat-file -t "refs/tags/$RELEASE_TAG") == tag ]] || { echo "An annotated server tag is required" >&2; exit 1; }
+          rev=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+          git merge-base --is-ancestor "$rev" origin/main
+          subject=$(git for-each-ref --format='%(contents:subject)' "refs/tags/$RELEASE_TAG")
+          [[ "$subject" =~ ^build=([1-9][0-9]{0,4})$ ]] || { echo "Tag annotation subject must be build=N" >&2; exit 1; }
+          tag_build=${BASH_REMATCH[1]}
+          ((tag_build <= 65535)) || { echo "Build number exceeds 65535" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/server-release"
+          python3 - "$REPOSITORY" "$RELEASE_TAG" "$rev" "$tag_build" "$RUNNER_TEMP/server-release" <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          import github_release as gr
+          import github_server_release as sr
+
+          repo, tag, revision, expected_build, out_dir = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), Path(sys.argv[5])
+          api = gr.GitHub(repo)
+          api.require_tag(tag, revision)
+          release = api.request(f"/releases/tags/{tag}")
+          gr.require(not release.get("draft"), f"Refusing to promote draft release: {tag}")
+          gr.require(release.get("target_commitish") == revision, f"Release target_commitish differs from tag commit: {tag}")
+          expected = sr.expected_names(sr.parse_tag(tag), expected_build)
+          assets = sr.release_assets(api, release["id"])
+          gr.require(expected <= set(assets), f"Release is missing required server assets: {sorted(expected - set(assets))}")
+          for name in sorted(expected):
+              api.download(assets[name]["id"], out_dir / name)
+          metadata, _ = sr.validate_bundle(out_dir, tag, revision)
+          gr.require(metadata["build_number"] == expected_build, "Bundle build_number differs from annotated tag")
+          print(f"Downloaded and verified immutable GitHub Release bundle for {tag} (build {expected_build}, {revision})")
+          PY
+      - name: Push verified multi-arch OCI image to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TAG_LATEST: ${{ inputs.tag_latest }}
+        run: |
+          set -euo pipefail
+          flag=--no-tag-latest
+          if [[ "$TAG_LATEST" == true ]]; then flag=--tag-latest; fi
+          bash server/release/publish-dockerhub.sh \
+            --directory "$RUNNER_TEMP/server-release" \
+            --repository docker.io/myucxy/termlink \
+            "$flag"

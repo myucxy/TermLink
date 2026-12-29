@@ -32,6 +32,7 @@ jobs:
           python scripts/test_github_release.py
           python scripts/test_github_server_release.py
           bash server/release/test-tag-build.sh
+          bash server/release/test-publish-dockerhub.sh
       - name: Install checksum-pinned Gitleaks
         shell: bash
         run: |
