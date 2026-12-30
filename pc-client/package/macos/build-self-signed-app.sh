@@ -127,7 +127,7 @@ while IFS= read -r -d '' item; do
   if file -b "$item" | grep -q 'Mach-O'; then
     args=()
     if [[ $relative == agent/TermLink.Agent ]]; then
-      args=(--options runtime --entitlements "$script_dir/runtime-entitlements.plist" --identifier dev.termlink.desktop.agent)
+      args=(--options runtime --entitlements "$script_dir/self-signed-entitlements.plist" --identifier dev.termlink.desktop.agent)
     fi
     codesign --force --timestamp=none ${args[@]+"${args[@]}"} ${keychain_args[@]+"${keychain_args[@]}"} "${identity_args[@]}" "$item"
     # The .NET host can resolve a linked runtimeconfig to its real directory.
@@ -137,7 +137,7 @@ while IFS= read -r -d '' item; do
     ln -s -- "$up/Resources/dotnet/$relative" "$item"
   fi
 done < <(find "$contents/MacOS" -type f -print0)
-codesign --force --timestamp=none --options runtime --entitlements "$script_dir/runtime-entitlements.plist" ${keychain_args[@]+"${keychain_args[@]}"} "${identity_args[@]}" --requirements "=designated => $bundle_requirement" "$app"
+codesign --force --timestamp=none --options runtime --entitlements "$script_dir/self-signed-entitlements.plist" ${keychain_args[@]+"${keychain_args[@]}"} "${identity_args[@]}" --requirements "=designated => $bundle_requirement" "$app"
 codesign --verify --deep --strict --verbose=4 -R "=$bundle_requirement" "$app"
 
 ditto -c -k --sequesterRsrc --noqtn --keepParent "$app" "$work_root/TermLink-$rid.zip"

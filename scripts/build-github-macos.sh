@@ -14,6 +14,9 @@ while IFS= read -r line; do
   if [[ -n $line ]]; then previous_keychains+=("$line"); fi
 done < <(/usr/bin/security list-keychains -d user)
 cleanup() {
+  if [[ -f "$certificate" ]]; then
+    sudo /usr/bin/security remove-trusted-cert -d "$certificate" >/dev/null 2>&1 || true
+  fi
   /usr/bin/security list-keychains -d user -s ${previous_keychains[@]+"${previous_keychains[@]}"} >/dev/null 2>&1 || true
   /usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true
   rm -f -- "$work/signer.p12" "$certificate" "$work/signing-probe"
@@ -52,6 +55,12 @@ mkdir -p "$out"
 zip="$out/TermLink-macOS-$CLIENT_VERSION-$CLIENT_BUILD-$CLIENT_RID.zip"
 bash pc-client/package/macos/build-self-signed-app.sh "$CLIENT_VERSION" "$CLIENT_BUILD" "$CLIENT_RID" "$DOTNET_ROOT/dotnet" "$pin" "$keychain" "$zip" || exit "$?"
 [[ -s $zip ]]
+# Remove temporary System.keychain trust before post-packaging smoke verification
+# so CI validates the real user environment where the self-signed cert is not
+# installed as a system root (catches Hardened Runtime library-validation failures).
+sudo /usr/bin/security remove-trusted-cert -d "$certificate"
+/usr/bin/security list-keychains -d user -s ${previous_keychains[@]+"${previous_keychains[@]}"}
+/usr/bin/security delete-keychain "$keychain"
 
 python3 - "$zip" "$policy" "$out/macos-$CLIENT_RID-verification.json" <<'PY'
 import hashlib
@@ -86,6 +95,11 @@ with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as temp:
     leaf = (Path(temp)/'codesign0').read_bytes()
     assert hashlib.sha1(leaf).hexdigest() == policy['signer_sha1']
     assert hashlib.sha256(leaf).hexdigest() == policy['signer_sha256']
+    smoke_env = {k: v for k, v in os.environ.items() if k not in ('DOTNET_ROOT', 'DOTNET_ROOT_X64', 'DOTNET_ROOT_ARM64')}
+    smoke = subprocess.run([str(app/'Contents/MacOS/agent/TermLink.Agent')], env=smoke_env, capture_output=True, text=True)
+    assert smoke.returncode == 2 and 'requires --agent' in (smoke.stdout + smoke.stderr), (
+        f'Untrusted-cert Agent smoke test failed (exit={smoke.returncode}): {smoke.stdout}{smoke.stderr}'
+    )
 with archive.open('rb') as stream:
     digest = hashlib.file_digest(stream, 'sha256').hexdigest()
 evidence = dict(schema_version=1, verified=True, notarized=False, rid=rid, bundle_id=policy['bundle_id'],
