@@ -24,12 +24,26 @@ struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
     var canonical: String {
         var parts: [String] = []
         if control { parts.append("Ctrl") }; if alt { parts.append("Alt") }; if shift { parts.append("Shift") }
-        if key == 1, let scalar = Unicode.Scalar(scalar) { parts.append(String(Character(scalar))) }
+        if key == 1, let scalar = Unicode.Scalar(scalar) {
+            if scalar.value == 32 {
+                parts.append("Space")
+            } else if (control || alt), scalar.value >= 97 && scalar.value <= 122,
+                      let upper = Unicode.Scalar(scalar.value - 32) {
+                parts.append(String(Character(upper)))
+            } else {
+                parts.append(String(Character(scalar)))
+            }
+        }
         else if let named = TerminalCustomShortcut.specialKeys.first(where: { $0.1 == key }) { parts.append(named.0) }
         else { parts.append("Key \(key)") }
         return parts.joined(separator: "+")
     }
     var displayLabel: String { label.isEmpty ? canonical : label }
+    /// Stable key for duplicate/preset matching across combinations.
+    var combinationLookupKey: String? {
+        guard kind == .combination, let value = normalized else { return nil }
+        return "\(value.key):\(value.scalar):\(value.modifiers)"
+    }
     /// Mirrors Android normalization: bounded id charset, capped label, canonical combination value.
     var normalized: TerminalCustomShortcut? {
         let trimmedID = id.trimmingCharacters(in: .whitespaces)
@@ -45,7 +59,15 @@ struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
             value.text = taken
         case .combination:
             guard Self.valid(key: key, scalar: scalar, shift: shift, alt: alt, control: control) else { return nil }
-            if key == 1, shift { value.scalar = Self.shiftedCodePoint(scalar); value.shift = false }
+            if key == 1 {
+                if !control && !alt && shift {
+                    value.scalar = Self.shiftedCodePoint(scalar)
+                    value.shift = false
+                } else if (control || alt), value.scalar >= 65 && value.scalar <= 90 {
+                    // Normalize ASCII uppercase letter to lowercase base scalar while preserving Shift.
+                    value.scalar += 32
+                }
+            }
         }
         return value
     }
@@ -68,11 +90,120 @@ struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
         return String(character).uppercased().unicodeScalars.first?.value ?? scalar
     }
     static let specialKeys: [(String, UInt32)] = [
-        ("Esc", 5), ("Tab", 4), ("Enter", 2), ("⌫", 3), ("Del", 6), ("Home", 8), ("End", 9),
+        ("Esc", 5), ("Tab", 4), ("Enter", 2), ("⌫", 3), ("Del", 6), ("Ins", 7), ("Home", 8), ("End", 9),
         ("PageUp", 10), ("PageDown", 11), ("↑", 12), ("↓", 13), ("←", 14), ("→", 15),
         ("F1", 16), ("F2", 17), ("F3", 18), ("F4", 19), ("F5", 20), ("F6", 21),
         ("F7", 22), ("F8", 23), ("F9", 24), ("F10", 25), ("F11", 26), ("F12", 27),
     ]
+    static let defaultPresets: [TerminalCustomShortcut] = [
+        TerminalCustomShortcut(id: "preset-ctrl-a", label: "Ctrl+A", kind: .combination, text: "", key: 1, scalar: 97, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-e", label: "Ctrl+E", kind: .combination, text: "", key: 1, scalar: 101, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-d", label: "Ctrl+D", kind: .combination, text: "", key: 1, scalar: 100, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-l", label: "Ctrl+L", kind: .combination, text: "", key: 1, scalar: 108, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-r", label: "Ctrl+R", kind: .combination, text: "", key: 1, scalar: 114, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-w", label: "Ctrl+W", kind: .combination, text: "", key: 1, scalar: 119, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-u", label: "Ctrl+U", kind: .combination, text: "", key: 1, scalar: 117, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-z", label: "Ctrl+Z", kind: .combination, text: "", key: 1, scalar: 122, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-shift-tab", label: "Shift+Tab", kind: .combination, text: "", key: 4, scalar: 0, shift: true, alt: false, control: false),
+        TerminalCustomShortcut(id: "preset-ctrl-b", label: "Ctrl+B", kind: .combination, text: "", key: 1, scalar: 98, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-shift-c", label: "Ctrl+Shift+C", kind: .combination, text: "", key: 1, scalar: 99, shift: true, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-shift-v", label: "Ctrl+Shift+V", kind: .combination, text: "", key: 1, scalar: 118, shift: true, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-alt-b", label: "Alt+B", kind: .combination, text: "", key: 1, scalar: 98, shift: false, alt: true, control: false),
+        TerminalCustomShortcut(id: "preset-alt-f", label: "Alt+F", kind: .combination, text: "", key: 1, scalar: 102, shift: false, alt: true, control: false),
+        TerminalCustomShortcut(id: "preset-home", label: "Home", kind: .combination, text: "", key: 8, scalar: 0, shift: false, alt: false, control: false),
+        TerminalCustomShortcut(id: "preset-end", label: "End", kind: .combination, text: "", key: 9, scalar: 0, shift: false, alt: false, control: false),
+        TerminalCustomShortcut(id: "preset-pgup", label: "PgUp", kind: .combination, text: "", key: 10, scalar: 0, shift: false, alt: false, control: false),
+        TerminalCustomShortcut(id: "preset-pgdn", label: "PgDn", kind: .combination, text: "", key: 11, scalar: 0, shift: false, alt: false, control: false),
+    ]
+}
+
+enum StickyModifierState: Equatable {
+    case off
+    case armed
+    case locked
+}
+
+/// Three-state sticky modifier model mirroring Android:
+/// - Tap: off -> armed (one-shot), quick double-tap (<= 400ms) -> locked, pause + tap -> off.
+/// - Long-press: -> locked (or off if already locked).
+/// - consumeOneShot() clears armed modifiers while preserving locked modifiers.
+struct StickyTerminalModifiers: Equatable {
+    static let doubleTapWindow: TimeInterval = 0.4
+    var control: StickyModifierState = .off
+    var alt: StickyModifierState = .off
+    private var controlArmedAt: TimeInterval = 0
+    private var altArmedAt: TimeInterval = 0
+
+    var isControlActive: Bool { control != .off }
+    var isAltActive: Bool { alt != .off }
+    var isActive: Bool { isControlActive || isAltActive }
+    var modifierMask: UInt32 { (isAltActive ? 2 : 0) | (isControlActive ? 4 : 0) }
+
+    mutating func tapControl(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        switch control {
+        case .off:
+            control = .armed
+            controlArmedAt = now
+        case .armed:
+            let elapsed = now - controlArmedAt
+            if elapsed >= 0 && elapsed <= Self.doubleTapWindow {
+                control = .locked
+            } else {
+                control = .off
+                controlArmedAt = 0
+            }
+        case .locked:
+            control = .off
+            controlArmedAt = 0
+        }
+    }
+
+    mutating func longPressControl() {
+        if control == .locked {
+            control = .off
+            controlArmedAt = 0
+        } else {
+            control = .locked
+        }
+    }
+
+    mutating func tapAlt(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        switch alt {
+        case .off:
+            alt = .armed
+            altArmedAt = now
+        case .armed:
+            let elapsed = now - altArmedAt
+            if elapsed >= 0 && elapsed <= Self.doubleTapWindow {
+                alt = .locked
+            } else {
+                alt = .off
+                altArmedAt = 0
+            }
+        case .locked:
+            alt = .off
+            altArmedAt = 0
+        }
+    }
+
+    mutating func longPressAlt() {
+        if alt == .locked {
+            alt = .off
+            altArmedAt = 0
+        } else {
+            alt = .locked
+        }
+    }
+
+    mutating func consumeOneShot() {
+        if control == .armed { control = .off; controlArmedAt = 0 }
+        if alt == .armed { alt = .off; altArmedAt = 0 }
+    }
+
+    mutating func clearAll() {
+        control = .off; controlArmedAt = 0
+        alt = .off; altArmedAt = 0
+    }
 }
 
 enum TerminalShortcutLayout {

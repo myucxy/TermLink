@@ -333,6 +333,81 @@ enum class TerminalAction {
     CTRL_C,
 }
 
+enum class StickyModifierState {
+    OFF,
+    ARMED,
+    LOCKED,
+}
+
+internal const val STICKY_MODIFIER_DOUBLE_TAP_WINDOW_MS = 400L
+
+/**
+ * Three-state sticky modifier model for mobile terminal Docks:
+ * - Single tap: OFF -> ARMED (one-shot for the next key), or ARMED -> OFF after pause.
+ * - Quick double-tap (within 400ms) or long-press: -> LOCKED (stays active until tapped again).
+ * - consumeOneShot() resets ARMED modifiers while keeping LOCKED modifiers active.
+ */
+data class StickyTerminalModifiers(
+    val control: StickyModifierState = StickyModifierState.OFF,
+    val alt: StickyModifierState = StickyModifierState.OFF,
+    val controlArmedAtMillis: Long = 0L,
+    val altArmedAtMillis: Long = 0L,
+) {
+    val isControlActive: Boolean
+        get() = control != StickyModifierState.OFF
+
+    val isAltActive: Boolean
+        get() = alt != StickyModifierState.OFF
+
+    val hasAnyActive: Boolean
+        get() = isControlActive || isAltActive
+
+    fun tapControl(nowMillis: Long): StickyTerminalModifiers = when (control) {
+        StickyModifierState.OFF -> copy(control = StickyModifierState.ARMED, controlArmedAtMillis = nowMillis)
+        StickyModifierState.ARMED -> if (nowMillis - controlArmedAtMillis in 0L..STICKY_MODIFIER_DOUBLE_TAP_WINDOW_MS) {
+            copy(control = StickyModifierState.LOCKED)
+        } else {
+            copy(control = StickyModifierState.OFF, controlArmedAtMillis = 0L)
+        }
+        StickyModifierState.LOCKED -> copy(control = StickyModifierState.OFF, controlArmedAtMillis = 0L)
+    }
+
+    fun longPressControl(): StickyTerminalModifiers = when (control) {
+        StickyModifierState.LOCKED -> copy(control = StickyModifierState.OFF, controlArmedAtMillis = 0L)
+        else -> copy(control = StickyModifierState.LOCKED)
+    }
+
+    fun tapAlt(nowMillis: Long): StickyTerminalModifiers = when (alt) {
+        StickyModifierState.OFF -> copy(alt = StickyModifierState.ARMED, altArmedAtMillis = nowMillis)
+        StickyModifierState.ARMED -> if (nowMillis - altArmedAtMillis in 0L..STICKY_MODIFIER_DOUBLE_TAP_WINDOW_MS) {
+            copy(alt = StickyModifierState.LOCKED)
+        } else {
+            copy(alt = StickyModifierState.OFF, altArmedAtMillis = 0L)
+        }
+        StickyModifierState.LOCKED -> copy(alt = StickyModifierState.OFF, altArmedAtMillis = 0L)
+    }
+
+    fun longPressAlt(): StickyTerminalModifiers = when (alt) {
+        StickyModifierState.LOCKED -> copy(alt = StickyModifierState.OFF, altArmedAtMillis = 0L)
+        else -> copy(alt = StickyModifierState.LOCKED)
+    }
+
+    fun consumeOneShot(): StickyTerminalModifiers {
+        val nextControl = if (control == StickyModifierState.ARMED) StickyModifierState.OFF else control
+        val nextAlt = if (alt == StickyModifierState.ARMED) StickyModifierState.OFF else alt
+        if (nextControl == control && nextAlt == alt) return this
+        return copy(
+            control = nextControl,
+            alt = nextAlt,
+            controlArmedAtMillis = if (nextControl == StickyModifierState.OFF) 0L else controlArmedAtMillis,
+            altArmedAtMillis = if (nextAlt == StickyModifierState.OFF) 0L else altArmedAtMillis,
+        )
+    }
+
+    fun clearAll(): StickyTerminalModifiers =
+        if (!hasAnyActive) this else StickyTerminalModifiers()
+}
+
 /** A validated terminal key chord entered by the user in Settings. */
 data class TerminalKeyCombination(
     val key: String,
@@ -474,6 +549,78 @@ internal suspend fun dispatchTerminalCustomShortcut(
         TerminalCustomShortcutType.QUICK_INPUT -> sendQuickInput(normalized.quickInput)
     }
 }
+
+internal data class EncodedTerminalCodePoint(
+    val baseCodePoint: Int,
+    val controlDown: Boolean,
+    val altDown: Boolean,
+    val shiftDown: Boolean,
+    val shiftedCodePoint: Int?,
+)
+
+/**
+ * Resolves printable terminal key combinations into consistent base and shifted codepoints.
+ * When Ctrl or Alt is held alongside an ASCII uppercase letter (for example "Ctrl+A"), the
+ * base codepoint is normalized to lowercase so it matches built-in Ctrl+C and hardware capture,
+ * while explicit Shift preserves shiftDown and supplies the uppercase shifted codepoint.
+ */
+internal fun resolveTerminalCombinationCodePoint(parsed: TerminalKeyCombination): EncodedTerminalCodePoint? {
+    val printable = when (parsed.key) {
+        "Space" -> ' '.code
+        else -> parsed.printableCodePoint
+    } ?: return null
+    val normalizeAsciiLetter = (parsed.control || parsed.alt || parsed.shift) &&
+        printable in 'A'.code..'Z'.code
+    val base = if (parsed.shift || normalizeAsciiLetter) Character.toLowerCase(printable) else printable
+    val shifted = if (parsed.shift) terminalShiftedCodePoint(base) else null
+    return EncodedTerminalCodePoint(
+        baseCodePoint = base,
+        controlDown = parsed.control,
+        altDown = parsed.alt,
+        shiftDown = parsed.shift,
+        shiftedCodePoint = shifted,
+    )
+}
+
+/** Stable comparison key for duplicate/preset matching (treats Ctrl+A and Ctrl+a as equivalent). */
+internal fun terminalCombinationLookupKey(raw: String): String? {
+    val parsed = TerminalKeyCombination.parse(raw) ?: return null
+    val key = if ((parsed.control || parsed.alt || parsed.shift) &&
+        parsed.key.length == 1 && parsed.key[0] in 'A'..'Z'
+    ) {
+        parsed.key.lowercase(Locale.ROOT)
+    } else {
+        parsed.key
+    }
+    return parsed.copy(key = key).canonical
+}
+
+internal data class TerminalShortcutPreset(
+    val idPrefix: String,
+    val label: String,
+    val combination: String,
+)
+
+internal fun defaultTerminalShortcutPresets(): List<TerminalShortcutPreset> = listOf(
+    TerminalShortcutPreset("preset-ctrl-a", "Ctrl+A", "Ctrl+A"),
+    TerminalShortcutPreset("preset-ctrl-e", "Ctrl+E", "Ctrl+E"),
+    TerminalShortcutPreset("preset-ctrl-d", "Ctrl+D", "Ctrl+D"),
+    TerminalShortcutPreset("preset-ctrl-l", "Ctrl+L", "Ctrl+L"),
+    TerminalShortcutPreset("preset-ctrl-r", "Ctrl+R", "Ctrl+R"),
+    TerminalShortcutPreset("preset-ctrl-w", "Ctrl+W", "Ctrl+W"),
+    TerminalShortcutPreset("preset-ctrl-u", "Ctrl+U", "Ctrl+U"),
+    TerminalShortcutPreset("preset-ctrl-z", "Ctrl+Z", "Ctrl+Z"),
+    TerminalShortcutPreset("preset-shift-tab", "Shift+Tab", "Shift+Tab"),
+    TerminalShortcutPreset("preset-ctrl-b", "Ctrl+B", "Ctrl+B"),
+    TerminalShortcutPreset("preset-ctrl-shift-c", "Ctrl+Shift+C", "Ctrl+Shift+C"),
+    TerminalShortcutPreset("preset-ctrl-shift-v", "Ctrl+Shift+V", "Ctrl+Shift+V"),
+    TerminalShortcutPreset("preset-alt-b", "Alt+B", "Alt+B"),
+    TerminalShortcutPreset("preset-alt-f", "Alt+F", "Alt+F"),
+    TerminalShortcutPreset("preset-home", "Home", "Home"),
+    TerminalShortcutPreset("preset-end", "End", "End"),
+    TerminalShortcutPreset("preset-pgup", "PgUp", "PageUp"),
+    TerminalShortcutPreset("preset-pgdn", "PgDn", "PageDown"),
+)
 
 internal fun terminalShiftedCodePoint(codePoint: Int): Int = when (codePoint) {
     '1'.code -> '!'.code

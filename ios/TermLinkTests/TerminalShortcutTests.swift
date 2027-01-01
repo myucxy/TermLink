@@ -180,4 +180,64 @@ final class TerminalShortcutTests: XCTestCase {
         XCTAssertEqual(reloaded.customs.first?.id, shortcut.id)
         XCTAssertEqual(TerminalShortcutStore(defaults: defaults).customs, reloaded.customs)
     }
+
+    func testCtrlShiftCombinationPreservesShiftModifierAndNormalizesBaseScalar() throws {
+        let ctrlShiftUpper = try XCTUnwrap(combination(scalar: Unicode.Scalar("C").value, shift: true, control: true).normalized)
+        XCTAssertTrue(ctrlShiftUpper.control)
+        XCTAssertTrue(ctrlShiftUpper.shift)
+        XCTAssertEqual(ctrlShiftUpper.scalar, Unicode.Scalar("c").value)
+        XCTAssertEqual(ctrlShiftUpper.canonical, "Ctrl+Shift+C")
+
+        let ctrlUpperA = try XCTUnwrap(combination(scalar: Unicode.Scalar("A").value, control: true).normalized)
+        XCTAssertTrue(ctrlUpperA.control)
+        XCTAssertFalse(ctrlUpperA.shift)
+        XCTAssertEqual(ctrlUpperA.scalar, Unicode.Scalar("a").value)
+        XCTAssertEqual(ctrlUpperA.canonical, "Ctrl+A")
+
+        let insertKey = try XCTUnwrap(combination(key: 7, scalar: 0, shift: true).normalized)
+        XCTAssertEqual(insertKey.canonical, "Shift+Ins")
+
+        let ctrlSpace = try XCTUnwrap(combination(key: 1, scalar: 32, control: true).normalized)
+        XCTAssertEqual(ctrlSpace.canonical, "Ctrl+Space")
+
+        XCTAssertTrue(TerminalCustomShortcut.defaultPresets.allSatisfy { $0.normalized != nil })
+        XCTAssertTrue(TerminalCustomShortcut.defaultPresets.contains { $0.canonical == "Ctrl+A" })
+    }
+
+    func testStickyModifiersStateMachine() {
+        var sticky = StickyTerminalModifiers()
+        XCTAssertFalse(sticky.isActive)
+        XCTAssertEqual(sticky.modifierMask, 0)
+
+        // Single tap arms one-shot; consumeOneShot clears armed.
+        sticky.tapControl(at: 10.0)
+        XCTAssertEqual(sticky.control, .armed)
+        XCTAssertEqual(sticky.modifierMask, 4)
+        sticky.consumeOneShot()
+        XCTAssertEqual(sticky.control, .off)
+
+        // Pause + tap cancels armed.
+        sticky.tapAlt(at: 20.0)
+        XCTAssertEqual(sticky.alt, .armed)
+        sticky.tapAlt(at: 21.0)
+        XCTAssertEqual(sticky.alt, .off)
+
+        // Quick double-tap locks Ctrl while Alt is armed; consumeOneShot keeps Ctrl locked.
+        sticky.tapControl(at: 30.0)
+        sticky.tapControl(at: 30.2)
+        sticky.tapAlt(at: 30.3)
+        XCTAssertEqual(sticky.control, .locked)
+        XCTAssertEqual(sticky.alt, .armed)
+        XCTAssertEqual(sticky.modifierMask, 6)
+        sticky.consumeOneShot()
+        XCTAssertEqual(sticky.control, .locked)
+        XCTAssertEqual(sticky.alt, .off)
+        XCTAssertEqual(sticky.modifierMask, 4)
+
+        // Long-press locks/unlocks; clearAll resets everything.
+        sticky.longPressAlt()
+        XCTAssertEqual(sticky.alt, .locked)
+        sticky.clearAll()
+        XCTAssertFalse(sticky.isActive)
+    }
 }

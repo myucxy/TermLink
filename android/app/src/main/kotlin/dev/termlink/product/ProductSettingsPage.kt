@@ -43,6 +43,8 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.History
@@ -1060,14 +1062,6 @@ private fun TerminalShortcutSettings(
 ) {
     val value = preferences.normalized
     var managerOpen by rememberSaveable { mutableStateOf(false) }
-    var shortcutEditorOpen by rememberSaveable { mutableStateOf(false) }
-    var editingShortcutId by rememberSaveable { mutableStateOf<String?>(null) }
-    var editorRowName by rememberSaveable { mutableStateOf(TerminalShortcutDockRow.TOP.name) }
-
-    fun closeEditor() {
-        shortcutEditorOpen = false
-        editingShortcutId = null
-    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1111,21 +1105,79 @@ private fun TerminalShortcutSettings(
             }
         }
     }
-    if (managerOpen && !shortcutEditorOpen) {
+    TerminalShortcutManagerHost(
+        open = managerOpen,
+        preferences = value,
+        onPreferencesChanged = onPreferencesChanged,
+        onDismiss = { managerOpen = false },
+    )
+}
+
+@Composable
+internal fun TerminalShortcutManagerHost(
+    open: Boolean,
+    preferences: TerminalShortcutPreferences,
+    onPreferencesChanged: (TerminalShortcutPreferences) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (!open) return
+    val value = preferences.normalized
+    var shortcutEditorOpen by rememberSaveable { mutableStateOf(false) }
+    var editingShortcutId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editorRowName by rememberSaveable { mutableStateOf(TerminalShortcutDockRow.TOP.name) }
+    var deletedUndoSnapshot by remember { mutableStateOf<Pair<String, TerminalShortcutPreferences>?>(null) }
+
+    fun closeEditor() {
+        shortcutEditorOpen = false
+        editingShortcutId = null
+    }
+
+    fun preferredNewRow(): TerminalShortcutDockRow {
+        val rows = orderedTerminalCustomShortcutRows(value)
+        return if (rows[TERMINAL_SHORTCUT_TOP_ROW].size <= rows[TERMINAL_SHORTCUT_BOTTOM_ROW].size) {
+            TerminalShortcutDockRow.TOP
+        } else {
+            TerminalShortcutDockRow.BOTTOM
+        }
+    }
+
+    if (!shortcutEditorOpen) {
         TerminalShortcutManagerDialog(
             preferences = value,
-            onDismiss = { managerOpen = false },
+            deletedUndoLabel = deletedUndoSnapshot?.first,
+            onUndoDelete = {
+                deletedUndoSnapshot?.let { (_, previous) ->
+                    onPreferencesChanged(previous.normalized)
+                }
+                deletedUndoSnapshot = null
+            },
+            onDismiss = {
+                deletedUndoSnapshot = null
+                onDismiss()
+            },
             onLayoutChanged = { layout ->
                 onPreferencesChanged(value.copy(dockLayout = layout).normalized)
             },
+            onAddPreset = { preset ->
+                if (value.customShortcuts.size >= MAX_CUSTOM_TERMINAL_SHORTCUTS) return@TerminalShortcutManagerDialog
+                val shortcut = TerminalCustomShortcut(
+                    id = "${preset.idPrefix}-${java.util.UUID.randomUUID().toString().take(8)}",
+                    label = preset.label,
+                    value = preset.combination,
+                    type = TerminalCustomShortcutType.KEY_COMBINATION,
+                ).normalizedOrNull ?: return@TerminalShortcutManagerDialog
+                deletedUndoSnapshot = null
+                onPreferencesChanged(
+                    placeTerminalCustomShortcut(
+                        value.copy(customShortcuts = value.customShortcuts + shortcut),
+                        shortcut.id,
+                        preferredNewRow(),
+                    ),
+                )
+            },
             onAdd = {
                 editingShortcutId = null
-                val rows = orderedTerminalCustomShortcutRows(value)
-                editorRowName = if (rows[TERMINAL_SHORTCUT_TOP_ROW].size <= rows[TERMINAL_SHORTCUT_BOTTOM_ROW].size) {
-                    TerminalShortcutDockRow.TOP.name
-                } else {
-                    TerminalShortcutDockRow.BOTTOM.name
-                }
+                editorRowName = preferredNewRow().name
                 shortcutEditorOpen = true
             },
             onEdit = { shortcut, row ->
@@ -1140,15 +1192,24 @@ private fun TerminalShortcutSettings(
                 onPreferencesChanged(placeTerminalCustomShortcut(value, shortcut.id, row))
             },
         )
-    }
-    if (shortcutEditorOpen) {
+    } else {
         val editingShortcut = editingShortcutId?.let { id ->
             value.customShortcuts.firstOrNull { it.id == id }
+        }
+        val existingCombinationKeys = remember(value.customShortcuts, editingShortcut?.id) {
+            buildSet {
+                terminalCombinationLookupKey("Ctrl+c")?.let(::add)
+                value.customShortcuts
+                    .filter { it.id != editingShortcut?.id && it.type == TerminalCustomShortcutType.KEY_COMBINATION }
+                    .mapNotNull { terminalCombinationLookupKey(it.keyCombination) }
+                    .forEach(::add)
+            }
         }
         TerminalShortcutEditorDialog(
             initialShortcut = editingShortcut,
             initialRow = TerminalShortcutDockRow.valueOf(editorRowName),
             showDockRow = value.dockLayout == TerminalShortcutDockLayout.TWO_ROWS,
+            existingCombinationKeys = existingCombinationKeys,
             onDismiss = ::closeEditor,
             onConfirm = { label, type, shortcutValue, row ->
                 val shortcut = TerminalCustomShortcut(
@@ -1165,6 +1226,7 @@ private fun TerminalShortcutSettings(
                             if (current.id == editingShortcut.id) shortcut else current
                         }
                     }
+                    deletedUndoSnapshot = null
                     onPreferencesChanged(
                         placeTerminalCustomShortcut(
                             value.copy(customShortcuts = nextShortcuts),
@@ -1177,6 +1239,7 @@ private fun TerminalShortcutSettings(
             },
             onDelete = editingShortcut?.let { shortcut ->
                 {
+                    deletedUndoSnapshot = shortcut.displayLabel to value
                     onPreferencesChanged(
                         value.copy(customShortcuts = value.customShortcuts.filterNot { it.id == shortcut.id }),
                     )
@@ -1190,8 +1253,11 @@ private fun TerminalShortcutSettings(
 @Composable
 private fun TerminalShortcutManagerDialog(
     preferences: TerminalShortcutPreferences,
+    deletedUndoLabel: String?,
+    onUndoDelete: () -> Unit,
     onDismiss: () -> Unit,
     onLayoutChanged: (TerminalShortcutDockLayout) -> Unit,
+    onAddPreset: (TerminalShortcutPreset) -> Unit,
     onAdd: () -> Unit,
     onEdit: (TerminalCustomShortcut, TerminalShortcutDockRow) -> Unit,
     onMove: (TerminalCustomShortcut, Int) -> Unit,
@@ -1216,6 +1282,13 @@ private fun TerminalShortcutManagerDialog(
         } else {
             TerminalShortcutDockRow.entries.map { row -> row to customRows[row.index] }
         }
+    val existingLookupKeys = remember(value.customShortcuts) {
+        value.customShortcuts
+            .filter { it.type == TerminalCustomShortcutType.KEY_COMBINATION }
+            .mapNotNull { terminalCombinationLookupKey(it.keyCombination) }
+            .toSet()
+    }
+    val presets = remember { defaultTerminalShortcutPresets() }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.shortcut_manage_title)) },
@@ -1224,6 +1297,42 @@ private fun TerminalShortcutManagerDialog(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (deletedUndoLabel != null) {
+                    item(key = "deleted-undo-banner") {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = ProductShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    stringResource(R.string.shortcut_deleted_notice, deletedUndoLabel),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = onUndoDelete) {
+                                    Text(stringResource(R.string.shortcut_undo_delete))
+                                }
+                            }
+                        }
+                    }
+                }
+                val showPresetsFirst = value.customShortcuts.isEmpty()
+                if (showPresetsFirst) {
+                    item(key = "quick-presets") {
+                        TerminalShortcutPresetsStrip(
+                            presets = presets,
+                            existingLookupKeys = existingLookupKeys,
+                            canAddMore = value.customShortcuts.size < MAX_CUSTOM_TERMINAL_SHORTCUTS,
+                            onAddPreset = onAddPreset,
+                        )
+                    }
+                }
                 item(key = "dock-layout-selector") {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
@@ -1271,7 +1380,9 @@ private fun TerminalShortcutManagerDialog(
                         TerminalShortcutDockLayoutPreview(
                             preferences = value,
                             selectedShortcutId = selectedShortcutId,
-                            onShortcutLongPressed = { shortcut -> selectedShortcutId = shortcut.id },
+                            onShortcutSelected = { shortcut ->
+                                selectedShortcutId = if (selectedShortcutId == shortcut.id) null else shortcut.id
+                            },
                         )
                         if (selectedShortcut != null) {
                             TerminalShortcutPreviewControls(
@@ -1290,6 +1401,16 @@ private fun TerminalShortcutManagerDialog(
                                 },
                             )
                         }
+                    }
+                }
+                if (!showPresetsFirst) {
+                    item(key = "quick-presets") {
+                        TerminalShortcutPresetsStrip(
+                            presets = presets,
+                            existingLookupKeys = existingLookupKeys,
+                            canAddMore = value.customShortcuts.size < MAX_CUSTOM_TERMINAL_SHORTCUTS,
+                            onAddPreset = onAddPreset,
+                        )
                     }
                 }
                 item {
@@ -1478,7 +1599,7 @@ private fun TerminalShortcutManagerRow(
 private fun TerminalShortcutDockLayoutPreview(
     preferences: TerminalShortcutPreferences,
     selectedShortcutId: String?,
-    onShortcutLongPressed: (TerminalCustomShortcut) -> Unit,
+    onShortcutSelected: (TerminalCustomShortcut) -> Unit,
 ) {
     val value = preferences.normalized
     val displayRows = if (value.dockLayout == TerminalShortcutDockLayout.ONE_ROW) {
@@ -1539,7 +1660,7 @@ private fun TerminalShortcutDockLayoutPreview(
                             TerminalShortcutPreviewButton(
                                 label = shortcut.displayLabel,
                                 selected = shortcut.id == selectedShortcutId,
-                                onLongClick = { onShortcutLongPressed(shortcut) },
+                                onSelect = { onShortcutSelected(shortcut) },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -1555,20 +1676,20 @@ private fun TerminalShortcutPreviewButton(
     label: String,
     modifier: Modifier = Modifier,
     selected: Boolean = false,
-    onLongClick: (() -> Unit)? = null,
+    onSelect: (() -> Unit)? = null,
 ) {
     Surface(
         modifier = modifier
             .height(TerminalDockButtonSize)
             .widthIn(min = TerminalDockButtonSize, max = 120.dp)
             .then(
-                if (onLongClick == null) {
+                if (onSelect == null) {
                     Modifier
                 } else {
                     Modifier.combinedClickable(
-                        onClick = {},
+                        onClick = onSelect,
                         onLongClickLabel = stringResource(R.string.shortcut_long_press_reorder),
-                        onLongClick = onLongClick,
+                        onLongClick = onSelect,
                     )
                 },
             ),
@@ -1655,11 +1776,69 @@ private fun TerminalShortcutPreviewControls(
     }
 }
 
+private enum class TerminalBuilderKeyCategory {
+    LETTERS,
+    NUMBERS_SYMBOLS,
+    NAV_EDIT,
+    FUNCTION,
+}
+
+private data class TerminalKeyPickerOption(
+    val key: String,
+    val label: String = key,
+)
+
+private val terminalLetterKeyOptions = ('A'..'Z').map { letter ->
+    TerminalKeyPickerOption(letter.toString(), letter.toString())
+}
+
+private val terminalNumberAndSymbolKeyOptions = (
+    ('0'..'9').map { it.toString() } +
+        listOf("-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "`", "+", "Space")
+    ).map { value -> TerminalKeyPickerOption(value, if (value == "Space") "Space" else value) }
+
+private val terminalNavAndEditKeyOptions = listOf(
+    TerminalKeyPickerOption("Esc"),
+    TerminalKeyPickerOption("Tab"),
+    TerminalKeyPickerOption("Enter"),
+    TerminalKeyPickerOption("Backspace", "⌫"),
+    TerminalKeyPickerOption("Delete", "Del"),
+    TerminalKeyPickerOption("Insert", "Ins"),
+    TerminalKeyPickerOption("Home"),
+    TerminalKeyPickerOption("End"),
+    TerminalKeyPickerOption("PageUp", "PgUp"),
+    TerminalKeyPickerOption("PageDown", "PgDn"),
+    TerminalKeyPickerOption("Left", "←"),
+    TerminalKeyPickerOption("Up", "↑"),
+    TerminalKeyPickerOption("Down", "↓"),
+    TerminalKeyPickerOption("Right", "→"),
+)
+
+private val terminalFunctionKeyOptions = (1..12).map { number -> TerminalKeyPickerOption("F$number") }
+
+private fun initialBuilderCategoryFor(combination: TerminalKeyCombination?): TerminalBuilderKeyCategory {
+    val key = combination?.key ?: return TerminalBuilderKeyCategory.LETTERS
+    return when {
+        key.length == 1 && key[0].isLetter() -> TerminalBuilderKeyCategory.LETTERS
+        terminalFunctionKeyOptions.any { it.key == key } -> TerminalBuilderKeyCategory.FUNCTION
+        terminalNavAndEditKeyOptions.any { it.key == key } -> TerminalBuilderKeyCategory.NAV_EDIT
+        else -> TerminalBuilderKeyCategory.NUMBERS_SYMBOLS
+    }
+}
+
+private fun buildPickedCombinationKey(rawKey: String, control: Boolean, alt: Boolean, shift: Boolean): String {
+    if (rawKey.length == 1 && rawKey[0] in 'A'..'Z') {
+        return if (control || alt) rawKey else rawKey.lowercase(Locale.ROOT)
+    }
+    return rawKey
+}
+
 @Composable
 private fun TerminalShortcutEditorDialog(
     initialShortcut: TerminalCustomShortcut? = null,
     initialRow: TerminalShortcutDockRow,
     showDockRow: Boolean,
+    existingCombinationKeys: Set<String> = emptySet(),
     onDismiss: () -> Unit,
     onConfirm: (String, TerminalCustomShortcutType, String, TerminalShortcutDockRow) -> Unit,
     onDelete: (() -> Unit)? = null,
@@ -1675,31 +1854,55 @@ private fun TerminalShortcutEditorDialog(
         mutableStateOf(initialShortcut?.quickInput.orEmpty())
     }
     var dockRowName by rememberSaveable(initialShortcut?.id) { mutableStateOf(initialRow.name) }
-    var specialKeyPickerOpen by rememberSaveable(initialShortcut?.id) { mutableStateOf(false) }
+    val initialParsed = remember(initialShortcut?.id) {
+        TerminalKeyCombination.parse(initialShortcut?.keyCombination.orEmpty())
+    }
+    var control by rememberSaveable(initialShortcut?.id) {
+        mutableStateOf(initialParsed?.control ?: (initialShortcut == null))
+    }
+    var alt by rememberSaveable(initialShortcut?.id) { mutableStateOf(initialParsed?.alt == true) }
+    var shift by rememberSaveable(initialShortcut?.id) { mutableStateOf(initialParsed?.shift == true) }
+    var selectedCategoryName by rememberSaveable(initialShortcut?.id) {
+        mutableStateOf(initialBuilderCategoryFor(initialParsed).name)
+    }
+
     val shortcutType = TerminalCustomShortcutType.valueOf(shortcutTypeName)
     val dockRow = TerminalShortcutDockRow.valueOf(dockRowName)
+    val selectedCategory = TerminalBuilderKeyCategory.valueOf(selectedCategoryName)
     val parsed = TerminalKeyCombination.parse(keyCombination)
     val valid = when (shortcutType) {
         TerminalCustomShortcutType.KEY_COMBINATION -> parsed != null
         TerminalCustomShortcutType.QUICK_INPUT -> quickInput.isNotBlank()
     }
-    val focusRequester = remember { FocusRequester() }
+    val duplicateCombination = parsed?.let { combination ->
+        terminalCombinationLookupKey(combination.canonical)?.takeIf { it in existingCombinationKeys }
+    }
+    val quickInputFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
     LaunchedEffect(shortcutType) {
-        focusRequester.requestFocus()
-        keyboardController?.show()
+        if (shortcutType == TerminalCustomShortcutType.QUICK_INPUT) {
+            quickInputFocusRequester.requestFocus()
+            keyboardController?.show()
+        } else {
+            keyboardController?.hide()
+        }
     }
-    if (specialKeyPickerOpen) {
-        TerminalSpecialKeyPickerDialog(
-            initialCombination = parsed,
-            onDismiss = { specialKeyPickerOpen = false },
-            onConfirm = { combination ->
-                keyCombination = combination.canonical
-                specialKeyPickerOpen = false
-            },
-        )
-        return
+
+    fun applyBuilderSelection(nextControl: Boolean, nextAlt: Boolean, nextShift: Boolean, pickedKey: String?) {
+        control = nextControl
+        alt = nextAlt
+        shift = nextShift
+        if (pickedKey != null) {
+            val formattedKey = buildPickedCombinationKey(pickedKey, nextControl, nextAlt, nextShift)
+            keyCombination = TerminalKeyCombination(
+                key = formattedKey,
+                control = nextControl,
+                alt = nextAlt,
+                shift = nextShift,
+            ).canonical
+        }
     }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -1713,7 +1916,7 @@ private fun TerminalShortcutEditorDialog(
         text = {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 520.dp)
+                    .heightIn(max = 540.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1766,16 +1969,60 @@ private fun TerminalShortcutEditorDialog(
                 }
                 when (shortcutType) {
                     TerminalCustomShortcutType.KEY_COMBINATION -> {
+                        Text(
+                            stringResource(R.string.shortcut_special_modifiers),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(
+                                Triple("Ctrl", control) { next: Boolean ->
+                                    applyBuilderSelection(next, alt, shift, parsed?.key)
+                                },
+                                Triple("Alt", alt) { next: Boolean ->
+                                    applyBuilderSelection(control, next, shift, parsed?.key)
+                                },
+                                Triple("Shift", shift) { next: Boolean ->
+                                    applyBuilderSelection(control, alt, next, parsed?.key)
+                                },
+                            ).forEach { (modLabel, selected, onToggle) ->
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onToggle(!selected) },
+                                    label = { Text(modLabel) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                        val pendingModifierHint = buildList {
+                            if (control) add("Ctrl")
+                            if (alt) add("Alt")
+                            if (shift) add("Shift")
+                        }.takeIf { it.isNotEmpty() }?.joinToString("+")?.let { "$it + …" } ?: "Ctrl+A"
                         OutlinedTextField(
                             value = keyCombination,
-                            onValueChange = { keyCombination = it.take(64) },
+                            onValueChange = { next ->
+                                val bounded = next.take(64)
+                                keyCombination = bounded
+                                TerminalKeyCombination.parse(bounded)?.let { nextParsed ->
+                                    control = nextParsed.control
+                                    alt = nextParsed.alt
+                                    shift = nextParsed.shift
+                                }
+                            },
                             label = { Text(stringResource(R.string.shortcut_key_combination)) },
+                            placeholder = { Text(pendingModifierHint) },
                             supportingText = {
                                 Text(
-                                    if (keyCombination.isBlank() || parsed != null) {
-                                        stringResource(R.string.shortcut_key_combination_help)
-                                    } else {
-                                        stringResource(R.string.shortcut_key_combination_invalid)
+                                    when {
+                                        keyCombination.isNotBlank() && parsed == null ->
+                                            stringResource(R.string.shortcut_key_combination_invalid)
+                                        parsed != null && duplicateCombination != null ->
+                                            stringResource(R.string.shortcut_key_combination_duplicate, parsed.canonical)
+                                        else ->
+                                            stringResource(R.string.shortcut_key_combination_help)
                                     },
                                 )
                             },
@@ -1784,24 +2031,60 @@ private fun TerminalShortcutEditorDialog(
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .focusRequester(focusRequester)
                                 .onPreviewKeyEvent { event ->
                                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                    if (!shouldAutoCaptureTerminalKeyEvent(event.nativeKeyEvent)) {
+                                        return@onPreviewKeyEvent false
+                                    }
                                     val captured = terminalCombinationFromAndroidKeyEvent(event.nativeKeyEvent)
                                         ?: return@onPreviewKeyEvent false
-                                    keyCombination = captured.canonical
+                                    applyBuilderSelection(
+                                        nextControl = captured.control,
+                                        nextAlt = captured.alt,
+                                        nextShift = captured.shift,
+                                        pickedKey = captured.key.uppercase(Locale.ROOT)
+                                            .takeIf { captured.key.length == 1 && captured.key[0] in 'a'..'z' }
+                                            ?: captured.key,
+                                    )
                                     true
                                 },
                         )
-                        OutlinedButton(
-                            onClick = {
-                                keyboardController?.hide()
-                                specialKeyPickerOpen = true
-                            },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        Text(
+                            stringResource(R.string.shortcut_builder_key_category),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text(stringResource(R.string.shortcut_choose_special_key))
+                            listOf(
+                                TerminalBuilderKeyCategory.LETTERS to R.string.shortcut_category_letters,
+                                TerminalBuilderKeyCategory.NUMBERS_SYMBOLS to R.string.shortcut_category_numbers_symbols,
+                                TerminalBuilderKeyCategory.NAV_EDIT to R.string.shortcut_category_navigation_editing,
+                                TerminalBuilderKeyCategory.FUNCTION to R.string.shortcut_category_function,
+                            ).forEach { (category, labelRes) ->
+                                FilterChip(
+                                    selected = selectedCategory == category,
+                                    onClick = { selectedCategoryName = category.name },
+                                    label = { Text(stringResource(labelRes), maxLines = 1) },
+                                )
+                            }
                         }
+                        val (gridOptions, gridColumns) = when (selectedCategory) {
+                            TerminalBuilderKeyCategory.LETTERS -> terminalLetterKeyOptions to 6
+                            TerminalBuilderKeyCategory.NUMBERS_SYMBOLS -> terminalNumberAndSymbolKeyOptions to 5
+                            TerminalBuilderKeyCategory.NAV_EDIT -> terminalNavAndEditKeyOptions to 4
+                            TerminalBuilderKeyCategory.FUNCTION -> terminalFunctionKeyOptions to 4
+                        }
+                        TerminalCompactKeyGrid(
+                            options = gridOptions,
+                            columns = gridColumns,
+                            selectedKey = parsed?.key,
+                            onSelected = { pickedKey ->
+                                keyboardController?.hide()
+                                applyBuilderSelection(control, alt, shift, pickedKey)
+                            },
+                        )
                     }
                     TerminalCustomShortcutType.QUICK_INPUT -> OutlinedTextField(
                         value = quickInput,
@@ -1813,7 +2096,7 @@ private fun TerminalShortcutEditorDialog(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .focusRequester(focusRequester),
+                            .focusRequester(quickInputFocusRequester),
                     )
                 }
                 if (onDelete != null) {
@@ -1861,147 +2144,113 @@ private fun TerminalShortcutEditorDialog(
     )
 }
 
-private data class TerminalSpecialKeyOption(
-    val key: String,
-    val label: String = key,
-)
-
-private val terminalNavigationSpecialKeys = listOf(
-    TerminalSpecialKeyOption("Home"),
-    TerminalSpecialKeyOption("End"),
-    TerminalSpecialKeyOption("PageUp", "Page Up"),
-    TerminalSpecialKeyOption("PageDown", "Page Down"),
-    TerminalSpecialKeyOption("Left", "←"),
-    TerminalSpecialKeyOption("Up", "↑"),
-    TerminalSpecialKeyOption("Down", "↓"),
-    TerminalSpecialKeyOption("Right", "→"),
-)
-
-private val terminalEditingSpecialKeys = listOf(
-    TerminalSpecialKeyOption("Esc"),
-    TerminalSpecialKeyOption("Tab"),
-    TerminalSpecialKeyOption("Enter"),
-    TerminalSpecialKeyOption("Backspace"),
-    TerminalSpecialKeyOption("Delete"),
-    TerminalSpecialKeyOption("Insert"),
-    TerminalSpecialKeyOption("Space"),
-)
-
-private val terminalFunctionSpecialKeys = (1..12).map { number -> TerminalSpecialKeyOption("F$number") }
-private val allTerminalSpecialKeyNames = (
-    terminalNavigationSpecialKeys + terminalEditingSpecialKeys + terminalFunctionSpecialKeys
-).mapTo(linkedSetOf(), TerminalSpecialKeyOption::key)
-
 @Composable
-private fun TerminalSpecialKeyPickerDialog(
-    initialCombination: TerminalKeyCombination?,
-    onDismiss: () -> Unit,
-    onConfirm: (TerminalKeyCombination) -> Unit,
+private fun TerminalShortcutPresetsStrip(
+    presets: List<TerminalShortcutPreset>,
+    existingLookupKeys: Set<String>,
+    canAddMore: Boolean,
+    onAddPreset: (TerminalShortcutPreset) -> Unit,
 ) {
-    var control by rememberSaveable { mutableStateOf(initialCombination?.control == true) }
-    var alt by rememberSaveable { mutableStateOf(initialCombination?.alt == true) }
-    var shift by rememberSaveable { mutableStateOf(initialCombination?.shift == true) }
-    var selectedKey by rememberSaveable {
-        mutableStateOf(initialCombination?.key?.takeIf(allTerminalSpecialKeyNames::contains))
-    }
-    val selection = selectedKey?.let { key -> TerminalKeyCombination(key, control, alt, shift) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.shortcut_special_key_title)) },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(stringResource(R.string.shortcut_special_modifiers), style = MaterialTheme.typography.labelLarge)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf(
-                        Triple("Ctrl", control) { selected: Boolean -> control = selected },
-                        Triple("Alt", alt) { selected: Boolean -> alt = selected },
-                        Triple("Shift", shift) { selected: Boolean -> shift = selected },
-                    ).forEach { (label, selected, onSelected) ->
-                        FilterChip(
-                            selected = selected,
-                            onClick = { onSelected(!selected) },
-                            label = { Text(label) },
-                            modifier = Modifier.weight(1f),
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            stringResource(R.string.shortcut_presets_title),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            presets.forEach { preset ->
+                val lookup = terminalCombinationLookupKey(preset.combination)
+                val alreadyAdded = lookup != null && lookup in existingLookupKeys
+                FilterChip(
+                    selected = alreadyAdded,
+                    enabled = !alreadyAdded && canAddMore,
+                    onClick = { onAddPreset(preset) },
+                    leadingIcon = {
+                        Icon(
+                            if (alreadyAdded) Icons.Filled.Check else Icons.Filled.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
                         )
-                    }
-                }
-                TerminalSpecialKeySection(
-                    title = stringResource(R.string.shortcut_special_navigation),
-                    options = terminalNavigationSpecialKeys,
-                    columns = 2,
-                    selectedKey = selectedKey,
-                    onSelected = { selectedKey = it },
-                )
-                TerminalSpecialKeySection(
-                    title = stringResource(R.string.shortcut_special_editing),
-                    options = terminalEditingSpecialKeys,
-                    columns = 2,
-                    selectedKey = selectedKey,
-                    onSelected = { selectedKey = it },
-                )
-                TerminalSpecialKeySection(
-                    title = stringResource(R.string.shortcut_special_function),
-                    options = terminalFunctionSpecialKeys,
-                    columns = 4,
-                    selectedKey = selectedKey,
-                    onSelected = { selectedKey = it },
-                )
-                Text(
-                    stringResource(
-                        R.string.shortcut_special_current,
-                        selection?.canonical ?: stringResource(R.string.shortcut_special_none),
-                    ),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    },
+                    label = { Text(preset.label, maxLines = 1) },
                 )
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { selection?.let(onConfirm) },
-                enabled = selection != null,
-            ) {
-                Text(stringResource(R.string.shortcut_special_confirm))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-        },
-    )
+        }
+    }
 }
 
 @Composable
-private fun TerminalSpecialKeySection(
-    title: String,
-    options: List<TerminalSpecialKeyOption>,
+private fun TerminalCompactKeyGrid(
+    options: List<TerminalKeyPickerOption>,
     columns: Int,
     selectedKey: String?,
     onSelected: (String) -> Unit,
 ) {
-    Text(title, style = MaterialTheme.typography.labelLarge)
-    options.chunked(columns).forEach { rowOptions ->
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            rowOptions.forEach { option ->
-                FilterChip(
-                    selected = selectedKey == option.key,
-                    onClick = { onSelected(option.key) },
-                    label = {
-                        Text(option.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
+    val spaceLabel = stringResource(R.string.shortcut_key_space)
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        options.chunked(columns).forEach { rowOptions ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                rowOptions.forEach { option ->
+                    val isSelected = selectedKey != null && (
+                        selectedKey == option.key ||
+                            (option.key.length == 1 && selectedKey.length == 1 &&
+                                option.key.equals(selectedKey, ignoreCase = true))
+                        )
+                    val displayText = if (option.key == "Space") spaceLabel else option.label
+                    Surface(
+                        onClick = { onSelected(option.key) },
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                        ),
+                        modifier = Modifier.weight(1f).height(36.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                displayText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+                repeat(columns - rowOptions.size) { Spacer(Modifier.weight(1f)) }
             }
-            repeat(columns - rowOptions.size) { Spacer(Modifier.weight(1f)) }
         }
+    }
+}
+
+/**
+ * Only auto-capture hardware key chords or non-editing function/navigation keys inside the
+ * combination text field so normal typing (e.g. typing "Ctrl+A") and Backspace are never hijacked.
+ */
+internal fun shouldAutoCaptureTerminalKeyEvent(event: AndroidKeyEvent): Boolean {
+    if (event.action != AndroidKeyEvent.ACTION_DOWN || AndroidKeyEvent.isModifierKey(event.keyCode)) {
+        return false
+    }
+    if (event.isCtrlPressed || event.isAltPressed) return true
+    return when (event.keyCode) {
+        AndroidKeyEvent.KEYCODE_ESCAPE,
+        AndroidKeyEvent.KEYCODE_MOVE_HOME,
+        AndroidKeyEvent.KEYCODE_MOVE_END,
+        AndroidKeyEvent.KEYCODE_PAGE_UP,
+        AndroidKeyEvent.KEYCODE_PAGE_DOWN,
+        AndroidKeyEvent.KEYCODE_INSERT,
+        in AndroidKeyEvent.KEYCODE_F1..AndroidKeyEvent.KEYCODE_F12 -> true
+        else -> false
     }
 }
 

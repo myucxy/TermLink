@@ -10,7 +10,10 @@ import Combine
     var isSynchronized: Bool { attached && !closed && snapshotID == nil && frame != nil }
     @Published private(set) var status = "状态待确认"
     @Published private(set) var error: String?
-    @Published private(set) var canInput = false
+    @Published private(set) var canInput = false {
+        didSet { if !canInput { stickyModifiers.clearAll() } }
+    }
+    @Published var stickyModifiers = StickyTerminalModifiers()
     @Published private(set) var controlNotice: String?
     @Published private(set) var hostEnd: TerminalSessionEnd?
     var canTerminate: Bool { !ended && !closed }
@@ -205,30 +208,49 @@ import Combine
         }
     }
     func releaseControl() async throws{cancelAutomaticControl();guard let id=lease else{return};canInput=false;leaseUsable=false;lease=nil;renewal?.cancel();status="只读";_=try await api.request("/v1/sessions/\(session.id)/lease/\(id)",method:"DELETE",idempotency:UUID());activity?.record("lease-released","释放了「\(title)」的控制权")}
-    func text(_ text:String) async throws {
+    func text(_ text:String, applyStickyModifiers: Bool = true) async throws {
         guard !text.isEmpty,text.utf8.count<=TerminalInputSize.maximumSourceBytes else{throw ClientError.limitExceeded}
         var data=Data()
-        for scalar in text.unicodeScalars {
-            let key:UInt32=scalar.value==10 || scalar.value==13 ? 2:1
-            guard let encoded=try core?.encodeKey(key,scalar:key==1 ? scalar.value:0,modifiers:0,paste:nil) else{throw ClientError.readOnly};data.append(encoded)
+        let stickyMask = applyStickyModifiers ? stickyModifiers.modifierMask : 0
+        if stickyMask != 0, text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first {
+            if scalar.value == 10 || scalar.value == 13 {
+                guard let encoded = try core?.encodeKey(2, scalar: 0, modifiers: stickyMask, paste: nil) else { throw ClientError.readOnly }
+                data.append(encoded)
+            } else if scalar.value >= 32 && scalar.value <= 126 {
+                let base: UInt32 = (scalar.value >= 65 && scalar.value <= 90) ? scalar.value + 32 : scalar.value
+                guard let encoded = try core?.encodeKey(1, scalar: base, modifiers: stickyMask, paste: nil) else { throw ClientError.readOnly }
+                data.append(encoded)
+            } else {
+                guard let encoded = try core?.encodeKey(1, scalar: scalar.value, modifiers: 0, paste: nil) else { throw ClientError.readOnly }
+                data.append(encoded)
+            }
+        } else {
+            for scalar in text.unicodeScalars {
+                let key:UInt32=scalar.value==10 || scalar.value==13 ? 2:1
+                guard let encoded=try core?.encodeKey(key,scalar:key==1 ? scalar.value:0,modifiers:0,paste:nil) else{throw ClientError.readOnly};data.append(encoded)
+            }
         }
         try await input(data)
+        if stickyModifiers.isActive { stickyModifiers.consumeOneShot() }
     }
     func key(_ key:UInt32,modifiers:UInt32=0) async throws {
-        guard let data=try core?.encodeKey(key,scalar:0,modifiers:modifiers,paste:nil) else{throw ClientError.readOnly}
+        let effective = modifiers | stickyModifiers.modifierMask
+        guard let data=try core?.encodeKey(key,scalar:0,modifiers:effective,paste:nil) else{throw ClientError.readOnly}
         // RAW_BYTES preserves the core's negotiated input encoding, including application cursor modes.
         try await input(data)
+        if stickyModifiers.isActive { stickyModifiers.consumeOneShot() }
     }
     /// Custom dock shortcut: quick input goes through the text path, combinations through the
     /// core's key encoder with the stored canonical modifiers (mirrors Android dispatchTerminalCustomShortcut).
     func dispatch(_ shortcut:TerminalCustomShortcut) async throws {
-        if shortcut.kind == .quickInput { try await text(shortcut.text) }
+        if shortcut.kind == .quickInput { try await text(shortcut.text, applyStickyModifiers: false) }
         else {
             guard let data=try core?.encodeKey(shortcut.key,scalar:shortcut.key==1 ? shortcut.scalar:0,modifiers:shortcut.modifiers,paste:nil) else{throw ClientError.readOnly}
             try await input(data)
+            if stickyModifiers.isActive { stickyModifiers.consumeOneShot() }
         }
     }
-    func paste(_ data:Data) async throws{guard data.count<=TerminalInputSize.maximumSourceBytes,let encoded=try core?.encodeKey(0,scalar:0,modifiers:0,paste:data) else{throw ClientError.limitExceeded};try await input(encoded)}
+    func paste(_ data:Data) async throws{guard data.count<=TerminalInputSize.maximumSourceBytes,let encoded=try core?.encodeKey(0,scalar:0,modifiers:0,paste:data) else{throw ClientError.limitExceeded};try await input(encoded);if stickyModifiers.isActive { stickyModifiers.consumeOneShot() }}
     private func input(_ data:Data) async throws {
         guard canInput,!frozen,attached,let lease,Date()<leaseExpiry,relay.state == .connected else{throw ClientError.readOnly}
         try TerminalInputSize.validate(data, platform: pc.platform, extended: extendedInput)

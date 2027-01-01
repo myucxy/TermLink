@@ -2498,6 +2498,7 @@ private fun ProductContent(
             terminalInputResumeRegistry = terminalInputResumeRegistry,
             terminalPreferences = terminalPreferences,
             shortcutPreferences = shortcutPreferences,
+            onShortcutPreferencesChanged = onShortcutPreferencesChanged,
             modifier = modifier
                 .fillMaxSize(),
         )

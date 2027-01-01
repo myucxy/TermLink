@@ -3,6 +3,106 @@ import { createWorkspaceDevice, loadWorkspaceDevice, workspaceProof, workspaceRe
 import { createWorkspaceTabStore, WORKSPACE_OVERVIEW_TAB_ID } from "./workspace-tabs.mjs?v=1";
 import { createWorkspaceRelayMux } from "./workspace-relay-mux.mjs?v=1";
 
+export const quickKeyMap = {
+  "ctrl-c": "\x03",
+  "ctrl-d": "\x04",
+  "ctrl-a": "\x01",
+  "ctrl-e": "\x05",
+  "ctrl-l": "\x0c",
+  "ctrl-r": "\x12",
+  "shift-tab": "\x1b[Z",
+  esc: "\x1b",
+  tab: "\t",
+  up: "\x1b[A",
+  down: "\x1b[B",
+  left: "\x1b[D",
+  right: "\x1b[C",
+};
+
+const functionKeyMap = {
+  F1: "\x1bOP",
+  F2: "\x1bOQ",
+  F3: "\x1bOR",
+  F4: "\x1bOS",
+  F5: "\x1b[15~",
+  F6: "\x1b[17~",
+  F7: "\x1b[18~",
+  F8: "\x1b[19~",
+  F9: "\x1b[20~",
+  F10: "\x1b[21~",
+  F11: "\x1b[23~",
+  F12: "\x1b[24~",
+};
+
+const arrowLetterMap = {
+  ArrowUp: "A",
+  ArrowDown: "B",
+  ArrowRight: "C",
+  ArrowLeft: "D",
+};
+
+export function encodeKeyEvent(event) {
+  if (event.metaKey) return null;
+  if (event.ctrlKey) {
+    const arrow = arrowLetterMap[event.key];
+    if (arrow) {
+      const mod = 5 + (event.shiftKey ? 1 : 0) + (event.altKey ? 2 : 0);
+      return `\x1b[1;${mod}${arrow}`;
+    }
+    const key = event.key.toLowerCase();
+    let ctrlChar = null;
+    if (key.length === 1 && key >= "a" && key <= "z") {
+      ctrlChar = String.fromCharCode(key.charCodeAt(0) - 96);
+    } else if (key === " " || key === "@" || key === "2") {
+      ctrlChar = "\x00";
+    } else if (key === "[" || key === "escape") {
+      ctrlChar = "\x1b";
+    } else if (key === "\\") {
+      ctrlChar = "\x1c";
+    } else if (key === "]") {
+      ctrlChar = "\x1d";
+    } else if (key === "^" || key === "6") {
+      ctrlChar = "\x1e";
+    } else if (key === "/" || key === "_") {
+      ctrlChar = "\x1f";
+    }
+    if (ctrlChar === null) return null;
+    return event.altKey ? `\x1b${ctrlChar}` : ctrlChar;
+  }
+  if (event.altKey) {
+    const arrow = arrowLetterMap[event.key];
+    if (arrow) {
+      const mod = 3 + (event.shiftKey ? 1 : 0);
+      return `\x1b[1;${mod}${arrow}`;
+    }
+    if (event.key === "Backspace") return "\x1b\x7f";
+    if (event.key === "Enter") return "\x1b\r";
+    if (event.key === "Tab") return "\x1b\t";
+    if (event.key.length === 1) return `\x1b${event.key}`;
+    return null;
+  }
+  if (event.key === "Tab" && event.shiftKey) return "\x1b[Z";
+  if (functionKeyMap[event.key]) return functionKeyMap[event.key];
+  switch (event.key) {
+    case "Enter": return "\r";
+    case "Backspace": return "\x7f";
+    case "Tab": return "\t";
+    case "Escape": return "\x1b";
+    case "ArrowUp": return "\x1b[A";
+    case "ArrowDown": return "\x1b[B";
+    case "ArrowRight": return "\x1b[C";
+    case "ArrowLeft": return "\x1b[D";
+    case "Home": return "\x1b[H";
+    case "End": return "\x1b[F";
+    case "Insert": return "\x1b[2~";
+    case "Delete": return "\x1b[3~";
+    case "PageUp": return "\x1b[5~";
+    case "PageDown": return "\x1b[6~";
+    default:
+      return event.key.length === 1 ? event.key : null;
+  }
+}
+
 const shell = document.querySelector(".workspace-shell");
 const drawer = document.querySelector("#workspace-drawer");
 const drawerToggle = document.querySelector("[data-workspace-drawer-toggle]");
@@ -301,49 +401,6 @@ if (form) {
     error: "无法查看终端，请关闭标签后重试。",
   };
 
-  const quickKeyMap = {
-    "ctrl-c": "\x03",
-    "ctrl-d": "\x04",
-    esc: "\x1b",
-    tab: "\t",
-    up: "\x1b[A",
-    down: "\x1b[B",
-    left: "\x1b[D",
-    right: "\x1b[C",
-  };
-
-  function encodeKeyEvent(event) {
-    if (event.metaKey) return null;
-    if (event.ctrlKey && !event.altKey) {
-      const key = event.key.toLowerCase();
-      if (key.length === 1 && key >= "a" && key <= "z") {
-        return String.fromCharCode(key.charCodeAt(0) - 96);
-      }
-      if (key === "[" || key === "escape") return "\x1b";
-      if (key === "\\") return "\x1c";
-      if (key === "]") return "\x1d";
-      return null;
-    }
-    if (event.altKey) return null;
-    switch (event.key) {
-      case "Enter": return "\r";
-      case "Backspace": return "\x7f";
-      case "Tab": return "\t";
-      case "Escape": return "\x1b";
-      case "ArrowUp": return "\x1b[A";
-      case "ArrowDown": return "\x1b[B";
-      case "ArrowRight": return "\x1b[C";
-      case "ArrowLeft": return "\x1b[D";
-      case "Home": return "\x1b[H";
-      case "End": return "\x1b[F";
-      case "Delete": return "\x1b[3~";
-      case "PageUp": return "\x1b[5~";
-      case "PageDown": return "\x1b[6~";
-      default:
-        return event.key.length === 1 ? event.key : null;
-    }
-  }
-
   function createTerminalTabPanel({ tabID, pcID, computerName, session, label }) {
     const panel = document.createElement("section");
     panel.id = `panel-${tabID}`;
@@ -411,7 +468,8 @@ if (form) {
     keysBar.setAttribute("aria-label", "终端交互控制");
     keysBar.hidden = true;
     for (const [key, text, aria] of [
-      ["ctrl-c", "Ctrl+C", ""], ["ctrl-d", "Ctrl+D", ""], ["esc", "Esc", ""], ["tab", "Tab", ""],
+      ["ctrl-c", "Ctrl+C", ""], ["ctrl-d", "Ctrl+D", ""], ["ctrl-a", "Ctrl+A", ""], ["ctrl-l", "Ctrl+L", ""],
+      ["ctrl-r", "Ctrl+R", ""], ["shift-tab", "Shift+Tab", ""], ["esc", "Esc", ""], ["tab", "Tab", ""],
       ["up", "↑", "方向上"], ["down", "↓", "方向下"], ["left", "←", "方向左"], ["right", "→", "方向右"],
     ]) {
       const btn = document.createElement("button");

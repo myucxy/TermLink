@@ -40,6 +40,7 @@ struct TerminalDetailView:View {
     @EnvironmentObject var shortcuts:TerminalShortcutStore
     @State private var confirmEnd = false
     @State private var showPaste = false
+    @State private var showShortcutManager = false
     @State private var paste = ""
     @State private var resizeBusy = false
     @State private var resizeFeedback: String?
@@ -149,37 +150,93 @@ struct TerminalDetailView:View {
             NavigationStack { RemoteFilesView(store:product.files,pc:pc,initialPath:directoryPath) }
         }
     }
+    .sheet(isPresented: $showShortcutManager) {
+        NavigationStack {
+            ShortcutManagerView()
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { showShortcutManager = false } } }
+        }
+    }
+    .onDisappear { controller.stickyModifiers.clearAll() }
     }
     private func resizeWindow(_ action:@escaping () async throws ->(columns:Int,rows:Int)){
         resizeBusy=true;resizeFeedback="正在等待电脑应用终端尺寸…"
         Task{do{let applied=try await action();resizeFeedback="电脑已应用 \(applied.columns) 列 × \(applied.rows) 行。"}catch{resizeFeedback=error.localizedDescription};resizeBusy=false}
     }
-    private enum DockItem { case keyboard,paste,key(String,UInt32),custom(TerminalCustomShortcut)
-        var id:String{switch self{case .keyboard:return"builtin:keyboard";case .paste:return"builtin:paste";case .key(let label,_):return"builtin:\(label)";case .custom(let s):return"custom:\(s.id)"}}}
+    private enum DockItem { case keyboard,paste,manageShortcuts,key(String,UInt32),custom(TerminalCustomShortcut)
+        var id:String{switch self{case .keyboard:return"builtin:keyboard";case .paste:return"builtin:paste";case .manageShortcuts:return"builtin:manage";case .key(let label,_):return"builtin:\(label)";case .custom(let s):return"custom:\(s.id)"}}}
     @ViewBuilder private var shortcutDock:some View{
         if shortcuts.twoRows{
             let rows=TerminalShortcutLayout.balancedRows(shortcuts.customs)
-            let top:[DockItem]=[.keyboard,.key("Esc",5),.key("⌫",3),.key("↑",12),.key("Del",6),.key("Ctrl+C",1)]+rows.top.map(DockItem.custom)
+            let top:[DockItem]=[.keyboard,.key("Esc",5),.key("⌫",3),.key("↑",12),.key("Del",6),.key("Ctrl+C",1)]+rows.top.map(DockItem.custom)+[.manageShortcuts]
             let bottom:[DockItem]=[.paste,.key("Tab",4),.key("←",14),.key("↓",13),.key("→",15),.key("Enter",2)]+rows.bottom.map(DockItem.custom)
-            VStack(spacing:3){dock(top);dock(bottom)}
+            HStack(spacing: 3) {
+                VStack(spacing: 3) {
+                    stickyKey("Ctrl", state: controller.stickyModifiers.control, onTap: { controller.stickyModifiers.tapControl() }, onLongPress: { controller.stickyModifiers.longPressControl() })
+                    stickyKey("Alt", state: controller.stickyModifiers.alt, onTap: { controller.stickyModifiers.tapAlt() }, onLongPress: { controller.stickyModifiers.longPressAlt() })
+                }
+                VStack(spacing:3){dock(top);dock(bottom)}
+            }
         }else{
-            let single:[DockItem]=[.keyboard,.key("Esc",5),.key("Tab",4),.key("Enter",2),.key("⌫",3),.key("Del",6),.key("←",14),.key("↑",12),.key("↓",13),.key("→",15),.key("Ctrl+C",1),.paste]+shortcuts.customs.map(DockItem.custom)
-            dock(single)
+            let single:[DockItem]=[.keyboard,.key("Esc",5),.key("Tab",4),.key("Enter",2),.key("⌫",3),.key("Del",6),.key("←",14),.key("↑",12),.key("↓",13),.key("→",15),.key("Ctrl+C",1),.paste]+shortcuts.customs.map(DockItem.custom)+[.manageShortcuts]
+            HStack(spacing: 3) {
+                stickyKey("Ctrl", state: controller.stickyModifiers.control, onTap: { controller.stickyModifiers.tapControl() }, onLongPress: { controller.stickyModifiers.longPressControl() })
+                stickyKey("Alt", state: controller.stickyModifiers.alt, onTap: { controller.stickyModifiers.tapAlt() }, onLongPress: { controller.stickyModifiers.longPressAlt() })
+                dock(single)
+            }
         }
     }
+    @ViewBuilder private func stickyKey(_ title: String, state: StickyModifierState, onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) -> some View {
+        let active = controller.canInput && state != .off
+        let locked = controller.canInput && state == .locked
+        let accessibilityState: String = {
+            switch state {
+            case .off: return "\(title) 粘滞键（未激活）"
+            case .armed: return "\(title) 粘滞键（单次生效）"
+            case .locked: return "\(title) 粘滞键（已锁定）"
+            }
+        }()
+        VStack(spacing: 1) {
+            Text(title)
+                .font(.system(size: 12, weight: active ? .bold : .regular, design: .monospaced))
+            if locked {
+                Capsule().fill(Color.white).frame(width: 14, height: 2)
+            }
+        }
+        .frame(width: 36, height: 30)
+        .foregroundStyle(locked ? Color.white : (active ? Color.accentColor : Color.secondary))
+        .background(
+            locked ? Color.accentColor : (active ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.04)),
+            in: RoundedRectangle(cornerRadius: 5)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 5)
+                .stroke(active ? Color.accentColor : Color.gray.opacity(0.5), lineWidth: active ? 1.5 : 1)
+        }
+        .opacity(controller.canInput ? 1 : 0.45)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityState)
+        .accessibilityAddTraits(.isButton)
+        .onTapGesture { if controller.canInput { onTap() } }
+        .onLongPressGesture(minimumDuration: 0.35) { if controller.canInput { onLongPress() } }
+    }
     private func dock(_ values:[DockItem])->some View{ScrollView(.horizontal){HStack(spacing:3){ForEach(values,id:\.id){item in
+        let isManage: Bool = { if case .manageShortcuts = item { return true }; return false }()
         Button{switch item{
             case .paste:showPaste=true
             case .keyboard:NotificationCenter.default.post(name:.terminalShowKeyboard,object:controller.session.id)
-            case .key("Ctrl+C",_):Task{do{try await controller.text("\u{3}")}catch{product.report(error)}}
+            case .manageShortcuts:showShortcutManager=true
+            case .key("Ctrl+C",_):
+                let ctrlC = TerminalCustomShortcut(id: "builtin-ctrl-c", label: "Ctrl+C", kind: .combination, text: "", key: 1, scalar: 99, shift: false, alt: false, control: true)
+                Task{do{try await controller.dispatch(ctrlC)}catch{product.report(error)}}
             case .key(_,let code):Task{do{try await controller.key(code)}catch{product.report(error)}}
             case .custom(let shortcut):Task{do{try await controller.dispatch(shortcut)}catch{product.report(error)}}
         }}label:{switch item{
             case .keyboard:Image(systemName:"keyboard").frame(width:24,height:30)
             case .paste:Text("粘贴").font(.system(size:13,design:.monospaced)).frame(minWidth:24,minHeight:30)
+            case .manageShortcuts:Image(systemName:"plus").frame(width:24,height:30).accessibilityLabel("管理快捷键")
             case .key(let label,_):Text(label).font(.system(size:13,design:.monospaced)).frame(minWidth:24,minHeight:30)
             case .custom(let shortcut):Text(shortcut.displayLabel).font(.system(size:13,design:.monospaced)).lineLimit(1).frame(minWidth:24,maxWidth:72,minHeight:30)
-        }}.padding(.horizontal,7).foregroundStyle(.secondary).background(Color.white.opacity(0.04),in:RoundedRectangle(cornerRadius:5)).overlay{RoundedRectangle(cornerRadius:5).stroke(.gray.opacity(0.5))}.disabled(!controller.canInput)
+        }}.padding(.horizontal,7).foregroundStyle(.secondary).background(Color.white.opacity(0.04),in:RoundedRectangle(cornerRadius:5)).overlay{RoundedRectangle(cornerRadius:5).stroke(.gray.opacity(0.5))}.disabled(!isManage && !controller.canInput)
     }}}.scrollIndicators(.hidden)}
 }
 private extension TerminalShellCommand {

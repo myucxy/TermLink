@@ -10,6 +10,8 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
@@ -92,10 +95,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -107,6 +114,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.termlink.model.PcSummary
@@ -123,6 +131,9 @@ import dev.termlink.terminal.nativecore.NativeTranscriptViewport
 import dev.termlink.terminal.nativecore.NativeFrozenHistoryViewport
 import dev.termlink.terminal.nativecore.NativeTerminalEngine
 import java.util.Locale
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -330,9 +341,20 @@ internal fun SessionsPage(
     terminalInputResumeRegistry: TerminalInputResumeRegistry,
     terminalPreferences: TerminalDisplayPreferences,
     shortcutPreferences: TerminalShortcutPreferences,
+    onShortcutPreferencesChanged: ((TerminalShortcutPreferences) -> Unit)? = null,
     modifier: Modifier,
 ) {
     val sessionOpenScope = rememberCoroutineScope()
+    var shortcutManagerOpen by remember { mutableStateOf(false) }
+    if (onShortcutPreferencesChanged != null) {
+        TerminalShortcutManagerHost(
+            open = shortcutManagerOpen,
+            preferences = shortcutPreferences,
+            onPreferencesChanged = onShortcutPreferencesChanged,
+            onDismiss = { shortcutManagerOpen = false },
+        )
+    }
+    val onManageShortcuts: (() -> Unit)? = onShortcutPreferencesChanged?.let { { shortcutManagerOpen = true } }
     val requestedSelectedId = selectedSessionId?.let { value ->
         runCatching { java.util.UUID.fromString(value) }.getOrNull()
     }
@@ -514,6 +536,7 @@ internal fun SessionsPage(
                         },
                         terminalPreferences = terminalPreferences,
                         shortcutPreferences = shortcutPreferences,
+                        onManageShortcuts = onManageShortcuts,
                         remoteState = selected.resolveDisplayedRemoteState(snapshot.sessionStates[selected.id]),
                         engine = selectedDisplayEngine,
                         modifier = Modifier
@@ -564,6 +587,7 @@ internal fun SessionsPage(
                     onResizeSessionWindow = onResizeSessionWindow,
                     terminalPreferences = terminalPreferences,
                     shortcutPreferences = shortcutPreferences,
+                    onManageShortcuts = onManageShortcuts,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -611,6 +635,7 @@ private fun MobileSessionContent(
     onResizeSessionWindow: suspend (java.util.UUID, TerminalViewportMetrics?) -> TerminalSize,
     terminalPreferences: TerminalDisplayPreferences,
     shortcutPreferences: TerminalShortcutPreferences,
+    onManageShortcuts: (() -> Unit)? = null,
     modifier: Modifier,
 ) {
     val session = sessions.firstOrNull { it.id == selectedId } ?: sessions.first()
@@ -680,6 +705,7 @@ private fun MobileSessionContent(
             engine = selectedEngine,
             terminalPreferences = terminalPreferences,
             shortcutPreferences = shortcutPreferences,
+            onManageShortcuts = onManageShortcuts,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
@@ -1059,6 +1085,7 @@ private fun SessionDetail(
     engine: TerminalViewportEngine?,
     terminalPreferences: TerminalDisplayPreferences,
     shortcutPreferences: TerminalShortcutPreferences,
+    onManageShortcuts: (() -> Unit)? = null,
     modifier: Modifier,
 ) {
     val context = LocalContext.current
@@ -1158,6 +1185,7 @@ private fun SessionDetail(
                     remoteState = remoteState,
                     terminalPreferences = terminalPreferences,
                     shortcutPreferences = shortcutPreferences,
+                    onManageShortcuts = onManageShortcuts,
                     onTerminalAction = { onTerminalAction(session.id, it) },
                     onTerminalCustomShortcut = { onTerminalCustomShortcut(session.id, it) },
                     onPasteRequested = { onPasteRequested(session.id) },
@@ -1543,6 +1571,12 @@ private fun TerminalActionBar(
     onCustomShortcut: (TerminalCustomShortcut) -> Unit,
     onPasteRequested: () -> Unit,
     shortcutPreferences: TerminalShortcutPreferences,
+    stickyModifiers: StickyTerminalModifiers,
+    onTapStickyControl: () -> Unit,
+    onLongPressStickyControl: () -> Unit,
+    onTapStickyAlt: () -> Unit,
+    onLongPressStickyAlt: () -> Unit,
+    onManageShortcuts: (() -> Unit)?,
     keyboardVisible: Boolean,
     keyboardEnabled: Boolean,
     onKeyboardToggle: () -> Unit,
@@ -1591,6 +1625,22 @@ private fun TerminalActionBar(
                         modifier = Modifier.size(17.dp),
                     )
                 }
+                TerminalStickyModifierKey(
+                    label = "Ctrl",
+                    state = stickyModifiers.control,
+                    enabled = enabled,
+                    onTap = onTapStickyControl,
+                    onLongPress = onLongPressStickyControl,
+                    modifier = Modifier.width(38.dp),
+                )
+                TerminalStickyModifierKey(
+                    label = "Alt",
+                    state = stickyModifiers.alt,
+                    enabled = enabled,
+                    onTap = onTapStickyAlt,
+                    onLongPress = onLongPressStickyAlt,
+                    modifier = Modifier.width(36.dp),
+                )
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -1612,6 +1662,9 @@ private fun TerminalActionBar(
                             enabled = enabled,
                             onActivate = onCustomShortcut,
                         )
+                    }
+                    if (onManageShortcuts != null) {
+                        TerminalManageShortcutsDockKey(onClick = onManageShortcuts)
                     }
                 }
             }
@@ -1651,6 +1704,27 @@ private fun TerminalActionBar(
                         modifier = Modifier.size(17.dp),
                     )
                 }
+            }
+            Column(
+                modifier = Modifier.width(38.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                TerminalStickyModifierKey(
+                    label = "Ctrl",
+                    state = stickyModifiers.control,
+                    enabled = enabled,
+                    onTap = onTapStickyControl,
+                    onLongPress = onLongPressStickyControl,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TerminalStickyModifierKey(
+                    label = "Alt",
+                    state = stickyModifiers.alt,
+                    enabled = enabled,
+                    onTap = onTapStickyAlt,
+                    onLongPress = onLongPressStickyAlt,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
             Row(
                 modifier = Modifier
@@ -1706,9 +1780,133 @@ private fun TerminalActionBar(
                         }
                     }
                 }
+                if (onManageShortcuts != null) {
+                    TerminalManageShortcutsDockKey(
+                        onClick = onManageShortcuts,
+                        height = TerminalDockButtonSize * 2 + 3.dp,
+                        modifier = Modifier.width(TerminalDockButtonSize),
+                    )
+                }
             }
         }
     }
+}
+
+@Composable
+private fun TerminalStickyModifierKey(
+    label: String,
+    state: StickyModifierState,
+    enabled: Boolean,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(5.dp)
+    val primary = MaterialTheme.colorScheme.primary
+    val onPrimary = MaterialTheme.colorScheme.onPrimary
+    val haptic = LocalHapticFeedback.current
+    val backgroundColor = when {
+        !enabled -> Color.White.copy(alpha = 0.025f)
+        state == StickyModifierState.LOCKED -> primary
+        state == StickyModifierState.ARMED -> primary.copy(alpha = 0.26f)
+        else -> Color.White.copy(alpha = 0.09f)
+    }
+    val borderColor = when {
+        !enabled -> Color.White.copy(alpha = 0.12f)
+        state != StickyModifierState.OFF -> primary
+        else -> Color.White.copy(alpha = 0.34f)
+    }
+    val textColor = when {
+        !enabled -> Color.White.copy(alpha = 0.38f)
+        state == StickyModifierState.LOCKED -> onPrimary
+        state == StickyModifierState.ARMED -> primary
+        else -> Color.White.copy(alpha = 0.92f)
+    }
+    val description = stringResource(
+        when (state) {
+            StickyModifierState.OFF -> R.string.shortcut_sticky_off
+            StickyModifierState.ARMED -> R.string.shortcut_sticky_armed
+            StickyModifierState.LOCKED -> R.string.shortcut_sticky_locked
+        },
+        label,
+    )
+    Box(
+        modifier = modifier
+            .height(TerminalDockButtonSize)
+            .clip(shape)
+            .background(backgroundColor)
+            .border(
+                width = if (enabled && state != StickyModifierState.OFF) 1.5.dp else 1.dp,
+                color = borderColor,
+                shape = shape,
+            )
+            .semantics { contentDescription = description }
+            .combinedClickable(
+                enabled = enabled,
+                onClick = onTap,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongPress()
+                },
+            )
+            .testTag(terminalCommandTestTag("sticky-${label.lowercase(Locale.ROOT)}")),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                label,
+                maxLines = 1,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (state != StickyModifierState.OFF) FontWeight.Bold else FontWeight.Normal,
+                color = textColor,
+            )
+            if (enabled && state == StickyModifierState.LOCKED) {
+                Box(
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .width(14.dp)
+                        .height(2.dp)
+                        .background(onPrimary, RoundedCornerShape(1.dp)),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TerminalManageShortcutsDockKey(
+    onClick: () -> Unit,
+    height: Dp = TerminalDockButtonSize,
+    modifier: Modifier = Modifier,
+) {
+    TerminalDockButton(
+        onClick = onClick,
+        enabled = true,
+        height = height,
+        modifier = modifier
+            .widthIn(min = TerminalDockButtonSize)
+            .testTag(terminalCommandTestTag("manage-shortcuts")),
+    ) { color ->
+        Icon(
+            Icons.Filled.Add,
+            contentDescription = stringResource(R.string.shortcut_manage_from_dock),
+            tint = color,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+private fun TerminalAction.isRepeatableDockAction(): Boolean = when (this) {
+    TerminalAction.ARROW_LEFT,
+    TerminalAction.ARROW_UP,
+    TerminalAction.ARROW_DOWN,
+    TerminalAction.ARROW_RIGHT,
+    TerminalAction.BACKSPACE,
+    TerminalAction.DELETE -> true
+    else -> false
 }
 
 @Composable
@@ -1764,6 +1962,8 @@ private fun TerminalTextKey(
     TerminalDockButton(
         onClick = { onAction(action) },
         enabled = enabled,
+        repeatable = action.isRepeatableDockAction(),
+        accentColor = if (action == TerminalAction.CTRL_C) ProductWarning else null,
         modifier = modifier
             .widthIn(min = TerminalDockButtonSize)
             .testTag(terminalCommandTestTag(action.name.lowercase(Locale.ROOT))),
@@ -1791,6 +1991,7 @@ private fun TerminalIconKey(
     TerminalDockButton(
         onClick = { onAction(action) },
         enabled = enabled,
+        repeatable = action.isRepeatableDockAction(),
         modifier = modifier
             .widthIn(min = TerminalDockButtonSize)
             .testTag(terminalCommandTestTag(action.name.lowercase(Locale.ROOT))),
@@ -1809,21 +2010,78 @@ private fun TerminalDockButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    repeatable: Boolean = false,
+    accentColor: Color? = null,
+    height: Dp = TerminalDockButtonSize,
     content: @Composable (Color) -> Unit,
 ) {
     val shape = RoundedCornerShape(5.dp)
-    val contentColor = Color.White.copy(alpha = if (enabled) 0.92f else 0.38f)
+    val baseTint = accentColor ?: Color.White
+    val contentColor = baseTint.copy(alpha = if (enabled) 0.92f else 0.38f)
+    val latestOnClick by rememberUpdatedState(onClick)
+    val haptic = LocalHapticFeedback.current
+    val interactionModifier = if (repeatable && enabled) {
+        Modifier
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                this.onClick {
+                    latestOnClick()
+                    true
+                }
+            }
+            .pointerInput(Unit) {
+                val touchSlop = viewConfiguration.touchSlop
+                coroutineScope {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downPosition = down.position
+                        var repeated = false
+                        var cancelled = false
+                        val repeatJob = launch {
+                            delay(360L)
+                            repeated = true
+                            while (isActive) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                latestOnClick()
+                                delay(65L)
+                            }
+                        }
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || change.changedToUpIgnoreConsumed()) {
+                                    if (change == null || change.isConsumed) cancelled = true
+                                    break
+                                }
+                                if (change.isConsumed || (change.position - downPosition).getDistance() > touchSlop) {
+                                    cancelled = true
+                                    break
+                                }
+                            }
+                        } finally {
+                            repeatJob.cancel()
+                        }
+                        if (!repeated && !cancelled) {
+                            latestOnClick()
+                        }
+                    }
+                }
+            }
+    } else {
+        Modifier.clickable(enabled = enabled, onClick = onClick)
+    }
     Box(
         modifier = modifier
-            .height(TerminalDockButtonSize)
+            .height(height)
             .clip(shape)
-            .background(Color.White.copy(alpha = if (enabled) 0.09f else 0.025f))
+            .background(baseTint.copy(alpha = if (enabled) 0.09f else 0.025f))
             .border(
                 width = 1.dp,
-                color = Color.White.copy(alpha = if (enabled) 0.34f else 0.12f),
+                color = baseTint.copy(alpha = if (enabled) 0.34f else 0.12f),
                 shape = shape,
             )
-            .clickable(enabled = enabled, onClick = onClick),
+            .then(interactionModifier),
         contentAlignment = Alignment.Center,
     ) {
         content(contentColor)
@@ -1994,6 +2252,7 @@ private fun TerminalSurface(
     onReleaseFrozenHistory: () -> Unit,
     terminalPreferences: TerminalDisplayPreferences,
     shortcutPreferences: TerminalShortcutPreferences,
+    onManageShortcuts: (() -> Unit)? = null,
     onTerminalAction: (TerminalAction) -> Unit,
     onTerminalCustomShortcut: (TerminalCustomShortcut) -> Unit,
     onPasteRequested: () -> Unit,
@@ -2017,6 +2276,7 @@ private fun TerminalSurface(
     var frozenLoadingGuard by remember(session.id) { mutableStateOf(false) }
     var frozenRendererFailed by remember(session.id) { mutableStateOf(false) }
     var frozenRendererRetryToken by remember(session.id) { mutableStateOf(false) }
+    var stickyModifiers by remember(session.id) { mutableStateOf(StickyTerminalModifiers()) }
     val overlayVisible = shouldShowTranscriptOverlay(overlayRequested, transcriptState)
 
     fun requestOlderRows() {
@@ -2454,12 +2714,58 @@ private fun TerminalSurface(
                 )
             }
         }
+        LaunchedEffect(session.id, canInput, activeEngine) {
+            if (!canInput || activeEngine == null) {
+                stickyModifiers = stickyModifiers.clearAll()
+            }
+        }
+        SideEffect {
+            activeEngine?.setStickyModifiers(
+                controlDown = canInput && stickyModifiers.isControlActive,
+                altDown = canInput && stickyModifiers.isAltActive,
+            )
+        }
+        DisposableEffect(session.id, activeEngine) {
+            activeEngine?.setOnStickyModifiersConsumedListener {
+                stickyModifiers = stickyModifiers.consumeOneShot()
+            }
+            onDispose {
+                activeEngine?.setStickyModifiers(controlDown = false, altDown = false)
+                activeEngine?.setOnStickyModifiersConsumedListener(null)
+                stickyModifiers = stickyModifiers.clearAll()
+            }
+        }
         TerminalActionBar(
             enabled = canInput,
-            onAction = onTerminalAction,
-            onCustomShortcut = onTerminalCustomShortcut,
-            onPasteRequested = onPasteRequested,
+            onAction = { action ->
+                onTerminalAction(action)
+                if (action == TerminalAction.CTRL_C) {
+                    stickyModifiers = stickyModifiers.consumeOneShot()
+                }
+            },
+            onCustomShortcut = { shortcut ->
+                onTerminalCustomShortcut(shortcut)
+                stickyModifiers = stickyModifiers.consumeOneShot()
+            },
+            onPasteRequested = {
+                stickyModifiers = stickyModifiers.consumeOneShot()
+                onPasteRequested()
+            },
             shortcutPreferences = shortcutPreferences,
+            stickyModifiers = stickyModifiers,
+            onTapStickyControl = {
+                stickyModifiers = stickyModifiers.tapControl(android.os.SystemClock.uptimeMillis())
+            },
+            onLongPressStickyControl = {
+                stickyModifiers = stickyModifiers.longPressControl()
+            },
+            onTapStickyAlt = {
+                stickyModifiers = stickyModifiers.tapAlt(android.os.SystemClock.uptimeMillis())
+            },
+            onLongPressStickyAlt = {
+                stickyModifiers = stickyModifiers.longPressAlt()
+            },
+            onManageShortcuts = onManageShortcuts,
             keyboardVisible = keyboardVisible,
             keyboardEnabled = canInput,
             onKeyboardToggle = {

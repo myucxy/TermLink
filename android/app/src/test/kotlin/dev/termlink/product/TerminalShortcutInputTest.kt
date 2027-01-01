@@ -8,7 +8,9 @@ import java.util.Locale
 import org.json.JSONArray
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -58,6 +60,98 @@ class TerminalShortcutInputTest {
                 KeyEvent(0L, 0L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_P, 0),
             ),
         )
+    }
+
+    @Test
+    fun textFieldAutoCaptureDoesNotHijackPlainTypingOrBackspace() {
+        assertFalse(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_C)))
+        assertFalse(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_A)))
+        assertFalse(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_DEL)))
+        assertFalse(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_SPACE)))
+        assertFalse(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_ENTER)))
+        assertFalse(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_PLUS)))
+        assertFalse(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_A, KeyEvent.META_SHIFT_ON)))
+
+        assertTrue(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON)))
+        assertTrue(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_B, KeyEvent.META_ALT_ON)))
+        assertTrue(
+            shouldAutoCaptureTerminalKeyEvent(
+                keyDown(KeyEvent.KEYCODE_C, KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON),
+            ),
+        )
+        assertTrue(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_F12)))
+        assertTrue(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_ESCAPE)))
+        assertTrue(shouldAutoCaptureTerminalKeyEvent(keyDown(KeyEvent.KEYCODE_MOVE_HOME)))
+    }
+
+    @Test
+    fun ctrlAndAltUppercaseLettersEncodeLowercaseBaseAndPreserveExplicitShift() {
+        val ctrlUpperA = resolveTerminalCombinationCodePoint(requireNotNull(TerminalKeyCombination.parse("Ctrl+A")))
+        val ctrlLowerA = resolveTerminalCombinationCodePoint(requireNotNull(TerminalKeyCombination.parse("Ctrl+a")))
+        assertEquals(
+            EncodedTerminalCodePoint('a'.code, controlDown = true, altDown = false, shiftDown = false, shiftedCodePoint = null),
+            ctrlUpperA,
+        )
+        assertEquals(ctrlLowerA, ctrlUpperA)
+
+        val ctrlShiftA = resolveTerminalCombinationCodePoint(requireNotNull(TerminalKeyCombination.parse("Ctrl+Shift+A")))
+        assertEquals(
+            EncodedTerminalCodePoint('a'.code, controlDown = true, altDown = false, shiftDown = true, shiftedCodePoint = 'A'.code),
+            ctrlShiftA,
+        )
+
+        val altUpperB = resolveTerminalCombinationCodePoint(requireNotNull(TerminalKeyCombination.parse("Alt+B")))
+        assertEquals(
+            EncodedTerminalCodePoint('b'.code, controlDown = false, altDown = true, shiftDown = false, shiftedCodePoint = null),
+            altUpperB,
+        )
+
+        val plainUpperA = resolveTerminalCombinationCodePoint(requireNotNull(TerminalKeyCombination.parse("A")))
+        assertEquals(
+            EncodedTerminalCodePoint('A'.code, controlDown = false, altDown = false, shiftDown = false, shiftedCodePoint = null),
+            plainUpperA,
+        )
+
+        assertEquals(terminalCombinationLookupKey("Ctrl+a"), terminalCombinationLookupKey("Ctrl+A"))
+        assertEquals("Ctrl+Shift+c", terminalCombinationLookupKey("Ctrl+Shift+C"))
+        assertTrue(defaultTerminalShortcutPresets().any { it.combination == "Ctrl+A" })
+        assertEquals(
+            defaultTerminalShortcutPresets().size,
+            defaultTerminalShortcutPresets().mapNotNull { terminalCombinationLookupKey(it.combination) }.toSet().size,
+        )
+    }
+
+    @Test
+    fun stickyModifiersSupportOneShotDoubleTapLockLongPressAndSafeReset() {
+        var state = StickyTerminalModifiers()
+        assertFalse(state.hasAnyActive)
+
+        // Single tap arms one-shot; consuming resets to OFF.
+        state = state.tapControl(1_000L)
+        assertEquals(StickyModifierState.ARMED, state.control)
+        assertTrue(state.isControlActive)
+        state = state.consumeOneShot()
+        assertEquals(StickyModifierState.OFF, state.control)
+
+        // Pause + tap cancels an armed modifier instead of locking.
+        state = state.tapAlt(2_000L)
+        assertEquals(StickyModifierState.ARMED, state.alt)
+        state = state.tapAlt(2_000L + STICKY_MODIFIER_DOUBLE_TAP_WINDOW_MS + 100L)
+        assertEquals(StickyModifierState.OFF, state.alt)
+
+        // Quick double-tap locks; consuming preserves LOCKED while clearing co-active ARMED.
+        state = state.tapControl(3_000L).tapControl(3_200L).tapAlt(3_300L)
+        assertEquals(StickyModifierState.LOCKED, state.control)
+        assertEquals(StickyModifierState.ARMED, state.alt)
+        state = state.consumeOneShot()
+        assertEquals(StickyModifierState.LOCKED, state.control)
+        assertEquals(StickyModifierState.OFF, state.alt)
+
+        // Long-press toggles lock; clearAll resets everything.
+        state = state.longPressAlt()
+        assertEquals(StickyModifierState.LOCKED, state.alt)
+        state = state.clearAll()
+        assertFalse(state.hasAnyActive)
     }
 
     @Test

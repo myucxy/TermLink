@@ -3639,19 +3639,14 @@ internal class ProductionProductRepository(
         val live = liveSessions[sessionId] ?: error("Open the session before sending input")
         val parsed = TerminalKeyCombination.parse(combination)
             ?: throw IllegalArgumentException("Unsupported terminal key combination")
-        val printable = when (parsed.key) {
-            "Space" -> ' '.code
-            else -> parsed.printableCodePoint
-        }
-        val accepted = if (printable != null) {
-            val base = if (parsed.shift) Character.toLowerCase(printable) else printable
-            val shifted = if (parsed.shift) terminalShiftedCodePoint(base) else null
+        val encodedCodePoint = resolveTerminalCombinationCodePoint(parsed)
+        val accepted = if (encodedCodePoint != null) {
             live.engine.submitCodePoint(
-                base,
-                controlDown = parsed.control,
-                altDown = parsed.alt,
-                shiftDown = parsed.shift,
-                shiftedCodePoint = shifted,
+                encodedCodePoint.baseCodePoint,
+                controlDown = encodedCodePoint.controlDown,
+                altDown = encodedCodePoint.altDown,
+                shiftDown = encodedCodePoint.shiftDown,
+                shiftedCodePoint = encodedCodePoint.shiftedCodePoint,
             )
         } else {
             val keyCode = when (parsed.key) {

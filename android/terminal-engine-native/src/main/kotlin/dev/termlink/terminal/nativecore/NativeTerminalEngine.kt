@@ -138,6 +138,9 @@ class NativeTerminalEngine(
     }
     private var viewReference: WeakReference<NativeTerminalView>? = null
     private var acceptedInputListener: (() -> Unit)? = null
+    private var stickyControlDown: Boolean = false
+    private var stickyAltDown: Boolean = false
+    private var stickyModifiersConsumedListener: (() -> Unit)? = null
     private var listenerGeneration = 0L
 
     init {
@@ -452,6 +455,31 @@ class NativeTerminalEngine(
         }
     }
 
+    override fun setStickyModifiers(controlDown: Boolean, altDown: Boolean) {
+        synchronized(lock) {
+            if (disposed || failedClosed) return
+            stickyControlDown = controlDown
+            stickyAltDown = altDown
+        }
+    }
+
+    override fun setOnStickyModifiersConsumedListener(listener: (() -> Unit)?) {
+        synchronized(lock) {
+            if (disposed || failedClosed) return
+            stickyModifiersConsumedListener = listener
+        }
+    }
+
+    private fun notifyStickyModifiersConsumedIfNeeded(consumed: Boolean) {
+        if (!consumed) return
+        val listener = synchronized(lock) { stickyModifiersConsumedListener } ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener.invoke()
+        } else {
+            mainHandler.post { listener.invoke() }
+        }
+    }
+
     override fun resumeViewportAfterLocalInput() {
         val cursorVisible = synchronized(lock) {
             checkActive()
@@ -494,36 +522,67 @@ class NativeTerminalEngine(
     override fun submitText(text: String): Boolean {
         if (text.isEmpty()) return canAcceptInput()
         val payloads = ArrayList<ByteArray>()
+        var usedSticky = false
         synchronized(lock) {
             if (!canAcceptInputLocked()) return false
-            val iterator = text.codePoints().iterator()
-            while (iterator.hasNext()) {
-                val codePoint = iterator.nextInt()
+            val stickyCtrl = stickyControlDown
+            val stickyAlt = stickyAltDown
+            val stickyActive = stickyCtrl || stickyAlt
+            if (stickyActive && text.codePointCount(0, text.length) == 1) {
+                val codePoint = text.codePointAt(0)
                 if (codePoint in 0x80..0x9f) {
                     mutableInputDiagnostic.value = TerminalInputDiagnostic.androidC1Blocked(codePoint)
                     return false
                 }
+                val stickyModifiers = TerminalInputModifiers(control = stickyCtrl, alt = stickyAlt)
                 val payload = encodeInputOrNull {
                     when (codePoint) {
-                        '\n'.code, '\r'.code -> terminal.encodeKey(TerminalKey.ENTER)
-                        '\t'.code -> terminal.encodeKey(TerminalKey.TAB)
-                        '\b'.code, 0x7f -> terminal.encodeKey(TerminalKey.BACKSPACE)
-                        0x1b -> terminal.encodeKey(TerminalKey.ESCAPE)
-                        in 0x00..0x1a -> terminal.encodeCharacter(
-                            codePoint = if (codePoint == 0) '@'.code else 'a'.code + codePoint - 1,
-                            modifiers = TerminalInputModifiers(control = true),
-                        )
-                        in 0x1c..0x1f -> terminal.encodeCharacter(
-                            codePoint = "\\]^_"[codePoint - 0x1c].code,
-                            modifiers = TerminalInputModifiers(control = true),
-                        )
-                        else -> terminal.encodeCommittedText(String(Character.toChars(codePoint)))
+                        '\n'.code, '\r'.code -> terminal.encodeKey(TerminalKey.ENTER, stickyModifiers)
+                        '\t'.code -> terminal.encodeKey(TerminalKey.TAB, stickyModifiers)
+                        '\b'.code, 0x7f -> terminal.encodeKey(TerminalKey.BACKSPACE, stickyModifiers)
+                        0x1b -> terminal.encodeKey(TerminalKey.ESCAPE, stickyModifiers)
+                        in 0x20..0x7e -> {
+                            val base = if (codePoint in 'A'.code..'Z'.code) Character.toLowerCase(codePoint) else codePoint
+                            terminal.encodeCharacter(codePoint = base, modifiers = stickyModifiers)
+                        }
+                        else -> terminal.encodeCommittedText(text)
                     }
                 } ?: return false
                 payloads += payload
+                usedSticky = true
+            } else {
+                val iterator = text.codePoints().iterator()
+                while (iterator.hasNext()) {
+                    val codePoint = iterator.nextInt()
+                    if (codePoint in 0x80..0x9f) {
+                        mutableInputDiagnostic.value = TerminalInputDiagnostic.androidC1Blocked(codePoint)
+                        return false
+                    }
+                    val payload = encodeInputOrNull {
+                        when (codePoint) {
+                            '\n'.code, '\r'.code -> terminal.encodeKey(TerminalKey.ENTER)
+                            '\t'.code -> terminal.encodeKey(TerminalKey.TAB)
+                            '\b'.code, 0x7f -> terminal.encodeKey(TerminalKey.BACKSPACE)
+                            0x1b -> terminal.encodeKey(TerminalKey.ESCAPE)
+                            in 0x00..0x1a -> terminal.encodeCharacter(
+                                codePoint = if (codePoint == 0) '@'.code else 'a'.code + codePoint - 1,
+                                modifiers = TerminalInputModifiers(control = true),
+                            )
+                            in 0x1c..0x1f -> terminal.encodeCharacter(
+                                codePoint = "\\]^_"[codePoint - 0x1c].code,
+                                modifiers = TerminalInputModifiers(control = true),
+                            )
+                            else -> terminal.encodeCommittedText(String(Character.toChars(codePoint)))
+                        }
+                    } ?: return false
+                    payloads += payload
+                }
+                usedSticky = stickyActive
             }
         }
-        return emitPayloads(payloads)
+        val accepted = emitPayloads(payloads)
+        if (accepted) notifyStickyModifiersConsumedIfNeeded(usedSticky)
+        return accepted
     }
 
     override fun submitCodePoint(
@@ -579,13 +638,16 @@ class NativeTerminalEngine(
         eventType: TerminalKittyKeyEventType = TerminalKittyKeyEventType.PRESS,
     ): Boolean {
         val key = androidTerminalKey(keyCode) ?: return false
+        var usedSticky = false
         val payload = synchronized(lock) {
             if (!canAcceptInputLocked()) return false
+            val stickyActive = stickyControlDown || stickyAltDown
+            usedSticky = stickyActive && eventType == TerminalKittyKeyEventType.PRESS
             encodeInputOrNull { terminal.encodeFunctionalKey(
                 key,
                 TerminalInputModifiers(
-                    control = controlDown,
-                    alt = altDown,
+                    control = controlDown || stickyControlDown,
+                    alt = altDown || stickyAltDown,
                     shift = shiftDown,
                     capsLock = capsLock,
                     numLock = numLock,
@@ -593,7 +655,9 @@ class NativeTerminalEngine(
                 eventType,
             ) } ?: return false
         }
-        return emitPayloads(listOf(payload))
+        val accepted = emitPayloads(listOf(payload))
+        if (accepted) notifyStickyModifiersConsumedIfNeeded(usedSticky)
+        return accepted
     }
 
     internal fun submitPhysicalCodePoint(
@@ -606,13 +670,23 @@ class NativeTerminalEngine(
         shiftedCodePoint: Int?,
         eventType: TerminalKittyKeyEventType,
     ): Boolean {
+        var usedSticky = false
         val payload = synchronized(lock) {
             if (!canAcceptInputLocked()) return false
+            val stickyActive = stickyControlDown || stickyAltDown
+            val effectiveControl = controlDown || stickyControlDown
+            val effectiveAlt = altDown || stickyAltDown
+            val normalizedCodePoint = if ((effectiveControl || effectiveAlt) && codePoint in 'A'.code..'Z'.code) {
+                Character.toLowerCase(codePoint)
+            } else {
+                codePoint
+            }
+            usedSticky = stickyActive && eventType == TerminalKittyKeyEventType.PRESS
             encodeInputOrNull { terminal.encodeCharacter(
-                codePoint = codePoint,
+                codePoint = normalizedCodePoint,
                 modifiers = TerminalInputModifiers(
-                    control = controlDown,
-                    alt = altDown,
+                    control = effectiveControl,
+                    alt = effectiveAlt,
                     shift = shiftDown,
                     capsLock = capsLock,
                     numLock = numLock,
@@ -621,16 +695,22 @@ class NativeTerminalEngine(
                 eventType = eventType,
             ) } ?: return false
         }
-        return emitPayloads(listOf(payload))
+        val accepted = emitPayloads(listOf(payload))
+        if (accepted) notifyStickyModifiersConsumedIfNeeded(usedSticky)
+        return accepted
     }
 
     override fun submitPaste(text: String): Boolean {
         if (text.isEmpty()) return canAcceptInput()
+        var usedSticky = false
         val payload = synchronized(lock) {
             if (!canAcceptInputLocked()) return false
+            usedSticky = stickyControlDown || stickyAltDown
             encodeInputOrNull { terminal.encodePaste(text.encodeToByteArray()) } ?: return false
         }
-        return emitPayloads(listOf(payload))
+        val accepted = emitPayloads(listOf(payload))
+        if (accepted) notifyStickyModifiersConsumedIfNeeded(usedSticky)
+        return accepted
     }
 
     internal fun submitFocus(focused: Boolean): Boolean {
