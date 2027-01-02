@@ -1091,6 +1091,40 @@ private fun SessionDetail(
     val context = LocalContext.current
     var touchMouseEnabled by remember(session.id) { mutableStateOf(loadTouchMouseEnabled(context, session.id)) }
     val wheelOnLeft by rememberWheelOnLeft(context)
+    val autoFitPhoneWindow by rememberAutoFitPhoneWindow(context)
+    val imeAvoidancePixels = LocalSessionImeAvoidancePixels.current
+    val isControlling = sessionOnline && remoteState is RemoteSessionState.Controlling && frozenState == null
+    var lastAutoFitAttemptKey by remember(session.id) { mutableStateOf<Any?>(null) }
+    val latestOnResize = rememberUpdatedState(onResizeSessionWindow)
+    val latestImeAvoidance = rememberUpdatedState(imeAvoidancePixels)
+    LaunchedEffect(session.id, autoFitPhoneWindow, isControlling, engine) {
+        if (!autoFitPhoneWindow || !isControlling || engine == null) {
+            if (!isControlling) lastAutoFitAttemptKey = null
+            return@LaunchedEffect
+        }
+        val attemptKey = Pair(session.id, engine)
+        if (lastAutoFitAttemptKey == attemptKey) return@LaunchedEffect
+        var measured: TerminalViewportMetrics? = null
+        repeat(8) {
+            androidx.compose.runtime.withFrameNanos { }
+            measured = viewportWithKeyboardHidden(engine.measuredViewport(), latestImeAvoidance.value)
+            if (measured != null) return@repeat
+            delay(40L)
+        }
+        val target = measured ?: return@LaunchedEffect
+        lastAutoFitAttemptKey = attemptKey
+        val currentSize = runCatching { engine.currentSize() }.getOrNull()
+        if (!shouldAutoFitTerminalWindow(autoFitPhoneWindow, controlling = true, currentSize = currentSize, target = target)) {
+            return@LaunchedEffect
+        }
+        try {
+            latestOnResize.value(session.id, target)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Silent degradation when host does not support resize or lease changed; manual menu item reports details.
+        }
+    }
     SideEffect { engine?.setTouchMouseEnabled(touchMouseEnabled) }
     Surface(
         modifier = modifier,
@@ -1143,6 +1177,8 @@ private fun SessionDetail(
                         },
                         wheelOnLeft = wheelOnLeft,
                         onWheelSideChanged = { saveWheelOnLeft(context, it) },
+                        autoFitPhoneWindow = autoFitPhoneWindow,
+                        onAutoFitPhoneWindowChanged = { saveAutoFitPhoneWindow(context, it) },
                         statusLabel = statusLabel,
                         catalogConfirmed = displayState == SessionDisplayState.RUNNING_CONNECTED,
                         remoteState = remoteState,
@@ -1231,6 +1267,8 @@ private fun SessionConnectionStatusMenu(
     onTouchMouseChanged: (Boolean) -> Unit,
     wheelOnLeft: Boolean,
     onWheelSideChanged: (Boolean) -> Unit,
+    autoFitPhoneWindow: Boolean,
+    onAutoFitPhoneWindowChanged: (Boolean) -> Unit,
     statusLabel: String,
     catalogConfirmed: Boolean,
     remoteState: RemoteSessionState?,
@@ -1297,31 +1335,40 @@ private fun SessionConnectionStatusMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             properties = PopupProperties(focusable = false),
-            modifier = Modifier.width(320.dp),
+            modifier = Modifier.width(CloudMenuWidth),
         ) {
-            Text(
-                "$statusLabel · ${stringResource(carrier.labelResource())}",
+            Row(
                 modifier = Modifier.fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .padding(horizontal = CloudMenuHorizontalPadding, vertical = 7.dp)
                     .semantics { heading() },
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-            )
-            HorizontalDivider()
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    "$statusLabel · ${stringResource(carrier.labelResource())}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            CloudMenuDivider()
             if (canRequestControl) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.session_request_control), style = MaterialTheme.typography.bodyMedium) },
-                    leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                    modifier = Modifier.height(40.dp),
+                    leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(CloudMenuIconSize)) },
+                    contentPadding = CloudMenuItemPadding,
+                    modifier = Modifier.height(CloudMenuRowHeight),
                     onClick = { expanded = false; onRequestControl() },
                 )
             }
             if (canReleaseControl) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.session_release_control), style = MaterialTheme.typography.bodyMedium) },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                    modifier = Modifier.height(40.dp),
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(CloudMenuIconSize)) },
+                    contentPadding = CloudMenuItemPadding,
+                    modifier = Modifier.height(CloudMenuRowHeight),
                     onClick = { expanded = false; onReleaseControl() },
                 )
             }
@@ -1334,8 +1381,9 @@ private fun SessionConnectionStatusMenu(
                         frozenAvailabilityPending -> R.string.terminal_frozen_history_check
                         else -> R.string.terminal_frozen_history_open
                     }), style = MaterialTheme.typography.bodyMedium) },
-                    leadingIcon = { Icon(Icons.Filled.History, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                    modifier = Modifier.height(40.dp),
+                    leadingIcon = { Icon(Icons.Filled.History, contentDescription = null, modifier = Modifier.size(CloudMenuIconSize)) },
+                    contentPadding = CloudMenuItemPadding,
+                    modifier = Modifier.height(CloudMenuRowHeight),
                     onClick = {
                         expanded = false
                         if (frozenActive) onReleaseFrozenHistory() else onBeginFrozenHistory()
@@ -1355,28 +1403,25 @@ private fun SessionConnectionStatusMenu(
                 sessionId = sessionId,
                 metrics = resizeMetrics,
                 enabled = sessionOnline && canReleaseControl,
+                autoFitPhoneWindow = autoFitPhoneWindow,
+                onAutoFitPhoneWindowChanged = onAutoFitPhoneWindowChanged,
                 onResize = onResizeSessionWindow,
             )
+            CloudMenuDivider()
             when (directRoutingPolicy) {
                 DirectRoutingPolicy.AUTO -> {
-                    Text(
-                        stringResource(R.string.session_network_checks_title),
-                        modifier = Modifier
-                            .padding(horizontal = 16.dp, vertical = 2.dp)
-                            .semantics { heading() },
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    CloudMenuSectionHeader(stringResource(R.string.session_network_checks_title))
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.session_check_lan), style = MaterialTheme.typography.bodyMedium) },
-                        modifier = Modifier.height(40.dp),
-                        leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null) },
+                        contentPadding = CloudMenuItemPadding,
+                        modifier = Modifier.height(CloudMenuRowHeight),
+                        leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null, modifier = Modifier.size(CloudMenuIconSize)) },
                         trailingIcon = {
                             Text(
                                 networkCheckState?.lan.localizedLabel(networkCheckState?.lanReason.orEmpty()),
-                                modifier = Modifier.widthIn(max = 120.dp),
+                                modifier = Modifier.widthIn(max = 104.dp),
                                 style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         },
                         onClick = { onRequestNetworkCheck(DirectNetworkCheckKind.LAN) },
@@ -1384,13 +1429,15 @@ private fun SessionConnectionStatusMenu(
                     )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.session_check_nat), style = MaterialTheme.typography.bodyMedium) },
-                        modifier = Modifier.height(40.dp),
-                        leadingIcon = { Icon(Icons.Filled.Public, contentDescription = null) },
+                        contentPadding = CloudMenuItemPadding,
+                        modifier = Modifier.height(CloudMenuRowHeight),
+                        leadingIcon = { Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(CloudMenuIconSize)) },
                         trailingIcon = {
                             Text(
                                 networkCheckState?.nat.localizedLabel(networkCheckState?.natReason.orEmpty()),
-                                modifier = Modifier.widthIn(max = 120.dp),
+                                modifier = Modifier.widthIn(max = 104.dp),
                                 style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         },
                         onClick = { onRequestNetworkCheck(DirectNetworkCheckKind.NAT) },
@@ -1407,8 +1454,8 @@ private fun SessionConnectionStatusMenu(
                             else -> R.string.session_direct_policy_loading
                         },
                     ),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = CloudMenuHorizontalPadding, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -1576,6 +1623,8 @@ private fun TerminalActionBar(
     onLongPressStickyControl: () -> Unit,
     onTapStickyAlt: () -> Unit,
     onLongPressStickyAlt: () -> Unit,
+    onTapStickySpec: (TerminalStickyModifierSpec) -> Unit,
+    onLongPressStickySpec: (TerminalStickyModifierSpec) -> Unit,
     onManageShortcuts: (() -> Unit)?,
     keyboardVisible: Boolean,
     keyboardEnabled: Boolean,
@@ -1657,11 +1706,25 @@ private fun TerminalActionBar(
                         )
                     }
                     orderedTerminalCustomShortcuts(value).forEach { shortcut ->
-                        TerminalCustomTextKey(
-                            shortcut = shortcut,
-                            enabled = enabled,
-                            onActivate = onCustomShortcut,
-                        )
+                        val stickySpec = shortcut.stickyModifierSpec
+                        if (stickySpec != null) {
+                            TerminalStickyModifierKey(
+                                label = shortcut.displayLabel,
+                                state = stickyModifiers.stateFor(stickySpec),
+                                enabled = enabled,
+                                onTap = { onTapStickySpec(stickySpec) },
+                                onLongPress = { onLongPressStickySpec(stickySpec) },
+                                testTagName = terminalCommandTestTag("custom-${shortcut.id}"),
+                                horizontalPadding = TerminalDockHorizontalContentPadding,
+                                modifier = Modifier.widthIn(min = TerminalDockButtonSize, max = 120.dp),
+                            )
+                        } else {
+                            TerminalCustomTextKey(
+                                shortcut = shortcut,
+                                enabled = enabled,
+                                onActivate = onCustomShortcut,
+                            )
+                        }
                     }
                     if (onManageShortcuts != null) {
                         TerminalManageShortcutsDockKey(onClick = onManageShortcuts)
@@ -1770,12 +1833,28 @@ private fun TerminalActionBar(
                             if (shortcut == null) {
                                 Spacer(Modifier.fillMaxWidth().height(TerminalDockButtonSize))
                             } else {
-                                TerminalCustomTextKey(
-                                    shortcut = shortcut,
-                                    enabled = enabled,
-                                    onActivate = onCustomShortcut,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                val stickySpec = shortcut.stickyModifierSpec
+                                if (stickySpec != null) {
+                                    TerminalStickyModifierKey(
+                                        label = shortcut.displayLabel,
+                                        state = stickyModifiers.stateFor(stickySpec),
+                                        enabled = enabled,
+                                        onTap = { onTapStickySpec(stickySpec) },
+                                        onLongPress = { onLongPressStickySpec(stickySpec) },
+                                        testTagName = terminalCommandTestTag("custom-${shortcut.id}"),
+                                        horizontalPadding = TerminalDockHorizontalContentPadding,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .widthIn(min = TerminalDockButtonSize, max = 120.dp),
+                                    )
+                                } else {
+                                    TerminalCustomTextKey(
+                                        shortcut = shortcut,
+                                        enabled = enabled,
+                                        onActivate = onCustomShortcut,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1800,6 +1879,8 @@ private fun TerminalStickyModifierKey(
     onTap: () -> Unit,
     onLongPress: () -> Unit,
     modifier: Modifier = Modifier,
+    testTagName: String = terminalCommandTestTag("sticky-${label.lowercase(Locale.ROOT)}"),
+    horizontalPadding: Dp = 0.dp,
 ) {
     val shape = RoundedCornerShape(5.dp)
     val primary = MaterialTheme.colorScheme.primary
@@ -1849,16 +1930,18 @@ private fun TerminalStickyModifierKey(
                     onLongPress()
                 },
             )
-            .testTag(terminalCommandTestTag("sticky-${label.lowercase(Locale.ROOT)}")),
+            .testTag(testTagName),
         contentAlignment = Alignment.Center,
     ) {
         Column(
+            modifier = Modifier.padding(horizontal = horizontalPadding),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
             Text(
                 label,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = if (state != StickyModifierState.OFF) FontWeight.Bold else FontWeight.Normal,
                 color = textColor,
@@ -2715,7 +2798,7 @@ private fun TerminalSurface(
             }
         }
         LaunchedEffect(session.id, canInput, activeEngine) {
-            if (!canInput || activeEngine == null) {
+            if (!canInput) {
                 stickyModifiers = stickyModifiers.clearAll()
             }
         }
@@ -2723,6 +2806,7 @@ private fun TerminalSurface(
             activeEngine?.setStickyModifiers(
                 controlDown = canInput && stickyModifiers.isControlActive,
                 altDown = canInput && stickyModifiers.isAltActive,
+                shiftDown = canInput && stickyModifiers.isShiftActive,
             )
         }
         DisposableEffect(session.id, activeEngine) {
@@ -2730,7 +2814,7 @@ private fun TerminalSurface(
                 stickyModifiers = stickyModifiers.consumeOneShot()
             }
             onDispose {
-                activeEngine?.setStickyModifiers(controlDown = false, altDown = false)
+                activeEngine?.setStickyModifiers(controlDown = false, altDown = false, shiftDown = false)
                 activeEngine?.setOnStickyModifiersConsumedListener(null)
                 stickyModifiers = stickyModifiers.clearAll()
             }
@@ -2764,6 +2848,12 @@ private fun TerminalSurface(
             },
             onLongPressStickyAlt = {
                 stickyModifiers = stickyModifiers.longPressAlt()
+            },
+            onTapStickySpec = { spec ->
+                stickyModifiers = stickyModifiers.tap(spec, android.os.SystemClock.uptimeMillis())
+            },
+            onLongPressStickySpec = { spec ->
+                stickyModifiers = stickyModifiers.longPress(spec)
             },
             onManageShortcuts = onManageShortcuts,
             keyboardVisible = keyboardVisible,

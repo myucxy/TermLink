@@ -50,12 +50,14 @@ internal fun ShellIntegrationMenuItems(engine: TerminalViewportEngine?, enabled:
         }
     }
     DropdownMenuItem(text = { Text(stringResource(R.string.shell_open_directory), style = MaterialTheme.typography.bodyMedium) },
-        modifier = Modifier.height(40.dp),
-        leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(20.dp)) }, enabled = enabled && engine != null && !busy,
+        contentPadding = CloudMenuItemPadding,
+        modifier = Modifier.height(CloudMenuRowHeight),
+        leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(CloudMenuIconSize)) }, enabled = enabled && engine != null && !busy,
         onClick = { load(true) })
     DropdownMenuItem(text = { Text(stringResource(R.string.shell_commands), style = MaterialTheme.typography.bodyMedium) },
-        modifier = Modifier.height(40.dp),
-        leadingIcon = { Icon(Icons.Filled.History, null, Modifier.size(20.dp)) }, enabled = engine != null && !busy,
+        contentPadding = CloudMenuItemPadding,
+        modifier = Modifier.height(CloudMenuRowHeight),
+        leadingIcon = { Icon(Icons.Filled.History, null, Modifier.size(CloudMenuIconSize)) }, enabled = engine != null && !busy,
         onClick = { load(false) })
     commands?.let { state ->
         AlertDialog(onDismissRequest = { commands = null },

@@ -20,12 +20,13 @@ struct ShortcutManagerView: View {
                     HStack(spacing: 8) {
                         ForEach(TerminalCustomShortcut.defaultPresets) { preset in
                             let added = preset.combinationLookupKey.map(existingKeys.contains) ?? false
+                            let chipTitle = preset.kind == .stickyModifier ? "\(preset.displayLabel)（粘滞）" : preset.displayLabel
                             Button {
                                 var item = preset
                                 item.id = "\(preset.id)-\(UUID().uuidString.prefix(8).lowercased())"
                                 do { try shortcuts.upsert(item) } catch { failure = error.localizedDescription }
                             } label: {
-                                Label(preset.displayLabel, systemImage: added ? "checkmark" : "plus")
+                                Label(chipTitle, systemImage: added ? "checkmark" : "plus")
                                     .font(.caption.monospaced())
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
@@ -44,7 +45,9 @@ struct ShortcutManagerView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(shortcut.displayLabel).foregroundStyle(.primary)
-                                Text(shortcut.kind == .quickInput ? String(shortcut.text.prefix(60)) : shortcut.canonical)
+                                Text(shortcut.kind == .quickInput
+                                     ? String(shortcut.text.prefix(60))
+                                     : (shortcut.kind == .stickyModifier ? "粘滞修饰键 · \(shortcut.canonical)" : shortcut.canonical))
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
@@ -102,26 +105,36 @@ struct ShortcutEditorView: View {
     @State private var shift = false
     @State private var alt = false
     @State private var control = false
+    @State private var isStickyModifier = false
     @State private var category: KeyCategory = .letters
     init(original: TerminalCustomShortcut) {
         self.original = original
-        _kind = State(initialValue: original.kind); _label = State(initialValue: original.label)
-        _text = State(initialValue: original.text); _baseKey = State(initialValue: original.key)
+        _kind = State(initialValue: original.kind == .quickInput ? .quickInput : .combination)
+        _isStickyModifier = State(initialValue: original.kind == .stickyModifier)
+        _label = State(initialValue: original.label)
+        _text = State(initialValue: original.text); _baseKey = State(initialValue: original.key == 0 ? 1 : original.key)
         _shift = State(initialValue: original.shift); _alt = State(initialValue: original.alt); _control = State(initialValue: original.control)
-        if original.key == 1, let scalar = Unicode.Scalar(original.scalar) {
+        if original.kind == .combination, original.key == 1, let scalar = Unicode.Scalar(original.scalar) {
             let char = String(Character(scalar))
             _character = State(initialValue: char)
             _category = State(initialValue: char.first?.isLetter == true ? .letters : .symbols)
-        } else if original.key != 1 {
+        } else if original.kind == .combination, original.key != 1 {
             _category = State(initialValue: .special)
         }
     }
+    private var effectiveKind: TerminalShortcutKind {
+        kind == .combination && isStickyModifier ? .stickyModifier : kind
+    }
     private var previewCombination: TerminalCustomShortcut? {
-        guard kind == .combination else { return nil }
+        guard effectiveKind == .combination || effectiveKind == .stickyModifier else { return nil }
         var value = original
-        value.kind = .combination; value.shift = shift; value.alt = alt; value.control = control
-        value.key = baseKey
-        value.scalar = baseKey == 1 ? (character.unicodeScalars.count == 1 ? character.unicodeScalars.first!.value : 0) : 0
+        value.kind = effectiveKind; value.shift = shift; value.alt = alt; value.control = control
+        if effectiveKind == .stickyModifier {
+            value.key = 0; value.scalar = 0
+        } else {
+            value.key = baseKey
+            value.scalar = baseKey == 1 ? (character.unicodeScalars.count == 1 ? character.unicodeScalars.first!.value : 0) : 0
+        }
         return value.normalized
     }
     private var isEditingExisting: Bool {
@@ -143,13 +156,17 @@ struct ShortcutEditorView: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
             } else {
                 Section("修饰键") {
+                    Toggle("作为粘滞键（仅修饰键）", isOn: $isStickyModifier)
+                        .onChange(of: isStickyModifier) { _, enabled in
+                            if enabled && !control && !alt && !shift { shift = true }
+                        }
                     HStack(spacing: 8) {
                         modifierButton("Ctrl", isOn: $control)
                         modifierButton("Alt", isOn: $alt)
                         modifierButton("Shift", isOn: $shift)
                     }
                     if let preview = previewCombination {
-                        Text("当前组合：\(preview.canonical)")
+                        Text(isStickyModifier ? "当前粘滞键：\(preview.canonical)（单击生效，双击或长按锁定）" : "当前组合：\(preview.canonical)")
                             .font(.subheadline.monospaced())
                             .foregroundStyle(Color.accentColor)
                         if isDuplicateCombination {
@@ -158,50 +175,52 @@ struct ShortcutEditorView: View {
                                 .foregroundStyle(.orange)
                         }
                     } else {
-                        Text("请点选下方基础按键或输入单个字符")
+                        Text(isStickyModifier ? "请至少勾选一个修饰键" : "请点选下方基础按键或输入单个字符")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
-                Section("基础键") {
-                    Picker("分类", selection: $category) {
-                        ForEach(KeyCategory.allCases) { item in Text(item.rawValue).tag(item) }
-                    }.pickerStyle(.segmented)
-                    switch category {
-                    case .letters:
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 6), spacing: 6) {
-                            ForEach(Self.letterKeys, id: \.self) { letter in
-                                let selected = baseKey == 1 && character.lowercased() == letter.lowercased()
-                                keyGridButton(letter, selected: selected) {
-                                    baseKey = 1
-                                    character = letter.lowercased()
+                if !isStickyModifier {
+                    Section("基础键") {
+                        Picker("分类", selection: $category) {
+                            ForEach(KeyCategory.allCases) { item in Text(item.rawValue).tag(item) }
+                        }.pickerStyle(.segmented)
+                        switch category {
+                        case .letters:
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 6), spacing: 6) {
+                                ForEach(Self.letterKeys, id: \.self) { letter in
+                                    let selected = baseKey == 1 && character.lowercased() == letter.lowercased()
+                                    keyGridButton(letter, selected: selected) {
+                                        baseKey = 1
+                                        character = letter.lowercased()
+                                    }
                                 }
-                            }
-                        }.padding(.vertical, 4)
-                    case .symbols:
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 5), spacing: 6) {
-                            ForEach(Self.symbolKeys, id: \.0) { title, value in
-                                let selected = baseKey == 1 && character == value
-                                keyGridButton(title, selected: selected) {
-                                    baseKey = 1
-                                    character = value
+                            }.padding(.vertical, 4)
+                        case .symbols:
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 5), spacing: 6) {
+                                ForEach(Self.symbolKeys, id: \.0) { title, value in
+                                    let selected = baseKey == 1 && character == value
+                                    keyGridButton(title, selected: selected) {
+                                        baseKey = 1
+                                        character = value
+                                    }
                                 }
-                            }
-                        }.padding(.vertical, 4)
-                    case .special:
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-                            ForEach(TerminalCustomShortcut.specialKeys, id: \.1) { item in
-                                let selected = baseKey == item.1
-                                keyGridButton(item.0, selected: selected) {
-                                    baseKey = item.1
+                            }.padding(.vertical, 4)
+                        case .special:
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                                ForEach(TerminalCustomShortcut.specialKeys, id: \.1) { item in
+                                    let selected = baseKey == item.1
+                                    keyGridButton(item.0, selected: selected) {
+                                        baseKey = item.1
+                                    }
                                 }
-                            }
-                        }.padding(.vertical, 4)
-                    }
-                    if baseKey == 1 {
-                        TextField("或手动输入单个字符，如 a、1、[", text: $character)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                            }.padding(.vertical, 4)
+                        }
+                        if baseKey == 1 {
+                            TextField("或手动输入单个字符，如 a、1、[", text: $character)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
                     }
                 }
             }
@@ -245,11 +264,14 @@ struct ShortcutEditorView: View {
     @State private var failure: String?
     private func save() {
         var value = original
-        value.kind = kind; value.label = label; value.text = text
+        value.kind = effectiveKind; value.label = label; value.text = text
         value.shift = shift; value.alt = alt; value.control = control
-        if kind == .combination {
+        if effectiveKind == .combination {
             value.key = baseKey
             value.scalar = baseKey == 1 ? (character.unicodeScalars.count == 1 ? character.unicodeScalars.first!.value : 0) : 0
+        } else if effectiveKind == .stickyModifier {
+            value.key = 0
+            value.scalar = 0
         }
         do { try shortcuts.upsert(value); dismiss() } catch { failure = error.localizedDescription }
     }

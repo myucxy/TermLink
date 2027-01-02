@@ -45,4 +45,31 @@ class SessionInputPreferencesTest {
             assertFalse(loadTouchMouseEnabled(context, second))
         } finally { retainTouchMouseSessions(context, emptyList()) }
     }
+
+    @Test
+    fun autoFitPhoneWindowDefaultsOnPersistsGloballyAndSkipsRedundantResize() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val anotherContext = context.createConfigurationContext(context.resources.configuration)
+        try {
+            assertTrue(loadAutoFitPhoneWindow(context))
+            saveAutoFitPhoneWindow(context, false)
+            assertFalse(loadAutoFitPhoneWindow(anotherContext))
+            saveAutoFitPhoneWindow(anotherContext, true)
+            assertTrue(loadAutoFitPhoneWindow(context))
+        } finally { saveAutoFitPhoneWindow(context, true) }
+
+        val target = dev.termlink.terminal.api.TerminalViewportMetrics(
+            size = dev.termlink.terminal.api.TerminalSize(52, 28),
+            widthPx = 1040,
+            heightPx = 1680,
+            cellWidthPx = 20f,
+            cellHeightPx = 60f,
+        )
+        assertTrue(shouldAutoFitTerminalWindow(true, true, dev.termlink.terminal.api.TerminalSize(120, 36), target))
+        assertTrue(shouldAutoFitTerminalWindow(true, true, null, target))
+        assertFalse(shouldAutoFitTerminalWindow(true, true, dev.termlink.terminal.api.TerminalSize(52, 28), target))
+        assertFalse(shouldAutoFitTerminalWindow(false, true, dev.termlink.terminal.api.TerminalSize(120, 36), target))
+        assertFalse(shouldAutoFitTerminalWindow(true, false, dev.termlink.terminal.api.TerminalSize(120, 36), target))
+        assertFalse(shouldAutoFitTerminalWindow(true, true, dev.termlink.terminal.api.TerminalSize(120, 36), null))
+    }
 }

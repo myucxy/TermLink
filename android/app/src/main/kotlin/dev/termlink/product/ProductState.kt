@@ -341,6 +341,43 @@ enum class StickyModifierState {
 
 internal const val STICKY_MODIFIER_DOUBLE_TAP_WINDOW_MS = 400L
 
+/** Validated modifier-only sticky specification (e.g. Shift, Ctrl, Alt, Ctrl+Shift). */
+data class TerminalStickyModifierSpec(
+    val control: Boolean = false,
+    val alt: Boolean = false,
+    val shift: Boolean = false,
+) {
+    val hasAny: Boolean
+        get() = control || alt || shift
+
+    val canonical: String
+        get() = buildList {
+            if (control) add("Ctrl")
+            if (alt) add("Alt")
+            if (shift) add("Shift")
+        }.joinToString("+")
+
+    companion object {
+        fun parse(raw: String): TerminalStickyModifierSpec? {
+            val tokens = raw.split('+').map(String::trim).filter(String::isNotEmpty)
+            if (tokens.isEmpty()) return null
+            var control = false
+            var alt = false
+            var shift = false
+            for (token in tokens) {
+                when (token.lowercase(Locale.ROOT)) {
+                    "ctrl", "control" -> control = true
+                    "alt", "option" -> alt = true
+                    "shift" -> shift = true
+                    else -> return null
+                }
+            }
+            return TerminalStickyModifierSpec(control = control, alt = alt, shift = shift)
+                .takeIf(TerminalStickyModifierSpec::hasAny)
+        }
+    }
+}
+
 /**
  * Three-state sticky modifier model for mobile terminal Docks:
  * - Single tap: OFF -> ARMED (one-shot for the next key), or ARMED -> OFF after pause.
@@ -350,8 +387,10 @@ internal const val STICKY_MODIFIER_DOUBLE_TAP_WINDOW_MS = 400L
 data class StickyTerminalModifiers(
     val control: StickyModifierState = StickyModifierState.OFF,
     val alt: StickyModifierState = StickyModifierState.OFF,
+    val shift: StickyModifierState = StickyModifierState.OFF,
     val controlArmedAtMillis: Long = 0L,
     val altArmedAtMillis: Long = 0L,
+    val shiftArmedAtMillis: Long = 0L,
 ) {
     val isControlActive: Boolean
         get() = control != StickyModifierState.OFF
@@ -359,8 +398,11 @@ data class StickyTerminalModifiers(
     val isAltActive: Boolean
         get() = alt != StickyModifierState.OFF
 
+    val isShiftActive: Boolean
+        get() = shift != StickyModifierState.OFF
+
     val hasAnyActive: Boolean
-        get() = isControlActive || isAltActive
+        get() = isControlActive || isAltActive || isShiftActive
 
     fun tapControl(nowMillis: Long): StickyTerminalModifiers = when (control) {
         StickyModifierState.OFF -> copy(control = StickyModifierState.ARMED, controlArmedAtMillis = nowMillis)
@@ -392,15 +434,114 @@ data class StickyTerminalModifiers(
         else -> copy(alt = StickyModifierState.LOCKED)
     }
 
+    fun tapShift(nowMillis: Long): StickyTerminalModifiers = when (shift) {
+        StickyModifierState.OFF -> copy(shift = StickyModifierState.ARMED, shiftArmedAtMillis = nowMillis)
+        StickyModifierState.ARMED -> if (nowMillis - shiftArmedAtMillis in 0L..STICKY_MODIFIER_DOUBLE_TAP_WINDOW_MS) {
+            copy(shift = StickyModifierState.LOCKED)
+        } else {
+            copy(shift = StickyModifierState.OFF, shiftArmedAtMillis = 0L)
+        }
+        StickyModifierState.LOCKED -> copy(shift = StickyModifierState.OFF, shiftArmedAtMillis = 0L)
+    }
+
+    fun longPressShift(): StickyTerminalModifiers = when (shift) {
+        StickyModifierState.LOCKED -> copy(shift = StickyModifierState.OFF, shiftArmedAtMillis = 0L)
+        else -> copy(shift = StickyModifierState.LOCKED)
+    }
+
+    fun stateFor(spec: TerminalStickyModifierSpec): StickyModifierState {
+        if (!spec.hasAny) return StickyModifierState.OFF
+        val states = buildList {
+            if (spec.control) add(control)
+            if (spec.alt) add(alt)
+            if (spec.shift) add(shift)
+        }
+        return when {
+            states.all { it == StickyModifierState.LOCKED } -> StickyModifierState.LOCKED
+            states.all { it != StickyModifierState.OFF } -> StickyModifierState.ARMED
+            else -> StickyModifierState.OFF
+        }
+    }
+
+    fun tap(spec: TerminalStickyModifierSpec, nowMillis: Long): StickyTerminalModifiers {
+        if (!spec.hasAny) return this
+        if (spec.control && !spec.alt && !spec.shift) return tapControl(nowMillis)
+        if (!spec.control && spec.alt && !spec.shift) return tapAlt(nowMillis)
+        if (!spec.control && !spec.alt && spec.shift) return tapShift(nowMillis)
+        return when (stateFor(spec)) {
+            StickyModifierState.OFF -> copy(
+                control = if (spec.control && control == StickyModifierState.OFF) StickyModifierState.ARMED else control,
+                alt = if (spec.alt && alt == StickyModifierState.OFF) StickyModifierState.ARMED else alt,
+                shift = if (spec.shift && shift == StickyModifierState.OFF) StickyModifierState.ARMED else shift,
+                controlArmedAtMillis = if (spec.control && control == StickyModifierState.OFF) nowMillis else controlArmedAtMillis,
+                altArmedAtMillis = if (spec.alt && alt == StickyModifierState.OFF) nowMillis else altArmedAtMillis,
+                shiftArmedAtMillis = if (spec.shift && shift == StickyModifierState.OFF) nowMillis else shiftArmedAtMillis,
+            )
+            StickyModifierState.ARMED -> {
+                val armedTimestamps = buildList {
+                    if (spec.control && control == StickyModifierState.ARMED) add(controlArmedAtMillis)
+                    if (spec.alt && alt == StickyModifierState.ARMED) add(altArmedAtMillis)
+                    if (spec.shift && shift == StickyModifierState.ARMED) add(shiftArmedAtMillis)
+                }
+                val latestArmedAt = armedTimestamps.maxOrNull() ?: 0L
+                val lockAll = latestArmedAt > 0L &&
+                    nowMillis - latestArmedAt in 0L..STICKY_MODIFIER_DOUBLE_TAP_WINDOW_MS
+                if (lockAll) {
+                    copy(
+                        control = if (spec.control) StickyModifierState.LOCKED else control,
+                        alt = if (spec.alt) StickyModifierState.LOCKED else alt,
+                        shift = if (spec.shift) StickyModifierState.LOCKED else shift,
+                    )
+                } else {
+                    copy(
+                        control = if (spec.control) StickyModifierState.OFF else control,
+                        alt = if (spec.alt) StickyModifierState.OFF else alt,
+                        shift = if (spec.shift) StickyModifierState.OFF else shift,
+                        controlArmedAtMillis = if (spec.control) 0L else controlArmedAtMillis,
+                        altArmedAtMillis = if (spec.alt) 0L else altArmedAtMillis,
+                        shiftArmedAtMillis = if (spec.shift) 0L else shiftArmedAtMillis,
+                    )
+                }
+            }
+            StickyModifierState.LOCKED -> copy(
+                control = if (spec.control) StickyModifierState.OFF else control,
+                alt = if (spec.alt) StickyModifierState.OFF else alt,
+                shift = if (spec.shift) StickyModifierState.OFF else shift,
+                controlArmedAtMillis = if (spec.control) 0L else controlArmedAtMillis,
+                altArmedAtMillis = if (spec.alt) 0L else altArmedAtMillis,
+                shiftArmedAtMillis = if (spec.shift) 0L else shiftArmedAtMillis,
+            )
+        }
+    }
+
+    fun longPress(spec: TerminalStickyModifierSpec): StickyTerminalModifiers {
+        if (!spec.hasAny) return this
+        if (spec.control && !spec.alt && !spec.shift) return longPressControl()
+        if (!spec.control && spec.alt && !spec.shift) return longPressAlt()
+        if (!spec.control && !spec.alt && spec.shift) return longPressShift()
+        val unlock = stateFor(spec) == StickyModifierState.LOCKED
+        return copy(
+            control = if (spec.control) (if (unlock) StickyModifierState.OFF else StickyModifierState.LOCKED) else control,
+            alt = if (spec.alt) (if (unlock) StickyModifierState.OFF else StickyModifierState.LOCKED) else alt,
+            shift = if (spec.shift) (if (unlock) StickyModifierState.OFF else StickyModifierState.LOCKED) else shift,
+            controlArmedAtMillis = if (spec.control && unlock) 0L else controlArmedAtMillis,
+            altArmedAtMillis = if (spec.alt && unlock) 0L else altArmedAtMillis,
+            shiftArmedAtMillis = if (spec.shift && unlock) 0L else shiftArmedAtMillis,
+        )
+    }
+
     fun consumeOneShot(): StickyTerminalModifiers {
         val nextControl = if (control == StickyModifierState.ARMED) StickyModifierState.OFF else control
         val nextAlt = if (alt == StickyModifierState.ARMED) StickyModifierState.OFF else alt
-        if (nextControl == control && nextAlt == alt) return this
+        val nextShift = if (shift == StickyModifierState.ARMED) StickyModifierState.OFF else shift
+        if (nextControl == control && nextAlt == alt && nextShift == shift) return this
         return copy(
             control = nextControl,
             alt = nextAlt,
+            shift = nextShift,
             controlArmedAtMillis = if (nextControl == StickyModifierState.OFF) 0L else controlArmedAtMillis,
             altArmedAtMillis = if (nextAlt == StickyModifierState.OFF) 0L else altArmedAtMillis,
+            shiftArmedAtMillis = if (nextShift == StickyModifierState.OFF) 0L else shiftArmedAtMillis,
         )
     }
 
@@ -423,6 +564,15 @@ data class TerminalKeyCombination(
             add(key)
         }.joinToString("+")
 
+    /** Compact Dock/UI presentation using directional symbols (e.g. Ctrl+← instead of Ctrl+Left). */
+    val displayText: String
+        get() = buildList {
+            if (control) add("Ctrl")
+            if (alt) add("Alt")
+            if (shift) add("Shift")
+            add(terminalKeyDisplaySymbol(key))
+        }.joinToString("+")
+
     val printableCodePoint: Int?
         get() = key.takeIf { it.codePointCount(0, it.length) == 1 }
             ?.codePointAt(0)
@@ -440,12 +590,16 @@ data class TerminalKeyCombination(
             "del" to "Delete",
             "left" to "Left",
             "arrowleft" to "Left",
+            "←" to "Left",
             "up" to "Up",
             "arrowup" to "Up",
+            "↑" to "Up",
             "down" to "Down",
             "arrowdown" to "Down",
+            "↓" to "Down",
             "right" to "Right",
             "arrowright" to "Right",
+            "→" to "Right",
             "home" to "Home",
             "end" to "End",
             "pageup" to "PageUp",
@@ -495,9 +649,18 @@ data class TerminalKeyCombination(
     }
 }
 
+internal fun terminalKeyDisplaySymbol(key: String): String = when (key) {
+    "Left" -> "←"
+    "Right" -> "→"
+    "Up" -> "↑"
+    "Down" -> "↓"
+    else -> key
+}
+
 enum class TerminalCustomShortcutType {
     KEY_COMBINATION,
     QUICK_INPUT,
+    STICKY_MODIFIER,
 }
 
 data class TerminalCustomShortcut(
@@ -513,10 +676,22 @@ data class TerminalCustomShortcut(
     val quickInput: String
         get() = value.takeIf { type == TerminalCustomShortcutType.QUICK_INPUT }.orEmpty()
 
-    val displayLabel: String
-        get() = label.ifBlank {
-            value.replace(Regex("\\s+"), " ").trim()
+    val stickyModifierSpec: TerminalStickyModifierSpec?
+        get() = value.takeIf { type == TerminalCustomShortcutType.STICKY_MODIFIER }
+            ?.let(TerminalStickyModifierSpec::parse)
+
+    val displayValue: String
+        get() = when (type) {
+            TerminalCustomShortcutType.KEY_COMBINATION ->
+                TerminalKeyCombination.parse(value)?.displayText ?: value.replace(Regex("\\s+"), " ").trim()
+            TerminalCustomShortcutType.STICKY_MODIFIER ->
+                TerminalStickyModifierSpec.parse(value)?.canonical ?: value.replace(Regex("\\s+"), " ").trim()
+            TerminalCustomShortcutType.QUICK_INPUT ->
+                value.replace(Regex("\\s+"), " ").trim()
         }
+
+    val displayLabel: String
+        get() = label.ifBlank { displayValue }
 
     val normalizedOrNull: TerminalCustomShortcut?
         get() {
@@ -529,6 +704,8 @@ data class TerminalCustomShortcut(
                     TerminalKeyCombination.parse(value)?.canonical ?: return null
                 TerminalCustomShortcutType.QUICK_INPUT ->
                     value.take(MAX_TERMINAL_QUICK_INPUT_LENGTH).takeIf(String::isNotBlank) ?: return null
+                TerminalCustomShortcutType.STICKY_MODIFIER ->
+                    TerminalStickyModifierSpec.parse(value)?.canonical ?: return null
             }
             return copy(
                 id = normalizedId,
@@ -547,6 +724,7 @@ internal suspend fun dispatchTerminalCustomShortcut(
     when (normalized.type) {
         TerminalCustomShortcutType.KEY_COMBINATION -> sendKeyCombination(normalized.keyCombination)
         TerminalCustomShortcutType.QUICK_INPUT -> sendQuickInput(normalized.quickInput)
+        TerminalCustomShortcutType.STICKY_MODIFIER -> Unit
     }
 }
 
@@ -595,13 +773,22 @@ internal fun terminalCombinationLookupKey(raw: String): String? {
     return parsed.copy(key = key).canonical
 }
 
+internal fun terminalShortcutLookupKey(type: TerminalCustomShortcutType, raw: String): String? = when (type) {
+    TerminalCustomShortcutType.KEY_COMBINATION -> terminalCombinationLookupKey(raw)
+    TerminalCustomShortcutType.STICKY_MODIFIER ->
+        TerminalStickyModifierSpec.parse(raw)?.canonical?.let { "sticky:$it" }
+    TerminalCustomShortcutType.QUICK_INPUT -> null
+}
+
 internal data class TerminalShortcutPreset(
     val idPrefix: String,
     val label: String,
     val combination: String,
+    val type: TerminalCustomShortcutType = TerminalCustomShortcutType.KEY_COMBINATION,
 )
 
 internal fun defaultTerminalShortcutPresets(): List<TerminalShortcutPreset> = listOf(
+    TerminalShortcutPreset("preset-sticky-shift", "Shift", "Shift", TerminalCustomShortcutType.STICKY_MODIFIER),
     TerminalShortcutPreset("preset-ctrl-a", "Ctrl+A", "Ctrl+A"),
     TerminalShortcutPreset("preset-ctrl-e", "Ctrl+E", "Ctrl+E"),
     TerminalShortcutPreset("preset-ctrl-d", "Ctrl+D", "Ctrl+D"),
@@ -611,6 +798,9 @@ internal fun defaultTerminalShortcutPresets(): List<TerminalShortcutPreset> = li
     TerminalShortcutPreset("preset-ctrl-u", "Ctrl+U", "Ctrl+U"),
     TerminalShortcutPreset("preset-ctrl-z", "Ctrl+Z", "Ctrl+Z"),
     TerminalShortcutPreset("preset-shift-tab", "Shift+Tab", "Shift+Tab"),
+    TerminalShortcutPreset("preset-shift-enter", "Shift+↵", "Shift+Enter"),
+    TerminalShortcutPreset("preset-ctrl-left", "Ctrl+←", "Ctrl+Left"),
+    TerminalShortcutPreset("preset-ctrl-right", "Ctrl+→", "Ctrl+Right"),
     TerminalShortcutPreset("preset-ctrl-b", "Ctrl+B", "Ctrl+B"),
     TerminalShortcutPreset("preset-ctrl-shift-c", "Ctrl+Shift+C", "Ctrl+Shift+C"),
     TerminalShortcutPreset("preset-ctrl-shift-v", "Ctrl+Shift+V", "Ctrl+Shift+V"),

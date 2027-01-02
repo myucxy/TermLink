@@ -4,6 +4,12 @@ import Foundation
 import Combine
 
 @MainActor final class TerminalController: ObservableObject {
+    static let autoFitPhoneWindowKey = "terminal-auto-fit-phone-window"
+    static var autoFitPhoneWindowEnabled: Bool {
+        if UserDefaults.standard.object(forKey: autoFitPhoneWindowKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: autoFitPhoneWindowKey)
+    }
+
     @Published private(set) var presentation = TerminalPresentation()
     var frame: TerminalFrame? { presentation.frame }
     var frozen: Bool { presentation.frozen }
@@ -199,7 +205,7 @@ import Combine
         lease = id; leaseVersion = grant.version; leaseExpiry = grant.expires; leaseUsable = true
         canInput = true; controlNotice = nil; status = "控制中"
         activity?.record("lease-granted", "获得了「\(title)」的控制权")
-        if let viewport { fit(columns: viewport.0, rows: viewport.1, cellWidth: viewport.2, cellHeight: viewport.3) }
+        if Self.autoFitPhoneWindowEnabled, let viewport { fit(columns: viewport.0, rows: viewport.1, cellWidth: viewport.2, cellHeight: viewport.3) }
         renewal?.cancel();renewal=Task{[weak self] in
             while !Task.isCancelled {do{try await Task.sleep(for:.seconds(10));guard let self,self.incarnation==owner,self.lease==id else{return}
                 let result=try await self.api.request("/v1/sessions/\(self.session.id)/lease/\(id)/renew",method:"POST",body:.object([:]),idempotency:UUID())
@@ -217,9 +223,15 @@ import Combine
                 guard let encoded = try core?.encodeKey(2, scalar: 0, modifiers: stickyMask, paste: nil) else { throw ClientError.readOnly }
                 data.append(encoded)
             } else if scalar.value >= 32 && scalar.value <= 126 {
-                let base: UInt32 = (scalar.value >= 65 && scalar.value <= 90) ? scalar.value + 32 : scalar.value
-                guard let encoded = try core?.encodeKey(1, scalar: base, modifiers: stickyMask, paste: nil) else { throw ClientError.readOnly }
-                data.append(encoded)
+                if !stickyModifiers.isControlActive && !stickyModifiers.isAltActive && stickyModifiers.isShiftActive {
+                    let shifted = TerminalCustomShortcut.shiftedCodePoint(scalar.value)
+                    guard let encoded = try core?.encodeKey(1, scalar: shifted, modifiers: 0, paste: nil) else { throw ClientError.readOnly }
+                    data.append(encoded)
+                } else {
+                    let base: UInt32 = (scalar.value >= 65 && scalar.value <= 90) ? scalar.value + 32 : scalar.value
+                    guard let encoded = try core?.encodeKey(1, scalar: base, modifiers: stickyMask, paste: nil) else { throw ClientError.readOnly }
+                    data.append(encoded)
+                }
             } else {
                 guard let encoded = try core?.encodeKey(1, scalar: scalar.value, modifiers: 0, paste: nil) else { throw ClientError.readOnly }
                 data.append(encoded)
@@ -243,6 +255,7 @@ import Combine
     /// Custom dock shortcut: quick input goes through the text path, combinations through the
     /// core's key encoder with the stored canonical modifiers (mirrors Android dispatchTerminalCustomShortcut).
     func dispatch(_ shortcut:TerminalCustomShortcut) async throws {
+        if shortcut.kind == .stickyModifier { return }
         if shortcut.kind == .quickInput { try await text(shortcut.text, applyStickyModifiers: false) }
         else {
             guard let data=try core?.encodeKey(shortcut.key,scalar:shortcut.key==1 ? shortcut.scalar:0,modifiers:shortcut.modifiers,paste:nil) else{throw ClientError.readOnly}
@@ -283,7 +296,7 @@ import Combine
     }
     func fit(columns:Int,rows:Int,cellWidth:Int,cellHeight:Int){
         let desired=(min(512,max(2,columns)),min(512,max(2,rows)),max(1,cellWidth),max(1,cellHeight));viewport=desired
-        guard canInput,!frozen,attached,pc.capabilities.contains("terminal_window_resize_v1"),frame?.columns != desired.0 || frame?.rows != desired.1 else{return}
+        guard Self.autoFitPhoneWindowEnabled,canInput,!frozen,attached,pc.capabilities.contains("terminal_window_resize_v1"),frame?.columns != desired.0 || frame?.rows != desired.1 else{return}
         resizeTask?.cancel();let owner=incarnation
         resizeTask=Task{[weak self] in do{try await Task.sleep(for:.milliseconds(200));guard let self,self.incarnation==owner else{return};_=try await self.resize(columns:desired.0,rows:desired.1,cellWidth:desired.2,cellHeight:desired.3)}catch is CancellationError{}catch{if self?.incarnation==owner{self?.present(error)}}}
     }

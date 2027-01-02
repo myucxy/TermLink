@@ -1,11 +1,15 @@
 package dev.termlink.product
 
+import android.widget.Toast
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import android.widget.Toast
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -15,19 +19,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
-import dev.termlink.terminal.api.TerminalSize
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import dev.termlink.harness.R
+import dev.termlink.terminal.api.TerminalSize
 import dev.termlink.terminal.api.TerminalViewportMetrics
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -50,11 +55,28 @@ internal fun viewportWithKeyboardHidden(
     return measured.copy(size = TerminalSize(measured.size.columns, rows), heightPx = height.toInt())
 }
 
+/**
+ * Decides whether opening / controlling a CLI session on mobile should proactively
+ * request a phone-window resize. Avoids redundant RPCs when the terminal already matches.
+ */
+internal fun shouldAutoFitTerminalWindow(
+    autoFitEnabled: Boolean,
+    controlling: Boolean,
+    currentSize: TerminalSize?,
+    target: TerminalViewportMetrics?,
+): Boolean {
+    if (!autoFitEnabled || !controlling || target == null) return false
+    if (target.size.columns !in 2..1000 || target.size.rows !in 2..1000) return false
+    return currentSize == null || currentSize != target.size
+}
+
 @Composable
 internal fun SessionWindowSizeMenuItems(
     sessionId: UUID,
     metrics: TerminalViewportMetrics?,
     enabled: Boolean,
+    autoFitPhoneWindow: Boolean,
+    onAutoFitPhoneWindowChanged: (Boolean) -> Unit,
     onResize: suspend (UUID, TerminalViewportMetrics?) -> TerminalSize,
 ) {
     val context = LocalContext.current
@@ -79,32 +101,56 @@ internal fun SessionWindowSizeMenuItems(
     }
     val feedback = if (busy) stringResource(R.string.session_resize_pending) else result
         ?: if (!enabled) stringResource(R.string.session_resize_control_required) else null
-    HorizontalDivider()
-    Text(stringResource(R.string.session_window_size_title),
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp).semantics { heading() },
-        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    CloudMenuDivider()
+    CloudMenuSectionHeader(stringResource(R.string.session_window_size_title))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = CloudMenuRowHeight)
+            .toggleable(
+                value = autoFitPhoneWindow,
+                role = Role.Switch,
+                onValueChange = { next ->
+                    onAutoFitPhoneWindowChanged(next)
+                    if (next && enabled && metrics != null) request(false)
+                },
+            )
+            .padding(horizontal = CloudMenuHorizontalPadding)
+            .testTag("session-auto-fit:$sessionId"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            stringResource(R.string.session_resize_auto_fit),
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        CloudMenuCompactSwitch(checked = autoFitPhoneWindow)
+    }
     DropdownMenuItem(
         text = { Text(stringResource(R.string.session_resize_fit), style = MaterialTheme.typography.bodyMedium) },
         trailingIcon = {
             // Reuse the preview slot so result text never adds a row or changes the popup width.
             Text(feedback ?: metrics?.let { stringResource(R.string.session_resize_preview, it.size.columns, it.size.rows) }
                 ?: stringResource(R.string.session_resize_unmeasured),
-                modifier = Modifier.width(112.dp).semantics { liveRegion = LiveRegionMode.Polite }
+                modifier = Modifier.width(104.dp).semantics { liveRegion = LiveRegionMode.Polite }
                     .testTag("session-resize-result:$sessionId"),
                 style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.End,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         },
-        modifier = Modifier.height(40.dp).testTag("session-resize-fit:$sessionId"),
+        contentPadding = CloudMenuItemPadding,
+        modifier = Modifier.height(CloudMenuRowHeight).testTag("session-resize-fit:$sessionId"),
         enabled = enabled && !busy && metrics != null,
         onClick = { request(false) },
     )
     DropdownMenuItem(
         text = { Text(stringResource(R.string.session_resize_restore), style = MaterialTheme.typography.bodyMedium) },
-        modifier = Modifier.height(40.dp).testTag("session-resize-restore:$sessionId"),
+        contentPadding = CloudMenuItemPadding,
+        modifier = Modifier.height(CloudMenuRowHeight).testTag("session-resize-restore:$sessionId"),
         enabled = enabled && !busy,
         onClick = { request(true) },
     )
-    HorizontalDivider()
 }
 
 internal fun resizeErrorResource(reason: String?): Int = when (reason) {

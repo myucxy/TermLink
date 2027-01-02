@@ -85,7 +85,7 @@ interface TerminalViewportEngine : TerminalEngine {
     fun submitPaste(text: String): Boolean
 
     /** Applies mobile Dock sticky modifiers to subsequent soft-keyboard and single-key inputs. */
-    fun setStickyModifiers(controlDown: Boolean, altDown: Boolean) {}
+    fun setStickyModifiers(controlDown: Boolean, altDown: Boolean, shiftDown: Boolean = false) {}
 
     /** Notified after an accepted input consumes any active sticky modifier state. */
     fun setOnStickyModifiersConsumedListener(listener: (() -> Unit)?) {}

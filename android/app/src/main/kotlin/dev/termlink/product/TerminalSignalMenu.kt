@@ -39,18 +39,18 @@ internal fun TerminalSignalMenuItems() {
         preferences.registerOnSharedPreferenceChangeListener(listener)
         onDispose { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    HorizontalDivider()
-    Text(stringResource(R.string.terminal_signals_device), Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    CloudMenuDivider()
+    CloudMenuSectionHeader(stringResource(R.string.terminal_signals_device))
     listOf(Triple(TERMINAL_ALERTS, R.string.terminal_alerts, alerts), Triple(TERMINAL_SOUNDS, R.string.terminal_sounds, sounds),
         Triple(TERMINAL_CLIPBOARD, R.string.terminal_clipboard_requests, clipboard))
         .forEach { (key, label, value) ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).toggleable(value, role = Role.Switch) { enabled ->
+            Row(Modifier.fillMaxWidth().heightIn(min = CloudMenuRowHeight).toggleable(value, role = Role.Switch) { enabled ->
                 preferences.edit().putBoolean(key, enabled).apply()
                 if (key == TERMINAL_ALERTS && enabled && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            }.padding(horizontal = CloudMenuHorizontalPadding), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(label), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                Switch(value, null, Modifier.height(40.dp).scale(0.75f))
+                CloudMenuCompactSwitch(checked = value)
             }
         }
 }

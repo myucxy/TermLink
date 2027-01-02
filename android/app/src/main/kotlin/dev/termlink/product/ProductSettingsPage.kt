@@ -1164,7 +1164,7 @@ internal fun TerminalShortcutManagerHost(
                     id = "${preset.idPrefix}-${java.util.UUID.randomUUID().toString().take(8)}",
                     label = preset.label,
                     value = preset.combination,
-                    type = TerminalCustomShortcutType.KEY_COMBINATION,
+                    type = preset.type,
                 ).normalizedOrNull ?: return@TerminalShortcutManagerDialog
                 deletedUndoSnapshot = null
                 onPreferencesChanged(
@@ -1200,8 +1200,8 @@ internal fun TerminalShortcutManagerHost(
             buildSet {
                 terminalCombinationLookupKey("Ctrl+c")?.let(::add)
                 value.customShortcuts
-                    .filter { it.id != editingShortcut?.id && it.type == TerminalCustomShortcutType.KEY_COMBINATION }
-                    .mapNotNull { terminalCombinationLookupKey(it.keyCombination) }
+                    .filter { it.id != editingShortcut?.id }
+                    .mapNotNull { terminalShortcutLookupKey(it.type, it.value) }
                     .forEach(::add)
             }
         }
@@ -1284,8 +1284,7 @@ private fun TerminalShortcutManagerDialog(
         }
     val existingLookupKeys = remember(value.customShortcuts) {
         value.customShortcuts
-            .filter { it.type == TerminalCustomShortcutType.KEY_COMBINATION }
-            .mapNotNull { terminalCombinationLookupKey(it.keyCombination) }
+            .mapNotNull { terminalShortcutLookupKey(it.type, it.value) }
             .toSet()
     }
     val presets = remember { defaultTerminalShortcutPresets() }
@@ -1539,7 +1538,7 @@ private fun TerminalShortcutManagerRow(
                 color = MaterialTheme.colorScheme.primary,
             )
             Text(
-                shortcut.value,
+                shortcut.displayValue,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodySmall,
@@ -1845,23 +1844,38 @@ private fun TerminalShortcutEditorDialog(
 ) {
     var label by rememberSaveable(initialShortcut?.id) { mutableStateOf(initialShortcut?.label.orEmpty()) }
     var shortcutTypeName by rememberSaveable(initialShortcut?.id) {
-        mutableStateOf(initialShortcut?.type?.name ?: TerminalCustomShortcutType.KEY_COMBINATION.name)
+        mutableStateOf(
+            when (initialShortcut?.type) {
+                TerminalCustomShortcutType.QUICK_INPUT -> TerminalCustomShortcutType.QUICK_INPUT.name
+                else -> TerminalCustomShortcutType.KEY_COMBINATION.name
+            },
+        )
+    }
+    var stickyModifierMode by rememberSaveable(initialShortcut?.id) {
+        mutableStateOf(initialShortcut?.type == TerminalCustomShortcutType.STICKY_MODIFIER)
+    }
+    val initialParsed = remember(initialShortcut?.id) {
+        TerminalKeyCombination.parse(initialShortcut?.keyCombination.orEmpty())
+    }
+    val initialSticky = remember(initialShortcut?.id) {
+        initialShortcut?.stickyModifierSpec
     }
     var keyCombination by rememberSaveable(initialShortcut?.id) {
-        mutableStateOf(initialShortcut?.keyCombination.orEmpty())
+        mutableStateOf(initialParsed?.displayText ?: initialShortcut?.keyCombination.orEmpty())
     }
     var quickInput by rememberSaveable(initialShortcut?.id) {
         mutableStateOf(initialShortcut?.quickInput.orEmpty())
     }
     var dockRowName by rememberSaveable(initialShortcut?.id) { mutableStateOf(initialRow.name) }
-    val initialParsed = remember(initialShortcut?.id) {
-        TerminalKeyCombination.parse(initialShortcut?.keyCombination.orEmpty())
-    }
     var control by rememberSaveable(initialShortcut?.id) {
-        mutableStateOf(initialParsed?.control ?: (initialShortcut == null))
+        mutableStateOf(initialSticky?.control ?: initialParsed?.control ?: (initialShortcut == null))
     }
-    var alt by rememberSaveable(initialShortcut?.id) { mutableStateOf(initialParsed?.alt == true) }
-    var shift by rememberSaveable(initialShortcut?.id) { mutableStateOf(initialParsed?.shift == true) }
+    var alt by rememberSaveable(initialShortcut?.id) {
+        mutableStateOf(initialSticky?.alt ?: (initialParsed?.alt == true))
+    }
+    var shift by rememberSaveable(initialShortcut?.id) {
+        mutableStateOf(initialSticky?.shift ?: (initialParsed?.shift == true))
+    }
     var selectedCategoryName by rememberSaveable(initialShortcut?.id) {
         mutableStateOf(initialBuilderCategoryFor(initialParsed).name)
     }
@@ -1870,12 +1884,28 @@ private fun TerminalShortcutEditorDialog(
     val dockRow = TerminalShortcutDockRow.valueOf(dockRowName)
     val selectedCategory = TerminalBuilderKeyCategory.valueOf(selectedCategoryName)
     val parsed = TerminalKeyCombination.parse(keyCombination)
-    val valid = when (shortcutType) {
+    val stickySpec = TerminalStickyModifierSpec(control = control, alt = alt, shift = shift)
+        .takeIf(TerminalStickyModifierSpec::hasAny)
+    val effectiveType = if (shortcutType == TerminalCustomShortcutType.KEY_COMBINATION && stickyModifierMode) {
+        TerminalCustomShortcutType.STICKY_MODIFIER
+    } else {
+        shortcutType
+    }
+    val valid = when (effectiveType) {
         TerminalCustomShortcutType.KEY_COMBINATION -> parsed != null
+        TerminalCustomShortcutType.STICKY_MODIFIER -> stickySpec != null
         TerminalCustomShortcutType.QUICK_INPUT -> quickInput.isNotBlank()
     }
-    val duplicateCombination = parsed?.let { combination ->
-        terminalCombinationLookupKey(combination.canonical)?.takeIf { it in existingCombinationKeys }
+    val duplicateCombination = when (effectiveType) {
+        TerminalCustomShortcutType.KEY_COMBINATION -> parsed?.let { combination ->
+            terminalShortcutLookupKey(TerminalCustomShortcutType.KEY_COMBINATION, combination.canonical)
+                ?.takeIf { it in existingCombinationKeys }
+        }
+        TerminalCustomShortcutType.STICKY_MODIFIER -> stickySpec?.let { spec ->
+            terminalShortcutLookupKey(TerminalCustomShortcutType.STICKY_MODIFIER, spec.canonical)
+                ?.takeIf { it in existingCombinationKeys }
+        }
+        TerminalCustomShortcutType.QUICK_INPUT -> null
     }
     val quickInputFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -1899,7 +1929,7 @@ private fun TerminalShortcutEditorDialog(
                 control = nextControl,
                 alt = nextAlt,
                 shift = nextShift,
-            ).canonical
+            ).displayText
         }
     }
 
@@ -1928,7 +1958,10 @@ private fun TerminalShortcutEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    TerminalCustomShortcutType.entries.forEach { type ->
+                    listOf(
+                        TerminalCustomShortcutType.KEY_COMBINATION,
+                        TerminalCustomShortcutType.QUICK_INPUT,
+                    ).forEach { type ->
                         FilterChip(
                             selected = shortcutType == type,
                             onClick = { shortcutTypeName = type.name },
@@ -1969,6 +2002,32 @@ private fun TerminalShortcutEditorDialog(
                 }
                 when (shortcutType) {
                     TerminalCustomShortcutType.KEY_COMBINATION -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    stringResource(R.string.shortcut_sticky_toggle_label),
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                                Text(
+                                    stringResource(R.string.shortcut_sticky_toggle_help),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = stickyModifierMode,
+                                onCheckedChange = { enabledSticky ->
+                                    stickyModifierMode = enabledSticky
+                                    if (enabledSticky && !control && !alt && !shift) {
+                                        shift = true
+                                    }
+                                },
+                            )
+                        }
                         Text(
                             stringResource(R.string.shortcut_special_modifiers),
                             style = MaterialTheme.typography.labelLarge,
@@ -1979,13 +2038,13 @@ private fun TerminalShortcutEditorDialog(
                         ) {
                             listOf(
                                 Triple("Ctrl", control) { next: Boolean ->
-                                    applyBuilderSelection(next, alt, shift, parsed?.key)
+                                    applyBuilderSelection(next, alt, shift, if (stickyModifierMode) null else parsed?.key)
                                 },
                                 Triple("Alt", alt) { next: Boolean ->
-                                    applyBuilderSelection(control, next, shift, parsed?.key)
+                                    applyBuilderSelection(control, next, shift, if (stickyModifierMode) null else parsed?.key)
                                 },
                                 Triple("Shift", shift) { next: Boolean ->
-                                    applyBuilderSelection(control, alt, next, parsed?.key)
+                                    applyBuilderSelection(control, alt, next, if (stickyModifierMode) null else parsed?.key)
                                 },
                             ).forEach { (modLabel, selected, onToggle) ->
                                 FilterChip(
@@ -1996,96 +2055,116 @@ private fun TerminalShortcutEditorDialog(
                                 )
                             }
                         }
-                        val pendingModifierHint = buildList {
-                            if (control) add("Ctrl")
-                            if (alt) add("Alt")
-                            if (shift) add("Shift")
-                        }.takeIf { it.isNotEmpty() }?.joinToString("+")?.let { "$it + …" } ?: "Ctrl+A"
-                        OutlinedTextField(
-                            value = keyCombination,
-                            onValueChange = { next ->
-                                val bounded = next.take(64)
-                                keyCombination = bounded
-                                TerminalKeyCombination.parse(bounded)?.let { nextParsed ->
-                                    control = nextParsed.control
-                                    alt = nextParsed.alt
-                                    shift = nextParsed.shift
-                                }
-                            },
-                            label = { Text(stringResource(R.string.shortcut_key_combination)) },
-                            placeholder = { Text(pendingModifierHint) },
-                            supportingText = {
-                                Text(
-                                    when {
-                                        keyCombination.isNotBlank() && parsed == null ->
-                                            stringResource(R.string.shortcut_key_combination_invalid)
-                                        parsed != null && duplicateCombination != null ->
-                                            stringResource(R.string.shortcut_key_combination_duplicate, parsed.canonical)
-                                        else ->
-                                            stringResource(R.string.shortcut_key_combination_help)
-                                    },
-                                )
-                            },
-                            isError = keyCombination.isNotBlank() && parsed == null,
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .onPreviewKeyEvent { event ->
-                                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                    if (!shouldAutoCaptureTerminalKeyEvent(event.nativeKeyEvent)) {
-                                        return@onPreviewKeyEvent false
-                                    }
-                                    val captured = terminalCombinationFromAndroidKeyEvent(event.nativeKeyEvent)
-                                        ?: return@onPreviewKeyEvent false
-                                    applyBuilderSelection(
-                                        nextControl = captured.control,
-                                        nextAlt = captured.alt,
-                                        nextShift = captured.shift,
-                                        pickedKey = captured.key.uppercase(Locale.ROOT)
-                                            .takeIf { captured.key.length == 1 && captured.key[0] in 'a'..'z' }
-                                            ?: captured.key,
-                                    )
-                                    true
+                        if (stickyModifierMode) {
+                            Text(
+                                if (stickySpec != null) {
+                                    stringResource(R.string.shortcut_sticky_preview, stickySpec.canonical)
+                                } else {
+                                    stringResource(R.string.shortcut_sticky_none)
                                 },
-                        )
-                        Text(
-                            stringResource(R.string.shortcut_builder_key_category),
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            listOf(
-                                TerminalBuilderKeyCategory.LETTERS to R.string.shortcut_category_letters,
-                                TerminalBuilderKeyCategory.NUMBERS_SYMBOLS to R.string.shortcut_category_numbers_symbols,
-                                TerminalBuilderKeyCategory.NAV_EDIT to R.string.shortcut_category_navigation_editing,
-                                TerminalBuilderKeyCategory.FUNCTION to R.string.shortcut_category_function,
-                            ).forEach { (category, labelRes) ->
-                                FilterChip(
-                                    selected = selectedCategory == category,
-                                    onClick = { selectedCategoryName = category.name },
-                                    label = { Text(stringResource(labelRes), maxLines = 1) },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (stickySpec != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            )
+                            if (stickySpec != null && duplicateCombination != null) {
+                                Text(
+                                    stringResource(R.string.shortcut_key_combination_duplicate, stickySpec.canonical),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                        } else {
+                            val pendingModifierHint = buildList {
+                                if (control) add("Ctrl")
+                                if (alt) add("Alt")
+                                if (shift) add("Shift")
+                            }.takeIf { it.isNotEmpty() }?.joinToString("+")?.let { "$it + …" } ?: "Ctrl+A"
+                            OutlinedTextField(
+                                value = keyCombination,
+                                onValueChange = { next ->
+                                    val bounded = next.take(64)
+                                    keyCombination = bounded
+                                    TerminalKeyCombination.parse(bounded)?.let { nextParsed ->
+                                        control = nextParsed.control
+                                        alt = nextParsed.alt
+                                        shift = nextParsed.shift
+                                    }
+                                },
+                                label = { Text(stringResource(R.string.shortcut_key_combination)) },
+                                placeholder = { Text(pendingModifierHint) },
+                                supportingText = {
+                                    Text(
+                                        when {
+                                            keyCombination.isNotBlank() && parsed == null ->
+                                                stringResource(R.string.shortcut_key_combination_invalid)
+                                            parsed != null && duplicateCombination != null ->
+                                                stringResource(R.string.shortcut_key_combination_duplicate, parsed.displayText)
+                                            else ->
+                                                stringResource(R.string.shortcut_key_combination_help)
+                                        },
+                                    )
+                                },
+                                isError = keyCombination.isNotBlank() && parsed == null,
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onPreviewKeyEvent { event ->
+                                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                        if (!shouldAutoCaptureTerminalKeyEvent(event.nativeKeyEvent)) {
+                                            return@onPreviewKeyEvent false
+                                        }
+                                        val captured = terminalCombinationFromAndroidKeyEvent(event.nativeKeyEvent)
+                                            ?: return@onPreviewKeyEvent false
+                                        applyBuilderSelection(
+                                            nextControl = captured.control,
+                                            nextAlt = captured.alt,
+                                            nextShift = captured.shift,
+                                            pickedKey = captured.key.uppercase(Locale.ROOT)
+                                                .takeIf { captured.key.length == 1 && captured.key[0] in 'a'..'z' }
+                                                ?: captured.key,
+                                        )
+                                        true
+                                    },
+                            )
+                            Text(
+                                stringResource(R.string.shortcut_builder_key_category),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                listOf(
+                                    TerminalBuilderKeyCategory.LETTERS to R.string.shortcut_category_letters,
+                                    TerminalBuilderKeyCategory.NUMBERS_SYMBOLS to R.string.shortcut_category_numbers_symbols,
+                                    TerminalBuilderKeyCategory.NAV_EDIT to R.string.shortcut_category_navigation_editing,
+                                    TerminalBuilderKeyCategory.FUNCTION to R.string.shortcut_category_function,
+                                ).forEach { (category, labelRes) ->
+                                    FilterChip(
+                                        selected = selectedCategory == category,
+                                        onClick = { selectedCategoryName = category.name },
+                                        label = { Text(stringResource(labelRes), maxLines = 1) },
+                                    )
+                                }
+                            }
+                            val (gridOptions, gridColumns) = when (selectedCategory) {
+                                TerminalBuilderKeyCategory.LETTERS -> terminalLetterKeyOptions to 6
+                                TerminalBuilderKeyCategory.NUMBERS_SYMBOLS -> terminalNumberAndSymbolKeyOptions to 5
+                                TerminalBuilderKeyCategory.NAV_EDIT -> terminalNavAndEditKeyOptions to 4
+                                TerminalBuilderKeyCategory.FUNCTION -> terminalFunctionKeyOptions to 4
+                            }
+                            TerminalCompactKeyGrid(
+                                options = gridOptions,
+                                columns = gridColumns,
+                                selectedKey = parsed?.key,
+                                onSelected = { pickedKey ->
+                                    keyboardController?.hide()
+                                    applyBuilderSelection(control, alt, shift, pickedKey)
+                                },
+                            )
                         }
-                        val (gridOptions, gridColumns) = when (selectedCategory) {
-                            TerminalBuilderKeyCategory.LETTERS -> terminalLetterKeyOptions to 6
-                            TerminalBuilderKeyCategory.NUMBERS_SYMBOLS -> terminalNumberAndSymbolKeyOptions to 5
-                            TerminalBuilderKeyCategory.NAV_EDIT -> terminalNavAndEditKeyOptions to 4
-                            TerminalBuilderKeyCategory.FUNCTION -> terminalFunctionKeyOptions to 4
-                        }
-                        TerminalCompactKeyGrid(
-                            options = gridOptions,
-                            columns = gridColumns,
-                            selectedKey = parsed?.key,
-                            onSelected = { pickedKey ->
-                                keyboardController?.hide()
-                                applyBuilderSelection(control, alt, shift, pickedKey)
-                            },
-                        )
                     }
+                    TerminalCustomShortcutType.STICKY_MODIFIER -> Unit
                     TerminalCustomShortcutType.QUICK_INPUT -> OutlinedTextField(
                         value = quickInput,
                         onValueChange = { quickInput = it.take(MAX_TERMINAL_QUICK_INPUT_LENGTH) },
@@ -2118,9 +2197,10 @@ private fun TerminalShortcutEditorDialog(
                 onClick = {
                     onConfirm(
                         label,
-                        shortcutType,
-                        when (shortcutType) {
+                        effectiveType,
+                        when (effectiveType) {
                             TerminalCustomShortcutType.KEY_COMBINATION -> parsed?.canonical.orEmpty()
+                            TerminalCustomShortcutType.STICKY_MODIFIER -> stickySpec?.canonical.orEmpty()
                             TerminalCustomShortcutType.QUICK_INPUT -> quickInput
                         },
                         dockRow,
@@ -2162,8 +2242,13 @@ private fun TerminalShortcutPresetsStrip(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             presets.forEach { preset ->
-                val lookup = terminalCombinationLookupKey(preset.combination)
+                val lookup = terminalShortcutLookupKey(preset.type, preset.combination)
                 val alreadyAdded = lookup != null && lookup in existingLookupKeys
+                val chipLabel = if (preset.type == TerminalCustomShortcutType.STICKY_MODIFIER) {
+                    preset.label + stringResource(R.string.shortcut_preset_sticky_suffix)
+                } else {
+                    preset.label
+                }
                 FilterChip(
                     selected = alreadyAdded,
                     enabled = !alreadyAdded && canAddMore,
@@ -2175,7 +2260,7 @@ private fun TerminalShortcutPresetsStrip(
                             modifier = Modifier.size(15.dp),
                         )
                     },
-                    label = { Text(preset.label, maxLines = 1) },
+                    label = { Text(chipLabel, maxLines = 1) },
                 )
             }
         }
@@ -2314,6 +2399,7 @@ internal fun terminalActionLabelResource(action: TerminalAction): Int = when (ac
 internal fun terminalCustomShortcutTypeLabelResource(type: TerminalCustomShortcutType): Int = when (type) {
     TerminalCustomShortcutType.KEY_COMBINATION -> R.string.shortcut_type_key_combination
     TerminalCustomShortcutType.QUICK_INPUT -> R.string.shortcut_type_quick_input
+    TerminalCustomShortcutType.STICKY_MODIFIER -> R.string.shortcut_type_sticky_modifier
 }
 
 @Composable

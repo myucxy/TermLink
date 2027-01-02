@@ -117,7 +117,7 @@ class TerminalShortcutInputTest {
         assertTrue(defaultTerminalShortcutPresets().any { it.combination == "Ctrl+A" })
         assertEquals(
             defaultTerminalShortcutPresets().size,
-            defaultTerminalShortcutPresets().mapNotNull { terminalCombinationLookupKey(it.combination) }.toSet().size,
+            defaultTerminalShortcutPresets().mapNotNull { terminalShortcutLookupKey(it.type, it.combination) }.toSet().size,
         )
     }
 
@@ -152,6 +152,55 @@ class TerminalShortcutInputTest {
         assertEquals(StickyModifierState.LOCKED, state.alt)
         state = state.clearAll()
         assertFalse(state.hasAnyActive)
+
+        // Custom sticky Shift and multi-modifier Ctrl+Shift specs work and round-trip.
+        val shiftSpec = requireNotNull(TerminalStickyModifierSpec.parse("shift"))
+        assertEquals("Shift", shiftSpec.canonical)
+        state = state.tap(shiftSpec, 4_000L)
+        assertEquals(StickyModifierState.ARMED, state.shift)
+        assertEquals(StickyModifierState.ARMED, state.stateFor(shiftSpec))
+        state = state.tap(shiftSpec, 4_150L)
+        assertEquals(StickyModifierState.LOCKED, state.shift)
+        state = state.clearAll()
+
+        val ctrlShiftSpec = requireNotNull(TerminalStickyModifierSpec.parse("control+shift"))
+        assertEquals("Ctrl+Shift", ctrlShiftSpec.canonical)
+        state = state.tap(ctrlShiftSpec, 5_000L)
+        assertEquals(StickyModifierState.ARMED, state.control)
+        assertEquals(StickyModifierState.ARMED, state.shift)
+        state = state.tap(ctrlShiftSpec, 5_200L)
+        assertEquals(StickyModifierState.LOCKED, state.stateFor(ctrlShiftSpec))
+        state = state.longPress(ctrlShiftSpec)
+        assertFalse(state.hasAnyActive)
+
+        assertNull(TerminalStickyModifierSpec.parse("Ctrl+A"))
+    }
+
+    @Test
+    fun arrowKeyCombinationsDisplaySymbolsInsteadOfEnglishNamesAndStickyShiftRoundTrips() {
+        val ctrlLeft = TerminalCustomShortcut("cl", "", "Ctrl+Left").normalizedOrNull!!
+        val shiftRight = TerminalCustomShortcut("sr", "", "Shift+→").normalizedOrNull!!
+        val altUp = TerminalCustomShortcut("au", "", "Alt+Up").normalizedOrNull!!
+        val ctrlShiftDown = TerminalCustomShortcut("csd", "", "Ctrl+Shift+Down").normalizedOrNull!!
+        val stickyShift = TerminalCustomShortcut("ss", "", "shift", TerminalCustomShortcutType.STICKY_MODIFIER).normalizedOrNull!!
+
+        assertEquals("Ctrl+Left", ctrlLeft.value)
+        assertEquals("Ctrl+←", ctrlLeft.displayLabel)
+        assertEquals("Shift+Right", shiftRight.value)
+        assertEquals("Shift+→", shiftRight.displayLabel)
+        assertEquals("Alt+↑", altUp.displayLabel)
+        assertEquals("Ctrl+Shift+↓", ctrlShiftDown.displayLabel)
+        assertEquals("Shift", stickyShift.displayLabel)
+        assertEquals(TerminalCustomShortcutType.STICKY_MODIFIER, stickyShift.type)
+
+        val prefs = TerminalShortcutPreferences(
+            customShortcuts = listOf(ctrlLeft, shiftRight, stickyShift),
+        ).normalized
+        saveTerminalShortcutPreferences(context, prefs)
+        val restored = loadTerminalShortcutPreferences(context)
+        assertEquals(prefs, restored)
+        assertEquals(TerminalCustomShortcutType.STICKY_MODIFIER, restored.customShortcuts[2].type)
+        assertEquals("Shift", restored.customShortcuts[2].stickyModifierSpec?.canonical)
     }
 
     @Test

@@ -367,6 +367,12 @@
     <string name="shortcut_type_label">Shortcut type</string>
     <string name="shortcut_type_key_combination">Key combination</string>
     <string name="shortcut_type_quick_input">Quick input</string>
+    <string name="shortcut_type_sticky_modifier">Sticky modifier</string>
+    <string name="shortcut_sticky_toggle_label">Use as sticky modifier key</string>
+    <string name="shortcut_sticky_toggle_help">Create a standalone sticky Shift or Ctrl+Shift key: tap once for the next key, double-tap or long-press to lock.</string>
+    <string name="shortcut_sticky_preview">Sticky key: %1$s</string>
+    <string name="shortcut_sticky_none">Select at least one modifier</string>
+    <string name="shortcut_preset_sticky_suffix"> (sticky)</string>
     <string name="shortcut_type_built_in_key">Key combination · Built-in</string>
     <string name="shortcut_key_combination">Key combination</string>
     <string name="shortcut_key_combination_help">Tap modifiers and a key below (such as Ctrl+A), or type / press a hardware chord.</string>
@@ -663,6 +669,7 @@
     <string name="session_network_changed">Network interrupted</string>
     <string name="session_network_retry_later">Please retry shortly</string>
     <string name="session_window_size_title">Session window</string>
+    <string name="session_resize_auto_fit">Auto-fit phone window on open</string>
     <string name="session_resize_fit">Fit session to phone window</string>
     <string name="session_resize_restore">Restore desktop window size</string>
     <string name="session_resize_preview">%1$d × %2$d</string>

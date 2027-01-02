@@ -41,6 +41,7 @@ struct TerminalDetailView:View {
     @State private var confirmEnd = false
     @State private var showPaste = false
     @State private var showShortcutManager = false
+    @AppStorage(TerminalController.autoFitPhoneWindowKey) private var autoFitPhoneWindow = true
     @State private var paste = ""
     @State private var resizeBusy = false
     @State private var resizeFeedback: String?
@@ -69,6 +70,7 @@ struct TerminalDetailView:View {
             Divider()
             Section("窗口尺寸"){
                 if let frame=controller.frame{Button("\(frame.columns) 列 × \(frame.rows) 行"){}.disabled(true)}
+                Toggle("打开时自动适配手机窗口", isOn: $autoFitPhoneWindow)
                 Button("按手机窗口调整会话"){resizeWindow{try await controller.fitToPhone()}}.disabled(resizeBusy)
                 Button(product.pcs.first(where:{$0.id==controller.session.pcID})?.platform == "macos" ? "恢复默认终端尺寸":"恢复电脑窗口尺寸"){resizeWindow{try await controller.restorePCWindow()}}.disabled(resizeBusy)
             }
@@ -156,6 +158,11 @@ struct TerminalDetailView:View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { showShortcutManager = false } } }
         }
     }
+    .onChange(of: autoFitPhoneWindow) { _, enabled in
+        if enabled && controller.canInput && !resizeBusy {
+            resizeWindow { try await controller.fitToPhone() }
+        }
+    }
     .onDisappear { controller.stickyModifiers.clearAll() }
     }
     private func resizeWindow(_ action:@escaping () async throws ->(columns:Int,rows:Int)){
@@ -185,7 +192,7 @@ struct TerminalDetailView:View {
             }
         }
     }
-    @ViewBuilder private func stickyKey(_ title: String, state: StickyModifierState, onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) -> some View {
+    @ViewBuilder private func stickyKey(_ title: String, state: StickyModifierState, flexibleWidth: Bool = false, onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) -> some View {
         let active = controller.canInput && state != .off
         let locked = controller.canInput && state == .locked
         let accessibilityState: String = {
@@ -198,11 +205,14 @@ struct TerminalDetailView:View {
         VStack(spacing: 1) {
             Text(title)
                 .font(.system(size: 12, weight: active ? .bold : .regular, design: .monospaced))
+                .lineLimit(1)
             if locked {
                 Capsule().fill(Color.white).frame(width: 14, height: 2)
             }
         }
-        .frame(width: 36, height: 30)
+        .padding(.horizontal, flexibleWidth ? 7 : 0)
+        .frame(minWidth: flexibleWidth ? 36 : nil, maxWidth: flexibleWidth ? 72 : nil, minHeight: 30)
+        .frame(width: flexibleWidth ? nil : 36, height: 30)
         .foregroundStyle(locked ? Color.white : (active ? Color.accentColor : Color.secondary))
         .background(
             locked ? Color.accentColor : (active ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.04)),
@@ -220,23 +230,33 @@ struct TerminalDetailView:View {
         .onLongPressGesture(minimumDuration: 0.35) { if controller.canInput { onLongPress() } }
     }
     private func dock(_ values:[DockItem])->some View{ScrollView(.horizontal){HStack(spacing:3){ForEach(values,id:\.id){item in
-        let isManage: Bool = { if case .manageShortcuts = item { return true }; return false }()
-        Button{switch item{
-            case .paste:showPaste=true
-            case .keyboard:NotificationCenter.default.post(name:.terminalShowKeyboard,object:controller.session.id)
-            case .manageShortcuts:showShortcutManager=true
-            case .key("Ctrl+C",_):
-                let ctrlC = TerminalCustomShortcut(id: "builtin-ctrl-c", label: "Ctrl+C", kind: .combination, text: "", key: 1, scalar: 99, shift: false, alt: false, control: true)
-                Task{do{try await controller.dispatch(ctrlC)}catch{product.report(error)}}
-            case .key(_,let code):Task{do{try await controller.key(code)}catch{product.report(error)}}
-            case .custom(let shortcut):Task{do{try await controller.dispatch(shortcut)}catch{product.report(error)}}
-        }}label:{switch item{
-            case .keyboard:Image(systemName:"keyboard").frame(width:24,height:30)
-            case .paste:Text("粘贴").font(.system(size:13,design:.monospaced)).frame(minWidth:24,minHeight:30)
-            case .manageShortcuts:Image(systemName:"plus").frame(width:24,height:30).accessibilityLabel("管理快捷键")
-            case .key(let label,_):Text(label).font(.system(size:13,design:.monospaced)).frame(minWidth:24,minHeight:30)
-            case .custom(let shortcut):Text(shortcut.displayLabel).font(.system(size:13,design:.monospaced)).lineLimit(1).frame(minWidth:24,maxWidth:72,minHeight:30)
-        }}.padding(.horizontal,7).foregroundStyle(.secondary).background(Color.white.opacity(0.04),in:RoundedRectangle(cornerRadius:5)).overlay{RoundedRectangle(cornerRadius:5).stroke(.gray.opacity(0.5))}.disabled(!isManage && !controller.canInput)
+        if case .custom(let shortcut) = item, shortcut.kind == .stickyModifier {
+            stickyKey(
+                shortcut.displayLabel,
+                state: controller.stickyModifiers.state(control: shortcut.control, alt: shortcut.alt, shift: shortcut.shift),
+                flexibleWidth: true,
+                onTap: { controller.stickyModifiers.tap(control: shortcut.control, alt: shortcut.alt, shift: shortcut.shift) },
+                onLongPress: { controller.stickyModifiers.longPress(control: shortcut.control, alt: shortcut.alt, shift: shortcut.shift) }
+            )
+        } else {
+            let isManage: Bool = { if case .manageShortcuts = item { return true }; return false }()
+            Button{switch item{
+                case .paste:showPaste=true
+                case .keyboard:NotificationCenter.default.post(name:.terminalShowKeyboard,object:controller.session.id)
+                case .manageShortcuts:showShortcutManager=true
+                case .key("Ctrl+C",_):
+                    let ctrlC = TerminalCustomShortcut(id: "builtin-ctrl-c", label: "Ctrl+C", kind: .combination, text: "", key: 1, scalar: 99, shift: false, alt: false, control: true)
+                    Task{do{try await controller.dispatch(ctrlC)}catch{product.report(error)}}
+                case .key(_,let code):Task{do{try await controller.key(code)}catch{product.report(error)}}
+                case .custom(let shortcut):Task{do{try await controller.dispatch(shortcut)}catch{product.report(error)}}
+            }}label:{switch item{
+                case .keyboard:Image(systemName:"keyboard").frame(width:24,height:30)
+                case .paste:Text("粘贴").font(.system(size:13,design:.monospaced)).frame(minWidth:24,minHeight:30)
+                case .manageShortcuts:Image(systemName:"plus").frame(width:24,height:30).accessibilityLabel("管理快捷键")
+                case .key(let label,_):Text(label).font(.system(size:13,design:.monospaced)).frame(minWidth:24,minHeight:30)
+                case .custom(let shortcut):Text(shortcut.displayLabel).font(.system(size:13,design:.monospaced)).lineLimit(1).frame(minWidth:24,maxWidth:72,minHeight:30)
+            }}.padding(.horizontal,7).foregroundStyle(.secondary).background(Color.white.opacity(0.04),in:RoundedRectangle(cornerRadius:5)).overlay{RoundedRectangle(cornerRadius:5).stroke(.gray.opacity(0.5))}.disabled(!isManage && !controller.canInput)
+        }
     }}}.scrollIndicators(.hidden)}
 }
 private extension TerminalShellCommand {

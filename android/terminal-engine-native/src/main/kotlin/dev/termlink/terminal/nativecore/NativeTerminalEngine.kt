@@ -140,6 +140,7 @@ class NativeTerminalEngine(
     private var acceptedInputListener: (() -> Unit)? = null
     private var stickyControlDown: Boolean = false
     private var stickyAltDown: Boolean = false
+    private var stickyShiftDown: Boolean = false
     private var stickyModifiersConsumedListener: (() -> Unit)? = null
     private var listenerGeneration = 0L
 
@@ -455,11 +456,12 @@ class NativeTerminalEngine(
         }
     }
 
-    override fun setStickyModifiers(controlDown: Boolean, altDown: Boolean) {
+    override fun setStickyModifiers(controlDown: Boolean, altDown: Boolean, shiftDown: Boolean) {
         synchronized(lock) {
             if (disposed || failedClosed) return
             stickyControlDown = controlDown
             stickyAltDown = altDown
+            stickyShiftDown = shiftDown
         }
     }
 
@@ -527,14 +529,19 @@ class NativeTerminalEngine(
             if (!canAcceptInputLocked()) return false
             val stickyCtrl = stickyControlDown
             val stickyAlt = stickyAltDown
-            val stickyActive = stickyCtrl || stickyAlt
+            val stickyShift = stickyShiftDown
+            val stickyActive = stickyCtrl || stickyAlt || stickyShift
             if (stickyActive && text.codePointCount(0, text.length) == 1) {
                 val codePoint = text.codePointAt(0)
                 if (codePoint in 0x80..0x9f) {
                     mutableInputDiagnostic.value = TerminalInputDiagnostic.androidC1Blocked(codePoint)
                     return false
                 }
-                val stickyModifiers = TerminalInputModifiers(control = stickyCtrl, alt = stickyAlt)
+                val stickyModifiers = TerminalInputModifiers(
+                    control = stickyCtrl,
+                    alt = stickyAlt,
+                    shift = stickyShift,
+                )
                 val payload = encodeInputOrNull {
                     when (codePoint) {
                         '\n'.code, '\r'.code -> terminal.encodeKey(TerminalKey.ENTER, stickyModifiers)
@@ -543,7 +550,12 @@ class NativeTerminalEngine(
                         0x1b -> terminal.encodeKey(TerminalKey.ESCAPE, stickyModifiers)
                         in 0x20..0x7e -> {
                             val base = if (codePoint in 'A'.code..'Z'.code) Character.toLowerCase(codePoint) else codePoint
-                            terminal.encodeCharacter(codePoint = base, modifiers = stickyModifiers)
+                            val shifted = if (stickyShift) shiftedAsciiCodePoint(base) else null
+                            terminal.encodeCharacter(
+                                codePoint = base,
+                                modifiers = stickyModifiers,
+                                shiftedCodePoint = shifted,
+                            )
                         }
                         else -> terminal.encodeCommittedText(text)
                     }
@@ -641,14 +653,14 @@ class NativeTerminalEngine(
         var usedSticky = false
         val payload = synchronized(lock) {
             if (!canAcceptInputLocked()) return false
-            val stickyActive = stickyControlDown || stickyAltDown
+            val stickyActive = stickyControlDown || stickyAltDown || stickyShiftDown
             usedSticky = stickyActive && eventType == TerminalKittyKeyEventType.PRESS
             encodeInputOrNull { terminal.encodeFunctionalKey(
                 key,
                 TerminalInputModifiers(
                     control = controlDown || stickyControlDown,
                     alt = altDown || stickyAltDown,
-                    shift = shiftDown,
+                    shift = shiftDown || stickyShiftDown,
                     capsLock = capsLock,
                     numLock = numLock,
                 ),
@@ -673,25 +685,27 @@ class NativeTerminalEngine(
         var usedSticky = false
         val payload = synchronized(lock) {
             if (!canAcceptInputLocked()) return false
-            val stickyActive = stickyControlDown || stickyAltDown
+            val stickyActive = stickyControlDown || stickyAltDown || stickyShiftDown
             val effectiveControl = controlDown || stickyControlDown
             val effectiveAlt = altDown || stickyAltDown
-            val normalizedCodePoint = if ((effectiveControl || effectiveAlt) && codePoint in 'A'.code..'Z'.code) {
+            val effectiveShift = shiftDown || stickyShiftDown
+            val normalizedCodePoint = if ((effectiveControl || effectiveAlt || effectiveShift) && codePoint in 'A'.code..'Z'.code) {
                 Character.toLowerCase(codePoint)
             } else {
                 codePoint
             }
+            val effectiveShifted = shiftedCodePoint ?: if (effectiveShift) shiftedAsciiCodePoint(normalizedCodePoint) else null
             usedSticky = stickyActive && eventType == TerminalKittyKeyEventType.PRESS
             encodeInputOrNull { terminal.encodeCharacter(
                 codePoint = normalizedCodePoint,
                 modifiers = TerminalInputModifiers(
                     control = effectiveControl,
                     alt = effectiveAlt,
-                    shift = shiftDown,
+                    shift = effectiveShift,
                     capsLock = capsLock,
                     numLock = numLock,
                 ),
-                shiftedCodePoint = shiftedCodePoint,
+                shiftedCodePoint = effectiveShifted,
                 eventType = eventType,
             ) } ?: return false
         }
@@ -705,12 +719,37 @@ class NativeTerminalEngine(
         var usedSticky = false
         val payload = synchronized(lock) {
             if (!canAcceptInputLocked()) return false
-            usedSticky = stickyControlDown || stickyAltDown
+            usedSticky = stickyControlDown || stickyAltDown || stickyShiftDown
             encodeInputOrNull { terminal.encodePaste(text.encodeToByteArray()) } ?: return false
         }
         val accepted = emitPayloads(listOf(payload))
         if (accepted) notifyStickyModifiersConsumedIfNeeded(usedSticky)
         return accepted
+    }
+
+    private fun shiftedAsciiCodePoint(codePoint: Int): Int = when (codePoint) {
+        '1'.code -> '!'.code
+        '2'.code -> '@'.code
+        '3'.code -> '#'.code
+        '4'.code -> '$'.code
+        '5'.code -> '%'.code
+        '6'.code -> '^'.code
+        '7'.code -> '&'.code
+        '8'.code -> '*'.code
+        '9'.code -> '('.code
+        '0'.code -> ')'.code
+        '-'.code -> '_'.code
+        '='.code -> '+'.code
+        '['.code -> '{'.code
+        ']'.code -> '}'.code
+        '\\'.code -> '|'.code
+        ';'.code -> ':'.code
+        '\''.code -> '"'.code
+        ','.code -> '<'.code
+        '.'.code -> '>'.code
+        '/'.code -> '?'.code
+        '`'.code -> '~'.code
+        else -> Character.toUpperCase(codePoint)
     }
 
     internal fun submitFocus(focused: Boolean): Boolean {

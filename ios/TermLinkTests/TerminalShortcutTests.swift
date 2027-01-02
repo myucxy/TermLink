@@ -204,7 +204,7 @@ final class TerminalShortcutTests: XCTestCase {
         XCTAssertTrue(TerminalCustomShortcut.defaultPresets.contains { $0.canonical == "Ctrl+A" })
     }
 
-    func testStickyModifiersStateMachine() {
+    func testStickyModifiersStateMachine() throws {
         var sticky = StickyTerminalModifiers()
         XCTAssertFalse(sticky.isActive)
         XCTAssertEqual(sticky.modifierMask, 0)
@@ -239,5 +239,32 @@ final class TerminalShortcutTests: XCTestCase {
         XCTAssertEqual(sticky.alt, .locked)
         sticky.clearAll()
         XCTAssertFalse(sticky.isActive)
+
+        // Custom sticky Shift and Ctrl+Shift specs.
+        let stickyShift = try XCTUnwrap(TerminalCustomShortcut(
+            id: "sticky-shift", label: "", kind: .stickyModifier, text: "",
+            key: 0, scalar: 0, shift: true, alt: false, control: false
+        ).normalized)
+        XCTAssertEqual(stickyShift.canonical, "Shift")
+        XCTAssertEqual(stickyShift.displayLabel, "Shift")
+        sticky.tap(control: stickyShift.control, alt: stickyShift.alt, shift: stickyShift.shift, at: 40.0)
+        XCTAssertEqual(sticky.shift, .armed)
+        XCTAssertEqual(sticky.modifierMask, 1)
+        sticky.tap(control: stickyShift.control, alt: stickyShift.alt, shift: stickyShift.shift, at: 40.2)
+        XCTAssertEqual(sticky.shift, .locked)
+        sticky.clearAll()
+
+        sticky.tap(control: true, alt: false, shift: true, at: 50.0)
+        XCTAssertEqual(sticky.modifierMask, 5)
+        sticky.longPress(control: true, alt: false, shift: true)
+        XCTAssertEqual(sticky.state(control: true, alt: false, shift: true), .locked)
+        sticky.longPress(control: true, alt: false, shift: true)
+        XCTAssertFalse(sticky.isActive)
+
+        // Invalid sticky modifier with no modifiers selected is rejected.
+        XCTAssertNil(TerminalCustomShortcut(
+            id: "bad-sticky", label: "", kind: .stickyModifier, text: "",
+            key: 0, scalar: 0, shift: false, alt: false, control: false
+        ).normalized)
     }
 }

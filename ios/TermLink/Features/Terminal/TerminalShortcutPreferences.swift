@@ -6,7 +6,7 @@ import Foundation
 /// quick-input text snippets and modifier combinations over core key codes
 /// (TL_INPUT_KEY_*: Enter 2, Backspace 3, Tab 4, Esc 5, Del 6, Home 8, End 9, PageUp 10,
 /// PageDown 11, arrows 12–15, F1–F12 16–27; character keys use key 1 with a scalar).
-enum TerminalShortcutKind: String, Codable { case combination, quickInput }
+enum TerminalShortcutKind: String, Codable { case combination, quickInput, stickyModifier }
 
 struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
     static let maxShortcuts = 24
@@ -24,6 +24,9 @@ struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
     var canonical: String {
         var parts: [String] = []
         if control { parts.append("Ctrl") }; if alt { parts.append("Alt") }; if shift { parts.append("Shift") }
+        if kind == .stickyModifier {
+            return parts.joined(separator: "+")
+        }
         if key == 1, let scalar = Unicode.Scalar(scalar) {
             if scalar.value == 32 {
                 parts.append("Space")
@@ -39,10 +42,17 @@ struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
         return parts.joined(separator: "+")
     }
     var displayLabel: String { label.isEmpty ? canonical : label }
-    /// Stable key for duplicate/preset matching across combinations.
+    /// Stable key for duplicate/preset matching across combinations and sticky modifiers.
     var combinationLookupKey: String? {
-        guard kind == .combination, let value = normalized else { return nil }
-        return "\(value.key):\(value.scalar):\(value.modifiers)"
+        guard let value = normalized else { return nil }
+        switch value.kind {
+        case .combination:
+            return "\(value.key):\(value.scalar):\(value.modifiers)"
+        case .stickyModifier:
+            return "sticky:\(value.modifiers)"
+        case .quickInput:
+            return nil
+        }
     }
     /// Mirrors Android normalization: bounded id charset, capped label, canonical combination value.
     var normalized: TerminalCustomShortcut? {
@@ -68,6 +78,11 @@ struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
                     value.scalar += 32
                 }
             }
+        case .stickyModifier:
+            guard control || alt || shift else { return nil }
+            value.text = ""
+            value.key = 0
+            value.scalar = 0
         }
         return value
     }
@@ -96,6 +111,7 @@ struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
         ("F7", 22), ("F8", 23), ("F9", 24), ("F10", 25), ("F11", 26), ("F12", 27),
     ]
     static let defaultPresets: [TerminalCustomShortcut] = [
+        TerminalCustomShortcut(id: "preset-sticky-shift", label: "Shift", kind: .stickyModifier, text: "", key: 0, scalar: 0, shift: true, alt: false, control: false),
         TerminalCustomShortcut(id: "preset-ctrl-a", label: "Ctrl+A", kind: .combination, text: "", key: 1, scalar: 97, shift: false, alt: false, control: true),
         TerminalCustomShortcut(id: "preset-ctrl-e", label: "Ctrl+E", kind: .combination, text: "", key: 1, scalar: 101, shift: false, alt: false, control: true),
         TerminalCustomShortcut(id: "preset-ctrl-d", label: "Ctrl+D", kind: .combination, text: "", key: 1, scalar: 100, shift: false, alt: false, control: true),
@@ -105,6 +121,9 @@ struct TerminalCustomShortcut: Codable, Identifiable, Equatable {
         TerminalCustomShortcut(id: "preset-ctrl-u", label: "Ctrl+U", kind: .combination, text: "", key: 1, scalar: 117, shift: false, alt: false, control: true),
         TerminalCustomShortcut(id: "preset-ctrl-z", label: "Ctrl+Z", kind: .combination, text: "", key: 1, scalar: 122, shift: false, alt: false, control: true),
         TerminalCustomShortcut(id: "preset-shift-tab", label: "Shift+Tab", kind: .combination, text: "", key: 4, scalar: 0, shift: true, alt: false, control: false),
+        TerminalCustomShortcut(id: "preset-shift-enter", label: "Shift+↵", kind: .combination, text: "", key: 2, scalar: 0, shift: true, alt: false, control: false),
+        TerminalCustomShortcut(id: "preset-ctrl-left", label: "Ctrl+←", kind: .combination, text: "", key: 14, scalar: 0, shift: false, alt: false, control: true),
+        TerminalCustomShortcut(id: "preset-ctrl-right", label: "Ctrl+→", kind: .combination, text: "", key: 15, scalar: 0, shift: false, alt: false, control: true),
         TerminalCustomShortcut(id: "preset-ctrl-b", label: "Ctrl+B", kind: .combination, text: "", key: 1, scalar: 98, shift: false, alt: false, control: true),
         TerminalCustomShortcut(id: "preset-ctrl-shift-c", label: "Ctrl+Shift+C", kind: .combination, text: "", key: 1, scalar: 99, shift: true, alt: false, control: true),
         TerminalCustomShortcut(id: "preset-ctrl-shift-v", label: "Ctrl+Shift+V", kind: .combination, text: "", key: 1, scalar: 118, shift: true, alt: false, control: true),
@@ -131,13 +150,16 @@ struct StickyTerminalModifiers: Equatable {
     static let doubleTapWindow: TimeInterval = 0.4
     var control: StickyModifierState = .off
     var alt: StickyModifierState = .off
+    var shift: StickyModifierState = .off
     private var controlArmedAt: TimeInterval = 0
     private var altArmedAt: TimeInterval = 0
+    private var shiftArmedAt: TimeInterval = 0
 
     var isControlActive: Bool { control != .off }
     var isAltActive: Bool { alt != .off }
-    var isActive: Bool { isControlActive || isAltActive }
-    var modifierMask: UInt32 { (isAltActive ? 2 : 0) | (isControlActive ? 4 : 0) }
+    var isShiftActive: Bool { shift != .off }
+    var isActive: Bool { isControlActive || isAltActive || isShiftActive }
+    var modifierMask: UInt32 { (isShiftActive ? 1 : 0) | (isAltActive ? 2 : 0) | (isControlActive ? 4 : 0) }
 
     mutating func tapControl(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         switch control {
@@ -195,14 +217,99 @@ struct StickyTerminalModifiers: Equatable {
         }
     }
 
+    mutating func tapShift(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        switch shift {
+        case .off:
+            shift = .armed
+            shiftArmedAt = now
+        case .armed:
+            let elapsed = now - shiftArmedAt
+            if elapsed >= 0 && elapsed <= Self.doubleTapWindow {
+                shift = .locked
+            } else {
+                shift = .off
+                shiftArmedAt = 0
+            }
+        case .locked:
+            shift = .off
+            shiftArmedAt = 0
+        }
+    }
+
+    mutating func longPressShift() {
+        if shift == .locked {
+            shift = .off
+            shiftArmedAt = 0
+        } else {
+            shift = .locked
+        }
+    }
+
+    func state(control useControl: Bool, alt useAlt: Bool, shift useShift: Bool) -> StickyModifierState {
+        var states: [StickyModifierState] = []
+        if useControl { states.append(control) }
+        if useAlt { states.append(alt) }
+        if useShift { states.append(shift) }
+        guard !states.isEmpty else { return .off }
+        if states.allSatisfy({ $0 == .locked }) { return .locked }
+        if states.allSatisfy({ $0 != .off }) { return .armed }
+        return .off
+    }
+
+    mutating func tap(control useControl: Bool, alt useAlt: Bool, shift useShift: Bool, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard useControl || useAlt || useShift else { return }
+        if useControl && !useAlt && !useShift { tapControl(at: now); return }
+        if !useControl && useAlt && !useShift { tapAlt(at: now); return }
+        if !useControl && !useAlt && useShift { tapShift(at: now); return }
+        switch state(control: useControl, alt: useAlt, shift: useShift) {
+        case .off:
+            if useControl && control == .off { control = .armed; controlArmedAt = now }
+            if useAlt && alt == .off { alt = .armed; altArmedAt = now }
+            if useShift && shift == .off { shift = .armed; shiftArmedAt = now }
+        case .armed:
+            var armedTimes: [TimeInterval] = []
+            if useControl && control == .armed { armedTimes.append(controlArmedAt) }
+            if useAlt && alt == .armed { armedTimes.append(altArmedAt) }
+            if useShift && shift == .armed { armedTimes.append(shiftArmedAt) }
+            let latest = armedTimes.max() ?? 0
+            let elapsed = now - latest
+            if latest > 0 && elapsed >= 0 && elapsed <= Self.doubleTapWindow {
+                if useControl { control = .locked }
+                if useAlt { alt = .locked }
+                if useShift { shift = .locked }
+            } else {
+                if useControl { control = .off; controlArmedAt = 0 }
+                if useAlt { alt = .off; altArmedAt = 0 }
+                if useShift { shift = .off; shiftArmedAt = 0 }
+            }
+        case .locked:
+            if useControl { control = .off; controlArmedAt = 0 }
+            if useAlt { alt = .off; altArmedAt = 0 }
+            if useShift { shift = .off; shiftArmedAt = 0 }
+        }
+    }
+
+    mutating func longPress(control useControl: Bool, alt useAlt: Bool, shift useShift: Bool) {
+        guard useControl || useAlt || useShift else { return }
+        if useControl && !useAlt && !useShift { longPressControl(); return }
+        if !useControl && useAlt && !useShift { longPressAlt(); return }
+        if !useControl && !useAlt && useShift { longPressShift(); return }
+        let unlock = state(control: useControl, alt: useAlt, shift: useShift) == .locked
+        if useControl { control = unlock ? .off : .locked; if unlock { controlArmedAt = 0 } }
+        if useAlt { alt = unlock ? .off : .locked; if unlock { altArmedAt = 0 } }
+        if useShift { shift = unlock ? .off : .locked; if unlock { shiftArmedAt = 0 } }
+    }
+
     mutating func consumeOneShot() {
         if control == .armed { control = .off; controlArmedAt = 0 }
         if alt == .armed { alt = .off; altArmedAt = 0 }
+        if shift == .armed { shift = .off; shiftArmedAt = 0 }
     }
 
     mutating func clearAll() {
         control = .off; controlArmedAt = 0
         alt = .off; altArmedAt = 0
+        shift = .off; shiftArmedAt = 0
     }
 }
 
